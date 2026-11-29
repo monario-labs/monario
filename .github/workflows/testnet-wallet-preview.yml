@@ -112,14 +112,22 @@ jobs:
           $packageName = "monario-testnet-desktop-$env:SLUG$ext"
           $packagePath = Join-Path $env:CARGO_TARGET_DIR $packageName
           if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw "Expected package output at $packagePath for $env:SLUG" }
+          $updateName = "monario-testnet-update-$env:SLUG.monupd"
+          $updatePath = Join-Path $env:CARGO_TARGET_DIR $updateName
+          if (-not (Test-Path -LiteralPath $updatePath -PathType Leaf)) { throw "Expected signed-update bundle at $updatePath for $env:SLUG" }
 
           $artifactDir = Join-Path (Join-Path $env:RUNNER_TEMP 'artifacts') $env:SLUG
           New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
           Copy-Item -LiteralPath $packagePath -Destination (Join-Path $artifactDir $packageName)
 
-          $copied = Get-Item -LiteralPath (Join-Path $artifactDir $packageName)
-          $hash = (Get-FileHash -LiteralPath $copied.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          [System.IO.File]::WriteAllText((Join-Path $artifactDir 'SHA256SUMS'), "$hash  $packageName`n")
+          Copy-Item -LiteralPath $updatePath -Destination (Join-Path $artifactDir $updateName)
+          $checksumLines = @()
+          foreach ($name in @($packageName, $updateName)) {
+            $copied = Get-Item -LiteralPath (Join-Path $artifactDir $name)
+            $hash = (Get-FileHash -LiteralPath $copied.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $name"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $artifactDir 'SHA256SUMS'), [string[]]$checksumLines, [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload preview artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

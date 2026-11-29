@@ -167,12 +167,15 @@ release channel is explicitly Testnet; update checks are disabled for Mainnet
 and Regtest. The local node must be stopped before an update can be staged or
 installed.
 
-The current desktop previews are unsigned and are not published as signed GitHub
-Releases. Until a release contains `update-manifest.json`, its detached
-`update-manifest.sig`, and the four signed platform update bundles, the wallet
-will report that no verified update is available. Human-readable ZIP/TAR
+The wallet queries GitHub Releases and selects the highest published Testnet
+preview tag matching `vX.Y.Z-testnet-preview.N`. Draft releases and stable or
+non-Testnet releases are ignored. The selected release must contain
+`update-manifest.json`, its detached `update-manifest.sig`, and signed platform
+update bundles before the wallet will offer an update. Human-readable ZIP/TAR
 packages remain separate assets for first-time installation; the wallet updater
-accepts only the bounded `.monupd` executable bundles.
+accepts only the bounded `.monupd` executable bundles. The release tag is
+validated and pinned to the selected bundle download so a later release cannot
+change the package between manifest verification and download.
 
 To publish a Testnet update, create a manifest with channel `testnet` from the
 four update bundles and sign its exact bytes on the Windows account that holds

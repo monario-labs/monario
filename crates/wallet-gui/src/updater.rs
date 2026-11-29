@@ -10,11 +10,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const MANIFEST_URL: &str =
-    "https://github.com/monario-labs/monario/releases/latest/download/update-manifest.json";
-const SIGNATURE_URL: &str =
-    "https://github.com/monario-labs/monario/releases/latest/download/update-manifest.sig";
-const RELEASE_URL: &str = "https://github.com/monario-labs/monario/releases/latest/download/";
+const RELEASES_API_URL: &str =
+    "https://api.github.com/repos/monario-labs/monario/releases?per_page=20";
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/monario-labs/monario/releases/download/";
+const MAX_RELEASES_BYTES: u64 = 512 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 256;
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -33,8 +32,16 @@ pub(crate) struct VerifiedUpdate {
     pub asset_name: String,
     pub sha256: [u8; 32],
     pub size: u64,
+    release_tag: String,
     manifest: Vec<u8>,
     signature: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,18 +109,27 @@ impl UpdateError {
 }
 
 pub(crate) fn check_latest() -> Result<(CheckResult, Option<VerifiedUpdate>), UpdateError> {
-    let manifest_bytes = fetch(MANIFEST_URL, MAX_MANIFEST_BYTES)?;
-    let signature_bytes = fetch(SIGNATURE_URL, MAX_SIGNATURE_BYTES)?;
+    let release_tag = fetch_latest_testnet_release_tag()?;
+    let release_url = format!("{RELEASE_DOWNLOAD_BASE}{release_tag}/");
+    let manifest_bytes = fetch(
+        &format!("{release_url}update-manifest.json"),
+        MAX_MANIFEST_BYTES,
+    )?;
+    let signature_bytes = fetch(
+        &format!("{release_url}update-manifest.sig"),
+        MAX_SIGNATURE_BYTES,
+    )?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| UpdateError::ExpiredManifest)?
         .as_secs();
-    let update = verify_manifest(
+    let update = verify_manifest_for_release(
         &manifest_bytes,
         &signature_bytes,
         RELEASE_KEY,
         platform(),
         now,
+        &release_tag,
     )?;
     if semver::Version::parse(&update.version).map_err(|_| UpdateError::InvalidManifest)?
         <= semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -127,7 +143,10 @@ pub(crate) fn check_latest() -> Result<(CheckResult, Option<VerifiedUpdate>), Up
 pub(crate) fn stage(update: &VerifiedUpdate) -> Result<UpdateStage, UpdateError> {
     let root = prepare_versions_directory(&versions_directory()?)?;
 
-    let url = format!("{RELEASE_URL}{}", update.asset_name);
+    let url = format!(
+        "{RELEASE_DOWNLOAD_BASE}{}/{}",
+        update.release_tag, update.asset_name
+    );
     let mut response = request(&url, UpdateError::Download)?;
     if response.status().as_u16() != 200 {
         return Err(UpdateError::Download);
@@ -600,6 +619,53 @@ fn fetch(url: &str, maximum: u64) -> Result<Vec<u8>, UpdateError> {
     Ok(bytes)
 }
 
+fn fetch_latest_testnet_release_tag() -> Result<String, UpdateError> {
+    let releases = fetch(RELEASES_API_URL, MAX_RELEASES_BYTES)?;
+    select_latest_testnet_release_tag(&releases)
+}
+
+fn select_latest_testnet_release_tag(raw: &[u8]) -> Result<String, UpdateError> {
+    if raw.is_empty() || raw.len() as u64 > MAX_RELEASES_BYTES {
+        return Err(UpdateError::InvalidManifest);
+    }
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_slice(raw).map_err(|_| UpdateError::InvalidManifest)?;
+    if releases.len() > 20 {
+        return Err(UpdateError::InvalidManifest);
+    }
+    let mut latest: Option<(semver::Version, String)> = None;
+    for release in releases {
+        if release.draft || !release.prerelease {
+            continue;
+        }
+        let Some(version_text) = release.tag_name.strip_prefix('v') else {
+            continue;
+        };
+        let Ok(version) = semver::Version::parse(version_text) else {
+            continue;
+        };
+        let prerelease = version.pre.as_str();
+        let Some(sequence) = prerelease.strip_prefix("testnet-preview.") else {
+            continue;
+        };
+        if sequence.is_empty()
+            || !sequence.bytes().all(|byte| byte.is_ascii_digit())
+            || (sequence.len() > 1 && sequence.starts_with('0'))
+            || version.build != semver::BuildMetadata::EMPTY
+            || format!("v{version}") != release.tag_name
+        {
+            continue;
+        }
+        if latest
+            .as_ref()
+            .is_none_or(|(current, _)| version > *current)
+        {
+            latest = Some((version, release.tag_name));
+        }
+    }
+    latest.map(|(_, tag)| tag).ok_or(UpdateError::NoRelease)
+}
+
 fn request(url: &str, error: UpdateError) -> Result<ureq::http::Response<ureq::Body>, UpdateError> {
     let agent = agent();
     let mut current = url.to_owned();
@@ -632,7 +698,8 @@ fn trusted_redirect(location: &str) -> bool {
     url.scheme() == "https"
         && matches!(
             url.host_str(),
-            Some("github.com")
+            Some("api.github.com")
+                | Some("github.com")
                 | Some("release-assets.githubusercontent.com")
                 | Some("objects.githubusercontent.com")
         )
@@ -670,12 +737,31 @@ fn platform() -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn verify_manifest(
     raw: &[u8],
     signature_hex: &[u8],
     public_key: [u8; 32],
     current_platform: &str,
     now: u64,
+) -> Result<VerifiedUpdate, UpdateError> {
+    verify_manifest_for_release(
+        raw,
+        signature_hex,
+        public_key,
+        current_platform,
+        now,
+        "v0.1.0-testnet-preview.3",
+    )
+}
+
+fn verify_manifest_for_release(
+    raw: &[u8],
+    signature_hex: &[u8],
+    public_key: [u8; 32],
+    current_platform: &str,
+    now: u64,
+    release_tag: &str,
 ) -> Result<VerifiedUpdate, UpdateError> {
     if raw.is_empty() || raw.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(UpdateError::InvalidManifest);
@@ -724,6 +810,7 @@ fn verify_manifest(
                 asset_name: asset.name,
                 sha256: digest,
                 size: asset.size,
+                release_tag: release_tag.to_owned(),
                 manifest: raw.to_vec(),
                 signature: signature_hex.as_bytes().to_vec(),
             });
@@ -828,6 +915,36 @@ mod tests {
             r#"{{"schema":1,"channel":"testnet","version":"0.2.0","issued_unix":1000,"expires_unix":{expires},"assets":[{{"platform":"windows-x86_64","name":"monario-testnet-update-windows-x86_64.monupd","sha256":"{}","size":10}}]{extra}}}"#,
             "ab".repeat(32)
         ).into_bytes()
+    }
+
+    #[test]
+    fn release_selection_uses_newest_published_testnet_preview_only() {
+        let releases = br#"[
+            {"tag_name":"v0.1.0-testnet-preview.3","draft":false,"prerelease":true},
+            {"tag_name":"v0.1.0-testnet-preview.9","draft":true,"prerelease":true},
+            {"tag_name":"v9.0.0","draft":false,"prerelease":false},
+            {"tag_name":"v0.1.0-testnet-preview.2","draft":false,"prerelease":true}
+        ]"#;
+        assert_eq!(
+            select_latest_testnet_release_tag(releases),
+            Ok("v0.1.0-testnet-preview.3".into())
+        );
+    }
+
+    #[test]
+    fn release_selection_rejects_untrusted_or_noncanonical_tags() {
+        for releases in [
+            br#"[{"tag_name":"../latest","draft":false,"prerelease":true}]"#.as_slice(),
+            br#"[{"tag_name":"v0.1.0-testnet-preview.01","draft":false,"prerelease":true}]"#
+                .as_slice(),
+            br#"[{"tag_name":"v0.1.0-testnet-preview.2+build","draft":false,"prerelease":true}]"#
+                .as_slice(),
+            br#"[{"tag_name":"v0.1.0-testnet-preview.2","draft":false,"prerelease":false}]"#
+                .as_slice(),
+            b"not json".as_slice(),
+        ] {
+            assert!(select_latest_testnet_release_tag(releases).is_err());
+        }
     }
 
     #[test]
@@ -999,6 +1116,7 @@ mod tests {
             asset_name: "monario-testnet-update-windows-x86_64.monupd".into(),
             sha256: Sha256::digest(b"signed package").into(),
             size: 14,
+            release_tag: "v0.1.0-testnet-preview.3".into(),
             manifest: Vec::new(),
             signature: Vec::new(),
         };
@@ -1089,6 +1207,7 @@ mod tests {
             asset_name: "fixture.monupd".into(),
             sha256: Sha256::digest(&bytes).into(),
             size: bytes.len() as u64,
+            release_tag: "v0.1.0-testnet-preview.3".into(),
             manifest: b"signed manifest".to_vec(),
             signature: b"signed manifest signature".to_vec(),
         };
@@ -1133,6 +1252,7 @@ mod tests {
             asset_name: "fixture.monupd".into(),
             sha256: Sha256::digest(&bytes).into(),
             size: bytes.len() as u64,
+            release_tag: "v0.1.0-testnet-preview.3".into(),
             manifest: Vec::new(),
             signature: Vec::new(),
         };
