@@ -8,6 +8,17 @@ pub const MAX_INPUTS: usize = 16384;
 /// Maximum retained automatic attempts for one registration/period/profile.
 pub const MAX_SERVICE_ATTEMPTS: usize = 3;
 
+fn within_input_limits(inputs: &[Input]) -> bool {
+    let transparent = inputs
+        .iter()
+        .filter(|input| matches!(input, Input::Transparent { .. }))
+        .count();
+    let private = inputs.len() - transparent;
+    (transparent == 0 || private == 0)
+        && transparent <= crate::MAX_TRANSPARENT_INPUTS
+        && private <= crate::MAX_PRIVATE_INPUTS
+}
+
 /// Authenticated automatic-proof intent; retained even without signed bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ServiceProof {
@@ -156,7 +167,7 @@ impl WalletStore {
         }
         if expiry_height == 0
             || inputs.is_empty()
-            || inputs.len() > 32
+            || !within_input_limits(&inputs)
             || inputs.iter().copied().collect::<BTreeSet<_>>().len() != inputs.len()
         {
             return Err(StorageError::Invalid);
@@ -324,7 +335,7 @@ pub(super) fn encode(
         if *id != r.id
             || r.expiry_height == 0
             || r.inputs.is_empty()
-            || r.inputs.len() > 32
+            || !within_input_limits(&r.inputs)
             || r.inputs.iter().copied().collect::<BTreeSet<_>>().len() != r.inputs.len()
             || (r.service_proof.is_some()
                 && (r.inputs.len() != 1 || !matches!(r.inputs[0], Input::Transparent { .. })))
@@ -451,7 +462,7 @@ pub(super) fn decode(
         let body = (!raw.is_empty()).then(|| Zeroizing::new(raw.to_vec()));
         let n = take(bytes, offset, 1)?[0] as usize;
         total += n;
-        if n == 0 || n > 32 || total > MAX_INPUTS {
+        if n == 0 || n > crate::MAX_TRANSPARENT_INPUTS || total > MAX_INPUTS {
             return Err(StorageError::Capacity);
         }
         let mut inputs = Vec::with_capacity(n);
@@ -470,6 +481,9 @@ pub(super) fn decode(
                 return Err(StorageError::Invalid);
             }
             inputs.push(input);
+        }
+        if !within_input_limits(&inputs) {
+            return Err(StorageError::Capacity);
         }
         if service_proof.is_some()
             && (inputs.len() != 1 || !matches!(inputs[0], Input::Transparent { .. }))

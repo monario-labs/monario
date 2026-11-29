@@ -2251,6 +2251,7 @@ dependencies = [
  "getrandom 0.4.3",
  "monario-address",
  "monario-randomx",
+ "monario-wallet",
  "rfd",
  "semver",
  "serde",

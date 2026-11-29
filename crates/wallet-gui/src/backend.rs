@@ -5,6 +5,7 @@
 //! the documented stdin frames, and parses public JSON receipts. First-run
 //! Testnet setup may request a height-zero database; runtime activation remains
 //! an explicit managed-node operation.
+use monario_wallet::MAX_TRANSPARENT_INPUTS;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -2110,10 +2111,10 @@ pub struct PaymentRequest {
 impl PaymentRequest {
     pub fn validate(&self) -> Result<(), BackendError> {
         validate_hex(&self.validated_tip, 32, "validated tip")?;
-        if self.funding.is_empty() || self.funding.len() > 32 {
-            return Err(BackendError::Invalid(
-                "select between 1 and 32 transparent coins".into(),
-            ));
+        if self.funding.is_empty() || self.funding.len() > MAX_TRANSPARENT_INPUTS {
+            return Err(BackendError::Invalid(format!(
+                "select between 1 and {MAX_TRANSPARENT_INPUTS} transparent coins"
+            )));
         }
         let mut seen = std::collections::BTreeSet::new();
         for point in &self.funding {

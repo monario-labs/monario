@@ -103,7 +103,7 @@ fn request(
     }
     let funding = match doc.funding {
         Selected::Transparent(points) => {
-            if points.is_empty() || points.len() > 32 {
+            if points.is_empty() || points.len() > monario_wallet::MAX_TRANSPARENT_INPUTS {
                 return Err(Error::Transaction);
             }
             let points = points

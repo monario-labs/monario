@@ -12,6 +12,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub const COIN_TYPE: u32 = 0x004f_5645;
 /// Version of the recovery/derivation contract; unrelated to transaction versions.
 pub const DERIVATION_VERSION: u8 = 1;
+/// Wallet policy limit for transparent inputs per transaction. Consensus permits
+/// more; this cap keeps construction, signing, and durable claims bounded.
+pub const MAX_TRANSPARENT_INPUTS: usize = 250;
+/// Wallet policy limit for private note inputs, which require expensive proofs.
+pub const MAX_PRIVATE_INPUTS: usize = 32;
 
 /// External receiving addresses or internal change addresses, never arbitrary paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

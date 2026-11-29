@@ -323,7 +323,7 @@ fn construct_inner(
     match &request.funding {
         Funding::Transparent(selected) => {
             if selected.is_empty()
-                || selected.len() > 32
+                || selected.len() > monario_wallet::MAX_TRANSPARENT_INPUTS
                 || selected.len() > chain.limits().inputs_per_transaction
             {
                 return Err(Error::ResourceLimit);

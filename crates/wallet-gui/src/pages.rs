@@ -575,7 +575,7 @@ impl GuiApp {
         page_header(
             ui,
             "Send MONAR",
-            "Move funds between transparent and private addresses. Transparent → private shields value; private → transparent withdraws value. Each send uses only its selected funding pool.",
+            "Move funds between transparent and private addresses. Transparent to private shields value; private to transparent withdraws value. Each send uses only its selected funding pool.",
         );
 
         let busy = self.is_busy();

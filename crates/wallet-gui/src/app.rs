@@ -898,7 +898,10 @@ impl GuiApp {
                         .then_with(|| left.index.cmp(&right.index))
                 });
                 let mut total = 0u64;
-                for coin in candidates {
+                for coin in candidates
+                    .into_iter()
+                    .take(monario_wallet::MAX_TRANSPARENT_INPUTS)
+                {
                     let Some(next) = total.checked_add(coin.atoms) else {
                         self.send_coins.clear();
                         return;
@@ -3269,6 +3272,7 @@ impl GuiApp {
                     return;
                 }
                 egui::ScrollArea::vertical()
+                    .id_salt(("wallet-page-scroll", self.page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let tools = self.page == Page::Tools;

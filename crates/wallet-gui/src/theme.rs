@@ -399,7 +399,7 @@ pub fn divider(ui: &mut egui::Ui) {
 }
 
 pub fn key_value(ui: &mut egui::Ui, key: &str, value: &str) {
-    if ui.available_width() < 280.0 || value.len() > 45 {
+    if ui.available_width() < 420.0 || value.len() > 45 {
         ui.label(caption(key));
         ui.add(egui::Label::new(mono(value)).wrap());
         return;
