@@ -1,6 +1,9 @@
 //! Read-only, deterministic funding selection. Construction revalidates every input.
 use super::*;
-use monario_wallet::storage::pending::Input;
+use monario_wallet::{
+    MAX_PRIVATE_INPUTS, MAX_TRANSPARENT_INPUTS,
+    storage::pending::Input,
+};
 
 /// The caller explicitly chooses one pool; selection never combines pools.
 #[derive(Clone, Copy)]
@@ -53,7 +56,10 @@ pub fn select(
         .collect();
     let chain = source.chain().map_err(ScanError::from)?;
     let ledger = chain.ledger();
-    let limit = 32.min(chain.limits().inputs_per_transaction);
+    let limit = match pool {
+        Pool::Transparent => MAX_TRANSPARENT_INPUTS.min(chain.limits().inputs_per_transaction),
+        Pool::Private => MAX_PRIVATE_INPUTS,
+    };
     let (funding, total) = match pool {
         Pool::Transparent => {
             let height = chain.height().checked_add(1).ok_or(Error::Expiry)?;
