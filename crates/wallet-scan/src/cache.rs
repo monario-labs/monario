@@ -53,7 +53,7 @@ impl Scanner {
         self.cache_migrated
     }
     fn binding(&self) -> Vec<u8> {
-        let mut b = b"Monario/wallet-scan/v1\0".to_vec();
+        let mut b = b"Monario/wallet-scan/v2\0".to_vec();
         b.extend(self.profile);
         b.extend(self.root);
         for n in [
@@ -68,22 +68,22 @@ impl Scanner {
         for a in &self.accounts {
             b.extend(a.id.to_le_bytes());
             b.extend(a.viewing.to_bytes());
-            b.extend((a.scripts.len() as u32).to_le_bytes());
-            for (script, (scope, index)) in &a.scripts {
-                b.extend((script.len() as u32).to_le_bytes());
-                b.extend(script);
-                b.push(u8::from(*scope == Scope::Internal));
-                b.extend(index.to_le_bytes());
-            }
         }
         b
     }
     pub(super) fn encode_state(&self, s: &State) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let binding = self.binding();
+        self.encode_state_with_binding(s, &binding)
+    }
+    fn encode_state_with_binding(
+        &self,
+        s: &State,
+        binding: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
         #[cfg(test)]
         crate::restore_metrics::COUNTERS.with(|c| c.borrow_mut().encodes += 1);
         let mut b = Zeroizing::new(Vec::new());
-        let binding = Zeroizing::new(self.binding());
-        put(&mut b, &binding)?;
+        put(&mut b, binding)?;
         b.extend(s.tip);
         b.extend(s.height.to_le_bytes());
         let mut tree = Vec::new();
@@ -131,6 +131,86 @@ impl Scanner {
         }
         Ok(b)
     }
+
+    fn legacy_binding_is_compatible(&self, encoded: &[u8]) -> Result<bool, Error> {
+        let mut r = Cursor::new(encoded);
+        let mut domain = [0; 23];
+        if r.read_exact(&mut domain).is_err() || &domain != b"Monario/wallet-scan/v1\0" {
+            return Ok(false);
+        }
+        if bytes::<32>(&mut r)? != self.profile || bytes::<32>(&mut r)? != self.root {
+            return Ok(false);
+        }
+        for limit in [
+            self.limits.accounts,
+            self.limits.transparent_addresses,
+            self.limits.unspent_coins,
+            self.limits.unspent_notes,
+        ] {
+            if u64::from_le_bytes(bytes(&mut r)?) != limit as u64 {
+                return Ok(false);
+            }
+        }
+        let account_count = count(&mut r, self.limits.accounts)?;
+        if account_count == 0 {
+            return Ok(false);
+        }
+        let mut seen_accounts = BTreeSet::new();
+        for _ in 0..account_count {
+            let id = u32::from_le_bytes(bytes(&mut r)?);
+            if !seen_accounts.insert(id) {
+                return Ok(false);
+            }
+            let Some(account) = self.accounts.iter().find(|account| account.id == id) else {
+                return Ok(false);
+            };
+            let viewing = account.viewing.to_bytes();
+            let start = r.position() as usize;
+            let end = start.checked_add(viewing.len()).ok_or(Error::Capacity)?;
+            if r.get_ref().get(start..end) != Some(viewing.as_slice()) {
+                return Ok(false);
+            }
+            r.set_position(end as u64);
+
+            let script_count = count(&mut r, self.limits.transparent_addresses)?;
+            let mut external_indices = BTreeSet::new();
+            let mut internal_indices = BTreeSet::new();
+            let mut seen_scripts = BTreeSet::new();
+            for _ in 0..script_count {
+                let script = blob(&mut r, 10_000)?;
+                let scope = bytes::<1>(&mut r)?[0];
+                let index = u32::from_le_bytes(bytes(&mut r)?);
+                let Some((current_account, current_scope, current_index)) =
+                    self.scripts.get(script)
+                else {
+                    return Ok(false);
+                };
+                if *current_account != id
+                    || scope != u8::from(*current_scope == Scope::Internal)
+                    || index != *current_index
+                    || !seen_scripts.insert(script.to_vec())
+                {
+                    return Ok(false);
+                }
+                let indices = if scope == 0 {
+                    &mut external_indices
+                } else if scope == 1 {
+                    &mut internal_indices
+                } else {
+                    return Ok(false);
+                };
+                if !indices.insert(index) {
+                    return Ok(false);
+                }
+            }
+            for indices in [&external_indices, &internal_indices] {
+                if indices.iter().copied().ne(0..indices.len() as u32) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(r.position() as usize == encoded.len())
+    }
     /// Restore only a wallet-authenticated cache. Unknown tips and changed discovery
     /// scopes are cache misses; retained ancestors permit incremental reorg recovery.
     /// Previously authenticated bodies are not read again. This is not an import API.
@@ -146,6 +226,9 @@ impl Scanner {
         };
         // The canonical projection stays the prefix; the versioned trailer
         // contains either legacy snapshots or compact reverse deltas.
+        let binding = Zeroizing::new(self.binding());
+        let mut prefix = Cursor::new(plain.as_slice());
+        let binding_migrated = blob(&mut prefix, MAX)? != binding.as_slice();
         let mut checks = PrivateChecks::default();
         let mut r = Cursor::new(plain.as_slice());
         let Some(state) = self.read_state(source, &mut r, &mut checks)? else {
@@ -158,7 +241,8 @@ impl Scanner {
             if &magic != HISTORY_MAGIC && &magic != LEGACY_HISTORY_MAGIC {
                 return Err(Error::InvalidBody);
             }
-            migrated = &magic == LEGACY_HISTORY_MAGIC;
+            let legacy_history = &magic == LEGACY_HISTORY_MAGIC;
+            migrated = binding_migrated || legacy_history;
             let mut total = 0usize;
             let mut records = VecDeque::new();
             for _ in 0..count(&mut r, HISTORY_BLOCKS)? {
@@ -174,7 +258,7 @@ impl Scanner {
             if r.position() as usize != plain.len() {
                 return Err(Error::InvalidBody);
             }
-            if migrated {
+            if legacy_history {
                 let mut previous: Option<State> = None;
                 for encoded in records {
                     let next = self
@@ -292,10 +376,14 @@ impl Scanner {
         checks: &mut PrivateChecks,
     ) -> Result<Option<State>, Error> {
         let start = r.position() as usize;
+        let stored_binding = blob(r, MAX)?;
         let binding = Zeroizing::new(self.binding());
-        if blob(r, MAX)? != binding.as_slice() {
+        if stored_binding != binding.as_slice()
+            && !self.legacy_binding_is_compatible(stored_binding)?
+        {
             return Ok(None);
         }
+        let stored_binding = Zeroizing::new(stored_binding.to_vec());
         let tip = bytes(r)?;
         let height = u64::from_le_bytes(bytes(r)?);
         let Some(info) = source.block_info(&tip).map_err(Error::Chain)? else {
@@ -375,7 +463,9 @@ impl Scanner {
             }
         }
         let end = r.position() as usize;
-        if self.encode_state(&s)?.as_slice() != &r.get_ref()[start..end] {
+        if self.encode_state_with_binding(&s, &stored_binding)?.as_slice()
+            != &r.get_ref()[start..end]
+        {
             return Err(Error::InvalidBody);
         }
         #[cfg(test)]

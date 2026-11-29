@@ -199,10 +199,17 @@ pub struct Confirmation {
 
 /// One thread-local RandomX cache. Switching seeds drops the old allocation
 /// before constructing its replacement; forks cannot accumulate hidden caches.
-#[derive(Default)]
 struct PowEngine {
     vm: Option<monario_randomx::Verifier>,
     mode: Option<VerificationMode>,
+}
+impl Default for PowEngine {
+    fn default() -> Self {
+        Self {
+            vm: None,
+            mode: Some(VerificationMode::SecureJit),
+        }
+    }
 }
 trait PowCheck {
     fn check(&mut self, seed: &Hash, preimage: &[u8], target: &Target) -> Result<(), Error>;
@@ -211,13 +218,27 @@ impl PowCheck for PowEngine {
     fn check(&mut self, seed: &Hash, preimage: &[u8], target: &Target) -> Result<(), Error> {
         if self.vm.as_ref().is_none_or(|vm| vm.seed() != seed) {
             self.vm = None;
-            self.vm = Some(
-                monario_randomx::Verifier::with_mode(
-                    seed,
-                    self.mode.unwrap_or(VerificationMode::Interpreter),
-                )
-                .map_err(|e| Error::Pow(monario_pow::Error::RandomX(e)))?,
-            );
+            let mode = self.mode.unwrap_or(VerificationMode::SecureJit);
+            let vm = match mode {
+                VerificationMode::SecureJit => {
+                    match monario_randomx::Verifier::with_mode(seed, mode) {
+                        Ok(vm) => vm,
+                        Err(_) => {
+                            self.mode = Some(VerificationMode::Interpreter);
+                            monario_randomx::Verifier::with_mode(
+                                seed,
+                                VerificationMode::Interpreter,
+                            )
+                            .map_err(|e| Error::Pow(monario_pow::Error::RandomX(e)))?
+                        }
+                    }
+                }
+                VerificationMode::Interpreter => {
+                    monario_randomx::Verifier::with_mode(seed, mode)
+                        .map_err(|e| Error::Pow(monario_pow::Error::RandomX(e)))?
+                }
+            };
+            self.vm = Some(vm);
         }
         monario_pow::verify(
             self.vm.as_mut().expect("initialized above"),

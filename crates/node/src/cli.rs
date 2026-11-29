@@ -1212,6 +1212,7 @@ impl StatusWriter {
             "tip": hex(&chain.tip()),
             "height": chain.height().to_string(),
             "peers": node.peer_count(),
+            "peer_height": node.peer_height_hint().map(|height| height.to_string()),
             "candidates": node.candidates().iter().map(|candidate| serde_json::json!({
                 "address": candidate.address.to_string(),
                 "public_key": hex(&candidate.public_key),

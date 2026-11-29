@@ -11,6 +11,12 @@ pub const CONFIG_VERSION: u32 = 1;
 const MAX_CONFIG: u64 = 64 * 1024;
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_MANIFEST: usize = 6 * 1024;
+const MAX_NODE_MANIFEST: usize = 16 * 1024;
+const TESTNET_BOOTSTRAP: &str = include_str!("../../../launch/bootstrap/testnet.json");
+const TESTNET_MANIFEST: &str = include_str!("../../../launch/testnet/node.json");
+const TESTNET_ROOT: &str = include_str!("../../../launch/testnet/root.json");
+pub const TESTNET_PROFILE: &str =
+    "b98e1a569780fb47a7ac68e284525da49e13267224eec5029b90a9970d989d18";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +47,8 @@ pub struct PersistedState {
     pub appearance: Appearance,
     pub wallet: Option<WalletRef>,
     pub node: Option<NodeRef>,
+    /// Start the ordinary node runtime after wallet unlock when configuration is ready.
+    pub node_auto_start: bool,
     pub source: ChainSource,
     /// The chain manifest used by the node runtime (also `source.manifest`).
     pub node_manifest: String,
@@ -73,6 +81,7 @@ impl Default for PersistedState {
             appearance: Appearance::default(),
             wallet: None,
             node: None,
+            node_auto_start: true,
             source: ChainSource::default(),
             node_manifest: "chain.json".into(),
             node_checkpoint: String::new(),
@@ -209,7 +218,10 @@ fn sanitize(state: &mut PersistedState) {
         && let Some((host, port)) = state.mining_pool_address.rsplit_once(':')
     {
         state.mining_pool_port = port.to_owned();
-        state.mining_pool_address = host.trim_start_matches('[').trim_end_matches(']').to_owned();
+        state.mining_pool_address = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
     }
     if state.remote_address.len() > 255 {
         state.remote_address = "127.0.0.1:19445".into();
@@ -243,6 +255,178 @@ pub fn config_path() -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
     }?;
     Some(root.join("monario").join("wallet-gui.json"))
+}
+
+/// Per-user default data directory for the automatically managed Testnet node.
+pub fn default_testnet_node_dir() -> Result<PathBuf, String> {
+    let root = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })
+    }
+    .ok_or("the operating system data directory is unavailable")?;
+    Ok(root.join("Monario").join("testnet-node"))
+}
+
+/// Create only the immutable, bundled Testnet files. Existing files must match
+/// the release exactly; user or corrupted data is never silently replaced.
+pub fn prepare_default_testnet_files() -> Result<PathBuf, String> {
+    let directory = default_testnet_node_dir()?;
+    ensure_private_dir(&directory)?;
+    write_embedded_file(&directory, "chain.json", TESTNET_MANIFEST)?;
+    write_embedded_file(&directory, "root.json", TESTNET_ROOT)?;
+    write_peers_template(&directory, TESTNET_PROFILE, "peers.json")
+        .or_else(|error| {
+            if error == "the peers file already exists; remove it explicitly to regenerate" {
+                let path = directory.join("peers.json");
+                let bytes = std::fs::read(&path).map_err(|_| error.clone())?;
+                let expected = format!(
+                    "{{\"version\":1,\"profile\":\"{TESTNET_PROFILE}\",\"listen\":\"off\",\"peers\":[]}}"
+                );
+                if bytes == expected.as_bytes() {
+                    Ok(path)
+                } else {
+                    Err("existing Testnet peer settings do not match the bundled profile".into())
+                }
+            } else {
+                Err(error)
+            }
+        })?;
+    Ok(directory)
+}
+
+pub fn is_default_testnet_node(directory: &str) -> bool {
+    let Ok(expected) = default_testnet_node_dir() else {
+        return false;
+    };
+    let actual = Path::new(directory);
+    match (actual.canonicalize(), expected.canonicalize()) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => actual == expected,
+    }
+}
+
+pub fn load_default_node_selector(directory: &Path) -> Result<Option<NodeRef>, String> {
+    let path = directory.join("node-ref.json");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("cannot inspect the local node profile".into()),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 4096 {
+                return Err("the local node profile file is invalid".into());
+            }
+            let node: NodeRef = serde_json::from_slice(
+                &std::fs::read(path).map_err(|_| "cannot read the local node profile")?,
+            )
+            .map_err(|_| "the local node profile is malformed")?;
+            if node.directory != directory.to_string_lossy()
+                || node.profile != TESTNET_PROFILE
+                || crate::backend::validate_hex(&node.public_key, 32, "node public key").is_err()
+            {
+                return Err("the local node profile does not match bundled Testnet".into());
+            }
+            Ok(Some(node))
+        }
+    }
+}
+
+pub fn save_default_node_selector(directory: &Path, node: &NodeRef) -> Result<(), String> {
+    if node.directory != directory.to_string_lossy() || node.profile != TESTNET_PROFILE {
+        return Err("the local node profile does not match bundled Testnet".into());
+    }
+    let path = directory.join("node-ref.json");
+    let bytes = serde_json::to_vec(node).map_err(|_| "cannot encode the local node profile")?;
+    write_private_new(&path, &bytes)
+}
+
+fn write_embedded_file(directory: &Path, name: &str, contents: &str) -> Result<(), String> {
+    let path = directory.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err("a bundled Testnet file is not a regular file".into());
+            }
+            let current = std::fs::read(&path).map_err(|_| "cannot read a bundled Testnet file")?;
+            if current != contents.as_bytes() {
+                return Err("an existing Testnet file differs from the bundled release".into());
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_private_new(&path, contents.as_bytes())
+        }
+        Err(_) => Err("cannot inspect a bundled Testnet file".into()),
+    }
+}
+
+/// Load or create a node-only credential. It cannot unlock or spend from a
+/// wallet; access is limited by the per-user data directory's filesystem ACL.
+pub fn default_node_password(directory: &Path) -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::Read;
+    use zeroize::Zeroize;
+    let path = directory.join("node.auth");
+    let read = || -> Result<zeroize::Zeroizing<String>, String> {
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|_| "node credential is unavailable")?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != 64 {
+            return Err("node credential file is invalid".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if metadata.nlink() != 1 || metadata.permissions().mode() & 0o077 != 0 {
+                return Err("node credential file permissions are unsafe".into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err("node credential file is a reparse point".into());
+            }
+        }
+        let mut bytes = [0u8; 64];
+        let mut file = std::fs::File::open(&path).map_err(|_| "cannot open node credential")?;
+        file.read_exact(&mut bytes)
+            .map_err(|_| "cannot read node credential")?;
+        let mut extra = [0u8; 1];
+        if file
+            .read(&mut extra)
+            .map_err(|_| "cannot read node credential")?
+            != 0
+            || bytes.iter().any(|byte| !byte.is_ascii_hexdigit())
+        {
+            return Err("node credential file is malformed".into());
+        }
+        let secret =
+            String::from_utf8(bytes.to_vec()).map_err(|_| "node credential file is malformed")?;
+        Ok(zeroize::Zeroizing::new(secret))
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => read(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut random = [0u8; 32];
+            getrandom::fill(&mut random).map_err(|_| "secure randomness is unavailable")?;
+            let secret = zeroize::Zeroizing::new(
+                random
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            );
+            random.zeroize();
+            match write_private_new(&path, secret.as_bytes()) {
+                Ok(()) => Ok(secret),
+                Err(_) => read(),
+            }
+        }
+        Err(_) => Err("cannot inspect node credential".into()),
+    }
 }
 
 /// Create a directory that the node/wallet CLI will accept: a real directory,
@@ -336,6 +520,222 @@ pub fn write_peers_manifest(
     contents: &str,
 ) -> Result<PathBuf, String> {
     crate::backend::validate_filename(name).map_err(|error| error.to_string())?;
+    validate_peers_manifest(profile, contents)?;
+    let path = directory.join(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("refusing to replace a non-regular peers file".into());
+        }
+        return Err("the peers file already exists; remove it explicitly to replace it".into());
+    }
+    write_private_new(&path, contents.as_bytes())?;
+    Ok(path)
+}
+
+/// Return whether an existing node setup is complete enough for wallet auto-start.
+pub fn node_autostart_ready(
+    directory: &str,
+    profile: &str,
+    manifest_name: &str,
+    peers_file: &str,
+) -> Result<(), String> {
+    crate::backend::validate_directory(directory).map_err(|error| error.to_string())?;
+    crate::backend::validate_hex(profile, 32, "validation profile")
+        .map_err(|error| error.to_string())?;
+    crate::backend::validate_filename(manifest_name).map_err(|error| error.to_string())?;
+    crate::backend::validate_filename(peers_file).map_err(|error| error.to_string())?;
+    let directory = Path::new(directory);
+    let metadata =
+        std::fs::symlink_metadata(directory).map_err(|_| "node directory is unavailable")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("node directory must be a regular directory".into());
+    }
+    let manifest_path = directory.join(manifest_name);
+    let metadata =
+        std::fs::symlink_metadata(&manifest_path).map_err(|_| "chain manifest is unavailable")?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("chain manifest must be a regular file".into());
+    }
+    if metadata.len() > MAX_NODE_MANIFEST as u64 {
+        return Err("chain manifest is too large".into());
+    }
+    let mut manifest_bytes = Vec::with_capacity(MAX_NODE_MANIFEST + 1);
+    use std::io::Read;
+    std::fs::File::open(&manifest_path)
+        .and_then(|file| {
+            file.take(MAX_NODE_MANIFEST as u64 + 1)
+                .read_to_end(&mut manifest_bytes)
+        })
+        .map_err(|_| "chain manifest cannot be read")?;
+    if manifest_bytes.len() > MAX_NODE_MANIFEST {
+        return Err("chain manifest is too large".into());
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&manifest_bytes).map_err(|_| "chain manifest is not valid JSON")?;
+    let chain_file = manifest
+        .get("chain_file")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("chain manifest does not name its database")?;
+    crate::backend::validate_filename(chain_file).map_err(|_| "chain database name is invalid")?;
+    if chain_file == manifest_name || chain_file == peers_file {
+        return Err("chain database must be a separate file".into());
+    }
+    let chain_path = directory.join(chain_file);
+    let metadata = std::fs::symlink_metadata(&chain_path)
+        .map_err(|_| "initialize or sync the chain before automatic startup")?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() == 0 {
+        return Err("chain database must be an existing regular file".into());
+    }
+
+    let peers_path = directory.join(peers_file);
+    let metadata =
+        std::fs::symlink_metadata(&peers_path).map_err(|_| "pinned peers file is unavailable")?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("pinned peers file must be a regular file".into());
+    }
+    let metadata =
+        std::fs::metadata(&peers_path).map_err(|_| "pinned peers file is unavailable")?;
+    if metadata.len() > MAX_MANIFEST as u64 {
+        return Err("pinned peers file is too large".into());
+    }
+    let mut contents = Vec::with_capacity(MAX_MANIFEST + 1);
+    std::fs::File::open(peers_path)
+        .and_then(|file| {
+            file.take(MAX_MANIFEST as u64 + 1)
+                .read_to_end(&mut contents)
+        })
+        .map_err(|_| "pinned peers file cannot be read")?;
+    if contents.len() > MAX_MANIFEST {
+        return Err("pinned peers file is too large".into());
+    }
+    let contents = std::str::from_utf8(&contents).map_err(|_| "pinned peers file is not UTF-8")?;
+    if validate_peers_manifest(profile, contents)? == 0 && !has_embedded_testnet_bootstrap(profile)
+    {
+        return Err("add pinned peers for this network before automatic startup".into());
+    }
+    Ok(())
+}
+
+fn has_embedded_testnet_bootstrap(profile: &str) -> bool {
+    let Some(now) = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
+    else {
+        return false;
+    };
+    let Ok(bundle) = serde_json::from_str::<serde_json::Value>(TESTNET_BOOTSTRAP) else {
+        return false;
+    };
+    if bundle.get("profile").and_then(serde_json::Value::as_str) != Some(profile) {
+        return false;
+    }
+    let Some(signing_key) = bundle
+        .get("signing_key")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| decode_hex::<32>(value))
+        .and_then(|bytes| ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok())
+    else {
+        return false;
+    };
+    let Some(payload_text) = bundle
+        .get("fallback")
+        .and_then(|fallback| fallback.get("payload"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let Some(signature) = bundle
+        .get("fallback")
+        .and_then(|fallback| fallback.get("signature"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| decode_hex::<64>(value))
+        .map(|bytes| ed25519_dalek::Signature::from_bytes(&bytes))
+    else {
+        return false;
+    };
+    let mut message = b"Monario/signed-peers/v1\0".to_vec();
+    message.extend_from_slice(payload_text.as_bytes());
+    if signing_key.verify_strict(&message, &signature).is_err() {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload_text) else {
+        return false;
+    };
+    let Some(peers) = payload.get("peers").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let peers_document = serde_json::json!({
+        "version": 1,
+        "profile": profile,
+        "listen": "off",
+        "peers": peers,
+    })
+    .to_string();
+    let addresses_valid = validate_peers_manifest(profile, &peers_document).is_ok()
+        && peers.iter().all(|peer| {
+            peer.get("address")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+                .is_some_and(|address| is_public_bootstrap_ip(address.ip()))
+        });
+    addresses_valid
+        && payload.get("network").and_then(serde_json::Value::as_str) == Some("testnet")
+        && payload.get("profile").and_then(serde_json::Value::as_str) == Some(profile)
+        && payload.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+        && payload
+            .get("sequence")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|sequence| sequence > 0)
+        && payload
+            .get("expires")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|expires| expires > now)
+        && (1..=16).contains(&peers.len())
+}
+
+fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        out[index] = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some(out)
+}
+
+fn is_public_bootstrap_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            a != 0
+                && a < 224
+                && !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !(a == 100 && (64..=127).contains(&b))
+                && !matches!((a, b, c), (192, 0, 0) | (192, 88, 99))
+                && !(a == 198 && matches!(b, 18 | 19))
+        }
+        std::net::IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            a & 0xe000 == 0x2000
+                && a != 0x2002
+                && a != 0x3fff
+                && !(a == 0x2001 && (b <= 0x01ff || b == 0x0db8))
+        }
+    }
+}
+
+fn validate_peers_manifest(profile: &str, contents: &str) -> Result<usize, String> {
     crate::backend::validate_hex(profile, 32, "validation profile")
         .map_err(|error| error.to_string())?;
     if contents.len() > MAX_MANIFEST {
@@ -399,15 +799,7 @@ pub fn write_peers_manifest(
             return Err("peer addresses and public keys must be unique".into());
         }
     }
-    let path = directory.join(name);
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("refusing to replace a non-regular peers file".into());
-        }
-        return Err("the peers file already exists; remove it explicitly to replace it".into());
-    }
-    write_private_new(&path, contents.as_bytes())?;
-    Ok(path)
+    Ok(peers.len())
 }
 
 fn write_private_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -484,11 +876,13 @@ mod tests {
         };
         state.source.external = 99_999;
         state.mining_workers = crate::backend::MAX_WORKERS + 1;
+        state.node_auto_start = false;
         state.save_to(&path).unwrap();
         let loaded = PersistedState::load_from(&path);
         assert_eq!(loaded.wallet.as_ref().unwrap().name, "primary");
         assert_eq!(loaded.source.external, 10_000);
         assert_eq!(loaded.mining_workers, 1);
+        assert!(!loaded.node_auto_start);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -501,7 +895,88 @@ mod tests {
             let loaded: PersistedState = serde_json::from_str(json).unwrap();
             assert_eq!(loaded.appearance, Appearance::System);
             assert_eq!(loaded.mining_workers, 3);
+            assert!(loaded.node_auto_start);
         }
+    }
+
+    #[test]
+    fn node_auto_start_requires_an_initialized_chain_and_valid_peer_source() {
+        let dir = root("node-autostart");
+        let profile = "ab".repeat(32);
+        let manifest = dir.join("chain.json");
+        std::fs::write(&manifest, br#"{"chain_file":"chain.sqlite"}"#).unwrap();
+        std::fs::write(dir.join("chain.sqlite"), b"initialized fixture").unwrap();
+        let empty_peers =
+            format!(r#"{{"version":1,"profile":"{profile}","listen":"off","peers":[]}}"#);
+        std::fs::write(dir.join("peers.json"), empty_peers).unwrap();
+        assert!(
+            node_autostart_ready(dir.to_str().unwrap(), &profile, "chain.json", "peers.json")
+                .is_err()
+        );
+
+        std::fs::write(
+            dir.join("peers.json"),
+            format!(
+                r#"{{"version":1,"profile":"{profile}","listen":"off","peers":[{{"address":"example.invalid:19445","public_key":"{}"}}]}}"#,
+                "cd".repeat(32)
+            ),
+        )
+        .unwrap();
+        assert!(
+            node_autostart_ready(dir.to_str().unwrap(), &profile, "chain.json", "peers.json")
+                .is_err()
+        );
+
+        let peers = format!(
+            r#"{{"version":1,"profile":"{profile}","listen":"off","peers":[{{"address":"127.0.0.1:19445","public_key":"{}"}}]}}"#,
+            "cd".repeat(32)
+        );
+        std::fs::write(dir.join("peers.json"), peers).unwrap();
+        assert!(
+            node_autostart_ready(dir.to_str().unwrap(), &profile, "chain.json", "peers.json")
+                .is_ok()
+        );
+        assert!(
+            node_autostart_ready(
+                dir.to_str().unwrap(),
+                &profile,
+                "missing.json",
+                "peers.json"
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_start_accepts_empty_peers_only_for_embedded_testnet_profile() {
+        let dir = root("signed-bootstrap");
+        let profile =
+            serde_json::from_str::<serde_json::Value>(TESTNET_BOOTSTRAP).unwrap()["profile"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        std::fs::write(dir.join("chain.json"), br#"{"chain_file":"chain.sqlite"}"#).unwrap();
+        std::fs::write(dir.join("chain.sqlite"), b"initialized fixture").unwrap();
+        std::fs::write(
+            dir.join("peers.json"),
+            format!(r#"{{"version":1,"profile":"{profile}","listen":"off","peers":[]}}"#),
+        )
+        .unwrap();
+        assert!(
+            node_autostart_ready(dir.to_str().unwrap(), &profile, "chain.json", "peers.json")
+                .is_ok()
+        );
+        assert!(
+            node_autostart_ready(
+                dir.to_str().unwrap(),
+                &"ab".repeat(32),
+                "chain.json",
+                "peers.json"
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

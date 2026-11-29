@@ -600,10 +600,7 @@ fn pool_phase_status_is_optional_and_rejection_is_typed() {
     .unwrap();
     let status = read_status(&path).unwrap();
     assert_eq!(status.pid, Some(4242));
-    assert_eq!(
-        status.pool.unwrap().phase,
-        Some(PoolPhase::Rejected)
-    );
+    assert_eq!(status.pool.unwrap().phase, Some(PoolPhase::Rejected));
     assert!(!POOL_AUTH_REJECTED.is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -647,8 +644,8 @@ fn managed_node_status_ignores_snapshots_from_another_pid() {
 #[test]
 fn live_chain_requires_current_pid_profile_and_fresh_canonical_status() {
     let tip = "bb".repeat(32);
-    let status = |pid: Option<u32>, profile: &str, height: &str, stopped: bool, updated: u64| {
-        NodeStatus {
+    let status =
+        |pid: Option<u32>, profile: &str, height: &str, stopped: bool, updated: u64| NodeStatus {
             version: 1,
             pid,
             profile: profile.into(),
@@ -658,8 +655,7 @@ fn live_chain_requires_current_pid_profile_and_fresh_canonical_status() {
             stopped,
             updated_unix: updated,
             ..NodeStatus::default()
-        }
-    };
+        };
     let fresh = status(Some(4242), "aa", "7", false, 100);
     assert_eq!(
         live_chain(&fresh, 4242, "aa", 105),
@@ -667,6 +663,7 @@ fn live_chain_requires_current_pid_profile_and_fresh_canonical_status() {
             height: 7,
             tip: tip.clone(),
             peers: 2,
+            peer_height: None,
         })
     );
     assert!(live_chain(&fresh, 4242, "aa", 110).is_some());
@@ -935,7 +932,7 @@ fn shielded_request_rejects_malformed_duplicate_and_mismatched_inputs() {
 
     let mut transparent = good.clone();
     transparent.recipient = SOLO_TEST.into();
-    assert!(transparent.to_json().is_err());
+    assert!(transparent.to_json().is_ok());
 
     let mut wrong_network = good.clone();
     wrong_network.network = Network::Regtest;
@@ -989,6 +986,14 @@ fn shielded_recipient_must_be_private_on_the_same_network() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn private_funding_can_withdraw_to_a_transparent_address_on_its_network() {
+    assert!(validate_payment_recipient(SOLO_TEST, Network::Test).is_ok());
+    assert!(validate_payment_recipient(SOLO_TEST, Network::Main).is_err());
+    assert!(validate_payment_recipient(SOLO_REGTEST_PRIVATE, Network::Regtest).is_ok());
+    assert!(validate_payment_recipient(" testmont1invalid", Network::Test).is_err());
 }
 
 #[test]

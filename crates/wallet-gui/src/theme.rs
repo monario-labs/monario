@@ -226,13 +226,26 @@ pub fn card(ui: &egui::Ui) -> egui::Frame {
         })
 }
 
+pub(crate) fn balance_card(ui: &egui::Ui) -> egui::Frame {
+    let mode = ui.ctx().theme();
+    let (fill, border) = match mode {
+        egui::Theme::Dark => (rgb(0x28231a), rgb(0x664f2a)),
+        egui::Theme::Light => (rgb(0xfff6df), rgb(0xd7ba79)),
+    };
+    card(ui).fill(fill).stroke(Stroke::new(1.0, border))
+}
+
 pub(crate) fn compact_controls(ui: &mut egui::Ui) {
     let style = ui.style_mut();
     style.spacing.interact_size.y = 30.0;
     style.spacing.item_spacing = Vec2::new(8.0, 4.0);
     style.spacing.button_padding = Vec2::new(10.0, 4.0);
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(13.0));
 }
 
 pub fn inset(ui: &egui::Ui) -> egui::Frame {
@@ -337,7 +350,11 @@ pub fn field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui::Respons
             .hint_text(RichText::new(hint).color(palette(ui.ctx().theme()).muted))
             .desired_width(f32::INFINITY)
             .min_size(Vec2::new(0.0, height))
-            .margin(if height < CONTROL_HEIGHT { Margin::symmetric(10, 4) } else { Margin::symmetric(12, 10) }),
+            .margin(if height < CONTROL_HEIGHT {
+                Margin::symmetric(10, 4)
+            } else {
+                Margin::symmetric(12, 10)
+            }),
     )
 }
 
@@ -349,7 +366,11 @@ pub fn password_field(ui: &mut egui::Ui, value: &mut String, hint: &str) -> egui
             .hint_text(RichText::new(hint).color(palette(ui.ctx().theme()).muted))
             .desired_width(f32::INFINITY)
             .min_size(Vec2::new(0.0, height))
-            .margin(if height < CONTROL_HEIGHT { Margin::symmetric(10, 4) } else { Margin::symmetric(12, 10) }),
+            .margin(if height < CONTROL_HEIGHT {
+                Margin::symmetric(10, 4)
+            } else {
+                Margin::symmetric(12, 10)
+            }),
     )
 }
 

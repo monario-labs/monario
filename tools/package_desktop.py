@@ -8,6 +8,7 @@ import os
 import plistlib
 import re
 import secrets
+import struct
 import subprocess
 import sys
 import tarfile
@@ -74,6 +75,43 @@ def verify_package(read, bin_dir, platform):
             expected["revision"] = revision
             if issued.get("checkpoint") != expected or not issued.get("address", "").startswith(prefix):
                 raise SystemExit("Desktop package wallet address receipt failed verification")
+
+
+def verify_update_bundle(path, version, expected):
+    with path.open("rb") as source:
+        if source.read(8) != b"MONUPD01":
+            raise SystemExit("Update bundle magic verification failed")
+        version_length = source.read(2)
+        if len(version_length) != 2:
+            raise SystemExit("Update bundle version is truncated")
+        version_length = struct.unpack("<H", version_length)[0]
+        if not 1 <= version_length <= 64 or source.read(version_length) != version.encode("ascii"):
+            raise SystemExit("Update bundle version verification failed")
+        count = source.read(2)
+        if len(count) != 2 or struct.unpack("<H", count)[0] != len(expected):
+            raise SystemExit("Update bundle file count verification failed")
+        for expected_name, expected_data in expected:
+            name_size, content_size = struct.unpack("<HQ", source.read(10))
+            digest = source.read(32)
+            name = source.read(name_size).decode("ascii")
+            if name != expected_name or content_size != len(expected_data):
+                raise SystemExit("Update bundle entry verification failed")
+            actual = sha256()
+            remaining = content_size
+            offset = 0
+            while remaining:
+                chunk = source.read(min(64 * 1024, remaining))
+                if not chunk:
+                    raise SystemExit("Update bundle payload is truncated")
+                actual.update(chunk)
+                if chunk != expected_data[offset:offset + len(chunk)]:
+                    raise SystemExit("Update bundle payload differs from the release executable")
+                offset += len(chunk)
+                remaining -= len(chunk)
+            if actual.digest() != digest:
+                raise SystemExit("Update bundle payload hash verification failed")
+        if source.read(1):
+            raise SystemExit("Update bundle has trailing data")
 
 
 def main():
@@ -151,6 +189,47 @@ def main():
             verify_package(lambda path: output.extractfile(path).read(), bin_dir, platform)
     pending.replace(archive)
     print(f"{sha256(archive.read_bytes()).hexdigest()}  {archive.name}")
+
+    update_name = f"monario-testnet-update-{platform}.monupd"
+    update_archive = target / update_name
+    update_pending = update_archive.with_suffix(".monupd.new")
+    gui_manifest = (root / "crates/wallet-gui/Cargo.toml").read_text(encoding="utf-8")
+    version_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', gui_manifest)
+    if not version_match:
+        raise SystemExit("Could not determine the wallet package version")
+    version = version_match.group(1)
+    version_bytes = version.encode("ascii")
+    if not 1 <= len(version_bytes) <= 64:
+        raise SystemExit("Wallet package version is outside the update bundle limit")
+    tools = sorted(
+        (name.removeprefix(bin_dir), data)
+        for name, (data, _) in files.items()
+        if name.startswith(bin_dir)
+        and name.removeprefix(bin_dir).startswith("monario-")
+        and name.removeprefix(bin_dir).split(".", 1)[0]
+        in {"monario-wallet-gui", "monario-wallet", "monario-node", "monario-launch"}
+    )
+    if len(tools) != 4 or len({name for name, _ in tools}) != 4:
+        raise SystemExit("Update bundle must contain the four Monario executables")
+    with update_pending.open("xb") as output:
+        output.write(b"MONUPD01")
+        output.write(struct.pack("<H", len(version_bytes)))
+        output.write(version_bytes)
+        output.write(struct.pack("<H", len(tools)))
+        for name, data in tools:
+            encoded = name.encode("ascii")
+            output.write(struct.pack("<HQ", len(encoded), len(data)))
+            output.write(sha256(data).digest())
+            output.write(encoded)
+            output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    if update_pending.stat().st_size > 512 * 1024 * 1024:
+        update_pending.unlink()
+        raise SystemExit("Update bundle exceeds wallet size limit")
+    verify_update_bundle(update_pending, version, tools)
+    update_pending.replace(update_archive)
+    print(f"{sha256(update_archive.read_bytes()).hexdigest()}  {update_archive.name}")
 
 
 if __name__ == "__main__":

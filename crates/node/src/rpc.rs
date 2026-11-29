@@ -18,6 +18,15 @@ pub const MAX_REQUESTS_PER_CONNECTION: usize = 256;
 pub const IDLE_MS: u64 = 30_000;
 pub const TOKEN_BYTES: usize = 32;
 const READ_CHUNK: usize = 4096;
+/// Bounded page for the read-only explorer mempool view.
+const EXPLORER_MEMPOOL_MAX_PAGE: usize = 24;
+const EXPLORER_MEMPOOL_DEFAULT_PAGE: usize = 12;
+const EXPLORER_MEMPOOL_MAX_OFFSET: u64 = 100_000;
+/// Headers sampled for the estimated network hashrate. A bounded window keeps
+/// each recomputation cheap while still smoothing single-block variance.
+const EXPLORER_STATS_WINDOW: u64 = 64;
+/// Two elapsed intervals are required before an estimate is offered.
+const EXPLORER_STATS_MIN_INTERVALS: u64 = 2;
 
 pub struct Config {
     pub bind: SocketAddr,
@@ -72,6 +81,7 @@ pub struct Server {
     listener: TcpListener,
     token: [u8; TOKEN_BYTES],
     connections: Vec<Connection<TcpStream>>,
+    explorer_block: ExplorerBlock,
 }
 
 impl Server {
@@ -86,6 +96,7 @@ impl Server {
             listener,
             token: config.token,
             connections: Vec::new(),
+            explorer_block: ExplorerBlock::default(),
         })
     }
 
@@ -108,8 +119,9 @@ impl Server {
             }
         }
         let token = self.token;
+        let block = &mut self.explorer_block;
         self.connections
-            .retain_mut(|connection| connection.poll(node, &token, now_ms).is_ok());
+            .retain_mut(|connection| connection.poll_cached(node, &token, now_ms, block).is_ok());
         Ok(())
     }
 }
@@ -141,7 +153,12 @@ impl<S: Read + Write> Connection<S> {
         }
     }
 
+    #[cfg(test)]
     fn poll(&mut self, node: &Node, expected: &[u8; TOKEN_BYTES], now: u64) -> Result<(), ()> {
+        self.poll_cached(node, expected, now, &mut ExplorerBlock::default())
+    }
+
+    fn poll_cached(&mut self, node: &Node, expected: &[u8; TOKEN_BYTES], now: u64, block: &mut ExplorerBlock) -> Result<(), ()> {
         if now.saturating_sub(self.last) > IDLE_MS || self.requests > MAX_REQUESTS_PER_CONNECTION {
             return Err(());
         }
@@ -213,7 +230,7 @@ impl<S: Read + Write> Connection<S> {
                 if self.requests > MAX_REQUESTS_PER_CONNECTION {
                     return Err(());
                 }
-                let response = handle_request(node, line);
+                let response = handle_request_cached(node, line, block);
                 if self
                     .write
                     .len()
@@ -285,7 +302,12 @@ fn params_id(params: Option<&Value>) -> Result<[u8; 32], &'static str> {
     hash(text).ok_or("invalid-params")
 }
 
+#[cfg(test)]
 fn handle_request(node: &Node, line: &[u8]) -> Vec<u8> {
+    handle_request_cached(node, line, &mut ExplorerBlock::default())
+}
+
+fn handle_request_cached(node: &Node, line: &[u8], cached: &mut ExplorerBlock) -> Vec<u8> {
     if line.len() > MAX_REQUEST {
         return error(Value::Null, "request-too-large");
     }
@@ -307,6 +329,10 @@ fn handle_request(node: &Node, line: &[u8]) -> Vec<u8> {
         "status" => status(node),
         "block" => block(node, params),
         "block-transactions" => block_transactions(node, params),
+        "explorer-hash" => explorer_hash(node, params),
+        "explorer-transaction" => explorer_transaction(node, params, cached),
+        "explorer-mempool" => explorer_mempool(node, params),
+        "explorer-stats" => explorer_stats(node, cached),
         "transaction" => transaction(node, params),
         "mempool" => Ok(json!({"count": node.mempool().len()})),
         "peers" => Ok(json!({"count": node.peer_count()})),
@@ -385,10 +411,298 @@ fn block_transactions(node: &Node, params: Option<&Value>) -> Result<Value, &'st
         json!({"atoms": atoms.to_string(), "address": address})
     }).collect::<Vec<_>>();
     Ok(json!({
+        "header": {
+            "timestamp": block.header.timestamp.to_string(),
+            "version": block.header.version,
+            "bits": format!("{:08x}", block.header.bits),
+            "merkle_root": hex(&block.header.merkle_root),
+            "size_bytes": raw.len(),
+        },
         "transaction_count": block.transactions.len(),
         "ids": ids,
         "coinbase_output_count": output_count,
         "coinbase_outputs": outputs,
+    }))
+}
+
+fn explorer_hash(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
+    let height = params
+        .and_then(|params| params.get("height"))
+        .and_then(Value::as_str)
+        .and_then(|height| height.parse::<u64>().ok())
+        .ok_or("invalid-params")?;
+    let chain = node.source().chain().map_err(|_| "unavailable")?;
+    if height > chain.height() {
+        return Err("not-found");
+    }
+    let id = chain.ancestor(chain.tip(), height).map_err(|_| "unavailable")?;
+    Ok(json!({"id": hex(&id)}))
+}
+
+#[derive(Default)]
+struct ExplorerBlock {
+    block: Option<([u8; 32], monario_chain::Block)>,
+    transaction: Option<(usize, monario_v6::PublicTransaction)>,
+    /// Estimated network statistics are cheap but not free; one cached value per
+    /// validated tip avoids recomputing on every poll from the same peer.
+    stats: Option<([u8; 32], Value)>,
+}
+
+fn explorer_mempool(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
+    let (offset, limit) = mempool_page_params(params)?;
+    let chain = node.source().chain().map_err(|_| "unavailable")?;
+    let pool = node.mempool();
+    let count = pool.len();
+    let entries = pool
+        .relay_transactions(chain)
+        .map_err(|_| "unavailable")?;
+    Ok(mempool_page(
+        entries.map(|(id, raw)| (id, raw.len())),
+        count,
+        offset,
+        limit,
+    ))
+}
+
+fn mempool_page_params(params: Option<&Value>) -> Result<(usize, usize), &'static str> {
+    let (mut offset, mut limit) = (0u64, EXPLORER_MEMPOOL_DEFAULT_PAGE as u64);
+    if let Some(value) = params {
+        let object = value.as_object().ok_or("invalid-params")?;
+        for key in object.keys() {
+            match key.as_str() {
+                "offset" => {
+                    offset = object["offset"].as_u64().ok_or("invalid-params")?;
+                }
+                "limit" => {
+                    limit = object["limit"].as_u64().ok_or("invalid-params")?;
+                }
+                _ => return Err("invalid-params"),
+            }
+        }
+    }
+    if offset > EXPLORER_MEMPOOL_MAX_OFFSET
+        || !(1..=EXPLORER_MEMPOOL_MAX_PAGE as u64).contains(&limit)
+    {
+        return Err("invalid-params");
+    }
+    usize::try_from(offset)
+        .ok()
+        .zip(usize::try_from(limit).ok())
+        .ok_or("invalid-params")
+}
+
+/// Only identifiers and encoded sizes leave the node. Amounts, addresses,
+/// shielded ciphertexts, authorization data and raw bytes stay private.
+fn mempool_page<I: Iterator<Item = ([u8; 32], usize)>>(
+    entries: I,
+    count: usize,
+    offset: usize,
+    limit: usize,
+) -> Value {
+    let transactions = entries
+        .skip(offset)
+        .take(limit)
+        .map(|(id, size)| json!({"id": hex(&id), "size_bytes": size}))
+        .collect::<Vec<_>>();
+    let shown = transactions.len();
+    json!({
+        "unconfirmed": true,
+        "status": "pending",
+        "scope": "local-mempool-view",
+        "count": count,
+        "offset": offset,
+        "limit": limit,
+        "truncated": offset.saturating_add(shown) < count,
+        "transactions": transactions,
+        "note": "Unconfirmed. Local node mempool view; it is not consensus state and may change or disappear.",
+    })
+}
+
+fn explorer_stats(node: &Node, cached: &mut ExplorerBlock) -> Result<Value, &'static str> {
+    let source = node.source();
+    let chain = source.chain().map_err(|_| "unavailable")?;
+    let tip = chain.tip();
+    if let Some((cached_tip, value)) = &cached.stats
+        && *cached_tip == tip
+    {
+        return Ok(value.clone());
+    }
+    let height = chain.height();
+    let floor = source.history_floor().map_err(|_| "unavailable")?;
+    let start_height = height
+        .saturating_sub(EXPLORER_STATS_WINDOW)
+        .max(floor)
+        .max(1);
+    let intervals = height.saturating_sub(start_height);
+    let unavailable = |reason: &'static str| {
+        json!({
+            "estimated": true,
+            "available": false,
+            "reason": reason,
+            "tip": hex(&tip),
+            "height": height.to_string(),
+            "sample_blocks": intervals.to_string(),
+            "window_from_height": start_height.to_string(),
+            "minimum_intervals": EXPLORER_STATS_MIN_INTERVALS,
+            "note": "Not enough validated history for a bounded network estimate.",
+        })
+    };
+    if intervals < EXPLORER_STATS_MIN_INTERVALS {
+        let value = unavailable("insufficient-history");
+        return Ok(value);
+    }
+    let Ok(start_id) = chain.ancestor(tip, start_height) else {
+        let value = unavailable("insufficient-history");
+        return Ok(value);
+    };
+    let Some(start_header) = source
+        .indexed_header(start_id)
+        .map_err(|_| "unavailable")?
+    else {
+        let value = unavailable("insufficient-history");
+        return Ok(value);
+    };
+    let Some(tip_header) = source.indexed_header(tip).map_err(|_| "unavailable")? else {
+        let value = unavailable("insufficient-history");
+        return Ok(value);
+    };
+    let Some(seconds) = tip_header.timestamp.checked_sub(start_header.timestamp) else {
+        let value = unavailable("no-elapsed-time");
+        return Ok(value);
+    };
+    if seconds == 0 {
+        let value = unavailable("no-elapsed-time");
+        return Ok(value);
+    }
+    let window_work = if tip_header.work >= start_header.work {
+        Some(tip_header.work.clone() - start_header.work.clone())
+    } else {
+        None
+    };
+    let Some(window_work) = window_work else {
+        let value = unavailable("insufficient-work");
+        return Ok(value);
+    };
+    if window_work.bits() == 0 {
+        let value = unavailable("insufficient-work");
+        return Ok(value);
+    }
+    // The tip block's own work equals its validated target's expected hashes.
+    let difficulty = chain
+        .ancestor(tip, height.saturating_sub(1))
+        .ok()
+        .and_then(|parent| source.indexed_header(parent).ok().flatten())
+        .and_then(|parent| {
+            (tip_header.work >= parent.work)
+                .then(|| tip_header.work.clone() - parent.work.clone())
+        })
+        .filter(|work| work.bits() > 0);
+    let Some(difficulty) = difficulty else {
+        let value = unavailable("insufficient-work");
+        return Ok(value);
+    };
+    let hashrate = window_work.clone() / seconds;
+    let hashrate_text = hashrate.to_string();
+    let hashrate_human = human_hashrate(&hashrate_text);
+    let interval = format_milliseconds(seconds, intervals);
+    let value = json!({
+        "estimated": true,
+        "available": true,
+        "method": "validated-chainwork-over-header-time",
+        "tip": hex(&tip),
+        "height": height.to_string(),
+        "window_from_height": start_height.to_string(),
+        "sample_blocks": intervals.to_string(),
+        "elapsed_seconds": seconds.to_string(),
+        "minimum_intervals": EXPLORER_STATS_MIN_INTERVALS,
+        "difficulty": difficulty.to_string(),
+        "difficulty_scope": "expected-hashes-per-block",
+        "average_block_interval_seconds": interval,
+        "estimated_hashrate": hashrate_text,
+        "estimated_hashrate_human": hashrate_human,
+        "estimated_hashrate_unit": "hashes/second",
+        "note": "Estimate from validated headers and cumulative chainwork, not a precise measurement.",
+    });
+    cached.stats = Some((tip, value.clone()));
+    Ok(value)
+}
+
+fn format_milliseconds(seconds: u64, intervals: u64) -> String {
+    if intervals == 0 {
+        return "0.000".into();
+    }
+    let millis = u128::from(seconds) * 1_000 / u128::from(intervals);
+    format!("{}.{:03}", millis / 1_000, millis % 1_000)
+}
+
+/// Stable presentation of an exact integer hash rate. Formatting only; the
+/// estimate itself is always computed from validated chain state.
+fn human_hashrate(decimal: &str) -> String {
+    const UNITS: [&str; 7] = ["H/s", "kH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s"];
+    let digits = decimal.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    if digits.len() <= 3 {
+        return format!("{digits} H/s");
+    }
+    let unit = ((digits.len() - 1) / 3).min(6);
+    let whole_len = digits.len() - unit * 3;
+    let fraction = digits[whole_len..whole_len + 2].trim_end_matches('0');
+    let whole = &digits[..whole_len];
+    if fraction.is_empty() {
+        format!("{whole} {}", UNITS[unit])
+    } else {
+        format!("{whole}.{fraction} {}", UNITS[unit])
+    }
+}
+
+fn explorer_transaction(node: &Node, params: Option<&Value>, cached: &mut ExplorerBlock) -> Result<Value, &'static str> {
+    use monario_address::{Address, Receiver};
+    const PAGE: usize = 64;
+    let id = params_id(params)?;
+    let params = params.ok_or("invalid-params")?;
+    let number = |name| {
+        params.get(name).and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("invalid-params")
+    };
+    let pos = number("position")?;
+    let offset = number("offset")?;
+    let network = match params.get("network").and_then(Value::as_str) {
+        Some("main") => monario_address::Network::Main,
+        Some("test") => monario_address::Network::Test,
+        Some("regtest") => monario_address::Network::Regtest,
+        _ => return Err("invalid-params"),
+    };
+    if cached.block.as_ref().is_none_or(|(hash, _)| *hash != id) {
+        let source = node.source();
+        let chain = source.chain().map_err(|_| "unavailable")?;
+        let raw = source.authenticated_block_bytes(id).map_err(|_| "unavailable")?;
+        let block = monario_chain::wire::decode(&raw, chain.limits(), &crate::V6Verifier)
+            .map_err(|_| "unavailable")?;
+        cached.block = Some((id, block));
+        cached.transaction = None;
+    }
+    let (_, block) = cached.block.as_ref().ok_or("unavailable")?;
+    let raw_tx = block.transactions.get(pos).ok_or("not-found")?;
+    if cached.transaction.as_ref().is_none_or(|(position, _)| *position != pos) {
+        let tx = monario_v6::public_transaction(raw_tx).map_err(|_| "unavailable")?;
+        cached.transaction = Some((pos, tx));
+    }
+    let (_, tx) = cached.transaction.as_ref().ok_or("unavailable")?;
+    if offset > tx.inputs.len().max(tx.outputs.len()) {
+        return Err("invalid-params");
+    }
+    let inputs = tx.inputs.iter().skip(offset).take(PAGE).map(|point| {
+        json!({"id": hex(&point.transaction), "n": point.index})
+    }).collect::<Vec<_>>();
+    let outputs = tx.outputs.iter().skip(offset).take(PAGE).map(|(atoms, receiver)| {
+        let address = receiver.map(|r| Address::new(network, Receiver::Transparent(r)).encode());
+        json!({"atoms": atoms.to_string(), "address": address})
+    }).collect::<Vec<_>>();
+    Ok(json!({
+        "id": hex(&tx.id), "coinbase": tx.coinbase, "shielded": tx.shielded,
+        "size_bytes": raw_tx.len(), "input_count": tx.inputs.len(), "output_count": tx.outputs.len(),
+        "inputs": inputs, "outputs": outputs,
     }))
 }
 

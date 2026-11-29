@@ -128,6 +128,41 @@ pub fn transaction_id(bytes: &[u8]) -> Result<Hash, Error> {
     Ok(*decode(bytes)?.txid().as_ref())
 }
 
+/// Public data from one canonical transaction, without shielded ciphertexts.
+/// The caller must separately authenticate its block and inclusion.
+pub struct PublicTransaction {
+    pub id: Hash,
+    pub coinbase: bool,
+    pub shielded: bool,
+    pub inputs: Vec<OutPoint>,
+    pub outputs: Vec<(u64, Option<coinbase::CoinbaseReceiver>)>,
+}
+
+/// Decode transparent references and outputs for a bounded chain index.
+pub fn public_transaction(bytes: &[u8]) -> Result<PublicTransaction, Error> {
+    let tx = decode(bytes)?;
+    let mut record = PublicTransaction {
+        id: *tx.txid().as_ref(),
+        coinbase: false,
+        shielded: tx.ironwood_bundle().is_some(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+    };
+    if let Some(bundle) = tx.transparent_bundle() {
+        record.coinbase = bundle.is_coinbase();
+        if !record.coinbase {
+            record.inputs.extend(bundle.vin.iter().map(|input| OutPoint {
+                transaction: *input.prevout().hash(),
+                index: input.prevout().n(),
+            }));
+        }
+        record.outputs.extend(bundle.vout.iter().map(|output| {
+            (u64::from(output.value()), output.recipient_address())
+        }));
+    }
+    Ok(record)
+}
+
 /// Canonical effects ID and transparent references ONLY, without authorization,
 /// proof, ownership, expiry or contextual validation. Never apply as effects.
 pub fn transaction_references(bytes: &[u8]) -> Result<(Hash, Vec<OutPoint>), Error> {

@@ -2246,12 +2246,19 @@ dependencies = [
 name = "monario-wallet-gui"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "eframe",
+ "getrandom 0.4.3",
  "monario-address",
  "monario-randomx",
  "rfd",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq",
+ "url",
  "zeroize",
 ]
 

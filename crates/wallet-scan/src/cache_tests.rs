@@ -11,6 +11,38 @@ fn wallet(dir: &std::path::Path) -> WalletStore {
     )
     .unwrap()
 }
+
+fn with_legacy_binding(scanner: &Scanner, cache: &[u8]) -> Vec<u8> {
+    let mut binding = b"Monario/wallet-scan/v1\0".to_vec();
+    binding.extend(scanner.profile);
+    binding.extend(scanner.root);
+    for limit in [
+        scanner.limits.accounts,
+        scanner.limits.transparent_addresses,
+        scanner.limits.unspent_coins,
+        scanner.limits.unspent_notes,
+    ] {
+        binding.extend((limit as u64).to_le_bytes());
+    }
+    binding.extend((scanner.accounts.len() as u32).to_le_bytes());
+    for account in &scanner.accounts {
+        binding.extend(account.id.to_le_bytes());
+        binding.extend(account.viewing.to_bytes());
+        binding.extend((account.scripts.len() as u32).to_le_bytes());
+        for (script, (scope, index)) in &account.scripts {
+            binding.extend((script.len() as u32).to_le_bytes());
+            binding.extend(script);
+            binding.push(u8::from(*scope == Scope::Internal));
+            binding.extend(index.to_le_bytes());
+        }
+    }
+    let current_len = u32::from_le_bytes(cache[..4].try_into().unwrap()) as usize;
+    let mut migrated = Vec::with_capacity(cache.len() + binding.len());
+    migrated.extend((binding.len() as u32).to_le_bytes());
+    migrated.extend(binding);
+    migrated.extend_from_slice(&cache[4 + current_len..]);
+    migrated
+}
 pub(super) fn legacy_cache(s: &Scanner, source: &DurableChain<V6Verifier>) -> Zeroizing<Vec<u8>> {
     let mut child = s.state.clone();
     let mut snapshots = VecDeque::new();
@@ -48,6 +80,16 @@ fn incremental_cache_restores_private_witnesses_appends_and_replays_reorgs() {
     let mut first = scanner(&source, 7);
     first.sync(&source, 100).unwrap();
     first.save_cache(&store, &source, [0; 32]).unwrap();
+    let mut expanded = Scanner::new(
+        &source,
+        Network::Main,
+        vec![WatchAccount::from_seed(store.expose_seed().unwrap(), Network::Main, 0, 3, 2).unwrap()],
+        limits(),
+    )
+    .unwrap();
+    assert!(expanded.restore_cache(&store, &source, [0; 32]).unwrap());
+    assert_eq!(expanded.scanned_tip(), first.scanned_tip());
+    assert!(!expanded.cache_was_migrated());
     let saved = store.load_scan_cache([0; 32]).unwrap().unwrap();
     let mut cached = scanner(&source, 7);
     assert!(cached.restore_cache(&store, &source, [0; 32]).unwrap());
@@ -96,6 +138,41 @@ fn incremental_cache_restores_private_witnesses_appends_and_replays_reorgs() {
     assert!(store.reservations().unwrap().is_empty());
 }
 #[test]
+fn legacy_address_scoped_cache_migrates_without_replaying_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = wallet(dir.path());
+    let mut source = DurableChain::open(
+        &dir.path().join("chain.sqlite"),
+        config(),
+        root(),
+        V6Verifier,
+        2000,
+    )
+    .unwrap();
+    let mut model = Model::new();
+    model.accept(&mut source, 1, &[]);
+    model.accept(&mut source, 2, &[]);
+    model.accept(&mut source, 3, &[fixture("deposit")]);
+
+    let mut original = scanner(&source, 7);
+    original.sync(&source, 100).unwrap();
+    let cached_tip = original.scanned_tip();
+    let old_format = with_legacy_binding(&original, &original.encode_cache().unwrap());
+    store.save_scan_cache([0; 32], &old_format).unwrap();
+
+    let mut restored = scanner(&source, 7);
+    assert!(restored.restore_cache(&store, &source, [0; 32]).unwrap());
+    assert_eq!(restored.scanned_tip(), cached_tip);
+    assert!(restored.cache_was_migrated());
+    restored.save_cache(&store, &source, [0; 32]).unwrap();
+
+    let mut reopened = scanner(&source, 7);
+    assert!(reopened.restore_cache(&store, &source, [0; 32]).unwrap());
+    assert_eq!(reopened.scanned_tip(), cached_tip);
+    assert!(!reopened.cache_was_migrated());
+}
+
+#[test]
 fn cache_scope_limits_unknown_tips_and_malformed_state_fail_safely() {
     let dir = tempfile::tempdir().unwrap();
     let store = wallet(dir.path());
@@ -131,7 +208,8 @@ fn cache_scope_limits_unknown_tips_and_malformed_state_fail_safely() {
         limits(),
     )
     .unwrap();
-    assert!(!changed.restore_cache(&store, &source, [0; 32]).unwrap());
+    assert!(changed.restore_cache(&store, &source, [0; 32]).unwrap());
+    assert_eq!(changed.scanned_tip(), s.scanned_tip());
     let original = s.encode_cache().unwrap();
     let binding_len = u32::from_le_bytes(original[..4].try_into().unwrap()) as usize;
     let mut unknown = original.to_vec();

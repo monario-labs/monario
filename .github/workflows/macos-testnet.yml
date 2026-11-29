@@ -58,11 +58,12 @@ jobs:
           CARGO_NET_OFFLINE=true sh tools/package_macos.sh
 
           archive="monario-testnet-desktop-macos-$EXPECTED_ARCH.zip"
+          update="monario-testnet-update-macos-$EXPECTED_ARCH.monupd"
           artifacts="$RUNNER_TEMP/monario-artifacts"
           mkdir "$artifacts"
-          cp "$CARGO_TARGET_DIR/$archive" "$artifacts/$archive"
+          cp "$CARGO_TARGET_DIR/$archive" "$CARGO_TARGET_DIR/$update" "$artifacts/"
           cd "$artifacts"
-          shasum -a 256 "$archive" > SHA256SUMS
+          shasum -a 256 "$archive" "$update" > SHA256SUMS
           shasum -a 256 -c SHA256SUMS
 
       - name: Upload verified preview and checksum

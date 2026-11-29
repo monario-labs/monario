@@ -32,8 +32,16 @@ with (private / "credential.frame").open("rb") as credential:
         "--enable-rpc", "--rpc-bind", "127.0.0.1:9100", "--rpc-token-file", "explorer.token",
     ], stdin=credential, stdout=subprocess.DEVNULL)
 
+index = [sys.executable, "-B", "/opt/explorer/explorer_index.py"]
+database = "/replica/explorer-index.sqlite"
+indexer = subprocess.Popen(index + [
+    "sync", "--path", database, "--port", "9100", "--profile", profile,
+    "--token-file", "/replica/identity/explorer.token",
+])
+api = subprocess.Popen(index + ["serve", "--path", database, "--socket", "/snapshots/search.sock"])
+
 try:
-    while not stop.is_set() and peer.poll() is None:
+    while not stop.is_set() and all(p.poll() is None for p in (peer, indexer, api)):
         try:
             subprocess.run([
                 sys.executable, "-B", "/opt/explorer/publish.py", "--port", "9100",
@@ -43,9 +51,18 @@ try:
         except subprocess.TimeoutExpired:
             print("Explorer snapshot timed out.", file=sys.stderr)
         for _ in range(30):
-            if stop.wait(1) or peer.poll() is not None:
+            if stop.wait(1) or any(p.poll() is not None for p in (peer, indexer, api)):
                 break
 finally:
+    for child in (api, indexer):
+        if child.poll() is None:
+            child.terminate()
+    for child in (api, indexer):
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
     if peer.poll() is None:
         peer.terminate()
         try:

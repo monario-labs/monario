@@ -1,6 +1,6 @@
 //! Rebuild a scoped, confirmed balance from an independently pinned local chain.
 use super::*;
-use monario_chain::storage::{DurableChain, TrustedCheckpoint};
+use monario_chain::storage::{DurableChain, StorageError, TrustedCheckpoint};
 use monario_v6::V6Verifier;
 use monario_wallet_scan::{Limits, Scanner, WatchAccount};
 use std::{
@@ -207,8 +207,8 @@ pub(super) fn open(options: &Options) -> Result<DurableChain<V6Verifier>, Error>
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Scan)?
         .as_secs();
-    if let Some(commitment) = options.checkpoint {
-        DurableChain::open_with_checkpoint(
+    let opened = if let Some(commitment) = options.checkpoint {
+        DurableChain::open_read_only_with_checkpoint(
             &path,
             manifest.config,
             manifest.root,
@@ -218,9 +218,12 @@ pub(super) fn open(options: &Options) -> Result<DurableChain<V6Verifier>, Error>
             monario_node::cli::STATE_CHECKPOINT_LIMITS,
         )
     } else {
-        DurableChain::open(&path, manifest.config, manifest.root, V6Verifier, now)
-    }
-    .map_err(|_| Error::Scan)
+        DurableChain::open_read_only(&path, manifest.config, manifest.root, V6Verifier, now)
+    };
+    opened.map_err(|error| match error {
+        StorageError::Busy => Error::ScanBusy,
+        _ => Error::Scan,
+    })
 }
 
 #[derive(Serialize)]
@@ -288,18 +291,30 @@ pub(super) fn prepare(
         return Err(Error::Scan);
     }
     let checkpoint = store.checkpoint().map_err(storage)?;
-    if let Some(progress) = store.account_progress().map_err(storage)?.get(&account)
-        && (progress.transparent_external > u64::from(options.external)
-            || progress.transparent_internal > u64::from(options.internal))
-    {
-        return Err(Error::Scan);
-    }
+    // Always include every issued transparent address, even when an older GUI
+    // saved a smaller discovery window. Keep expansion within derivation bounds.
+    let progress = store
+        .account_progress()
+        .map_err(storage)?
+        .get(&account)
+        .copied()
+        .unwrap_or_default();
+    let external = u32::try_from(progress.transparent_external)
+        .ok()
+        .filter(|count| *count <= 10_000)
+        .ok_or(Error::Scan)?
+        .max(options.external);
+    let internal = u32::try_from(progress.transparent_internal)
+        .ok()
+        .filter(|count| *count <= 10_000)
+        .ok_or(Error::Scan)?
+        .max(options.internal);
     let watch = WatchAccount::from_seed(
         store.expose_seed().map_err(storage)?,
         checkpoint.network,
         account,
-        options.external,
-        options.internal,
+        external,
+        internal,
     )
     .map_err(|_| Error::Scan)?;
     let mut scanner = Scanner::new(
@@ -315,10 +330,13 @@ pub(super) fn prepare(
     )
     .map_err(|_| Error::Scan)?;
     let context = options.checkpoint.unwrap_or([0; 32]);
-    let restored = !options.rescan
-        && scanner
-            .restore_cache(store, source, context)
-            .map_err(|_| Error::Scan)?;
+    // The authenticated scan cache is an optimization. On a failed validation,
+    // rebuild from the validated root rather than blocking balance recovery.
+    let restored = if options.rescan {
+        false
+    } else {
+        scanner.restore_cache(store, source, context).unwrap_or(false)
+    };
     let previous_tip = scanner.scanned_tip();
     let progress = scanner.sync(source, options.blocks).map_err(scan_error)?;
     if !progress.complete {

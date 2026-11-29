@@ -2,8 +2,9 @@
 //!
 //! The GUI never links wallet or consensus internals and never reimplements
 //! cryptography. It builds bounded argument vectors, feeds passwords only through
-//! the documented stdin frames, and parses public JSON receipts. Nothing here
-//! creates genesis, a chain database, a listener or a live network on its own.
+//! the documented stdin frames, and parses public JSON receipts. First-run
+//! Testnet setup may request a height-zero database; runtime activation remains
+//! an explicit managed-node operation.
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -441,8 +442,20 @@ fn address_network(network: Network) -> monario_address::Network {
     }
 }
 
-/// A shielded recipient must decode as a private receiver on the selected
-/// network. Transparent addresses, other networks and padded text are refused.
+/// A payment recipient must decode on the selected network. This accepts both
+/// receiver types so private inputs can be withdrawn to transparent addresses.
+pub fn validate_payment_recipient(address: &str, network: Network) -> Result<(), BackendError> {
+    if address.is_empty() || address.len() > 128 || address.trim() != address {
+        return Err(BackendError::Invalid("enter a payment address".into()));
+    }
+    monario_address::Address::decode(address, address_network(network))
+        .map(|_| ())
+        .map_err(|_| {
+            BackendError::Invalid("invalid payment address for the selected network".into())
+        })
+}
+
+/// A shielded payment output must use a private receiver.
 pub fn validate_private_recipient(address: &str, network: Network) -> Result<(), BackendError> {
     if address.is_empty() || address.len() > 128 || address.trim() != address {
         return Err(BackendError::Invalid(
@@ -1066,6 +1079,9 @@ pub struct NodeStatus {
     pub profile: String,
     pub tip: String,
     pub height: String,
+    /// Highest connected peer announcement; untrusted and display-only.
+    #[serde(default)]
+    pub peer_height: Option<String>,
     pub peers: usize,
     pub stopped: bool,
     #[serde(default)]
@@ -1154,6 +1170,7 @@ pub struct LiveChain {
     pub height: u64,
     pub tip: String,
     pub peers: usize,
+    pub peer_height: Option<u64>,
 }
 
 /// Accept a snapshot as live only when the exact managed pid and profile emitted
@@ -1177,6 +1194,7 @@ pub fn live_chain(
         height,
         tip: status.tip.clone(),
         peers: status.peers,
+        peer_height: status.peer_height.as_deref().and_then(canonical_height),
     })
 }
 
@@ -1837,10 +1855,25 @@ pub fn node_identity_create(
         peers_file.to_owned(),
         "--password-stdin".into(),
     ];
-    Ok(
-        CommandSpec::new(Program::Node, args)
-            .with_secrets(vec![password.clone(), password.clone()]),
-    )
+    Ok(CommandSpec::new(Program::Node, args).with_secrets(one(password)))
+}
+
+pub fn node_chain_init(
+    node: &NodeRef,
+    manifest: &str,
+    root_ceremony: &str,
+    password: &Zeroizing<String>,
+) -> Result<CommandSpec, BackendError> {
+    validate_filename(manifest)?;
+    validate_filename(root_ceremony)?;
+    let mut args = node_base("chain-init", node)?;
+    args.extend([
+        "--manifest".into(),
+        manifest.to_owned(),
+        "--root-ceremony".into(),
+        root_ceremony.to_owned(),
+    ]);
+    Ok(CommandSpec::new(Program::Node, args).with_secrets(one(password)))
 }
 
 pub fn node_identity_info(
@@ -2372,8 +2405,8 @@ pub fn plan_shielded(
     })
 }
 
-/// Request document for a shielded send. It uses the same `construct` schema
-/// with `funding.pool = "private"`; change is always private.
+/// Request document for private-note funding. The recipient may be transparent
+/// or private; change always returns privately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShieldedRequest {
     pub network: Network,
@@ -2403,12 +2436,10 @@ impl ShieldedRequest {
                 ));
             }
         }
-        validate_private_recipient(&self.recipient, self.network)?;
+        validate_payment_recipient(&self.recipient, self.network)?;
         validate_atoms(self.amount_atoms)?;
         if self.fee_atoms == 0 {
-            return Err(BackendError::Invalid(
-                "the fee must be positive".into(),
-            ));
+            return Err(BackendError::Invalid("the fee must be positive".into()));
         }
         if self.expiry_height == 0 {
             return Err(BackendError::Invalid(

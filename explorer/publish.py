@@ -15,6 +15,8 @@ HEIGHT = re.compile(r"0|[1-9][0-9]{0,19}")
 LIMIT = 24
 MAX_REPLY = 65536
 TESTNET_ADDRESS = re.compile(r"testmont1[023456789acdefghjklmnpqrstuvwxyz]{40,60}")
+COMPACT_TARGET = re.compile(r"[0-9a-f]{8}")
+MAX_BLOCK_BYTES = 5_000_000
 
 
 def hash_id(value):
@@ -60,6 +62,20 @@ def read_tip(query, profile):
     return hash_id(status.get("tip")), height(status.get("height"))
 
 
+def block_header(header):
+    if not isinstance(header, dict):
+        raise ValueError("missing authenticated block header")
+    timestamp = header.get("timestamp")
+    height(timestamp)
+    version, bits, size = (header.get(key) for key in ("version", "bits", "size_bytes"))
+    if (type(version) is not int or not 0 <= version < 2**32
+            or not isinstance(bits, str) or not COMPACT_TARGET.fullmatch(bits)
+            or type(size) is not int or not 145 <= size <= MAX_BLOCK_BYTES):
+        raise ValueError("invalid authenticated block header")
+    return {"timestamp": timestamp, "version": version, "bits": bits,
+            "merkle_root": hash_id(header.get("merkle_root")), "size_bytes": size}
+
+
 def transactions(query, block_id):
     result = query("block-transactions", {"id": block_id, "network": "test"})
     count = result.get("transaction_count")
@@ -82,7 +98,8 @@ def transactions(query, block_id):
         if address is not None and (not isinstance(address, str) or not TESTNET_ADDRESS.fullmatch(address)):
             raise ValueError("invalid coinbase recipient")
         public_outputs.append({"atoms": atoms, "address": address})
-    return {"transaction_count": count, "transaction_ids": rows,
+    return {"header": block_header(result.get("header")),
+            "transaction_count": count, "transaction_ids": rows,
             "coinbase_output_count": output_count, "coinbase_outputs": public_outputs}
 
 
@@ -96,12 +113,13 @@ def snapshot(query, profile):
             raise ValueError("block height does not follow the validated tip")
         parent = hash_id(block.get("parent"))
         blocks.append({"id": cursor, "height": str(expected_height), "parent": parent,
+                       "confirmations": str(tip_height - expected_height + 1),
                        "commitment": hash_id(block.get("commitment")),
                        **transactions(query, cursor)})
         cursor = parent
     if read_tip(query, profile) != (tip, tip_height):
         raise ValueError("chain changed during snapshot")
-    return {"version": 2, "network": "testnet", "profile": profile, "tip": tip, "height": str(tip_height),
+    return {"version": 3, "network": "testnet", "profile": profile, "tip": tip, "height": str(tip_height),
             "generated_at": datetime.now(timezone.utc).isoformat(), "blocks": blocks}
 
 

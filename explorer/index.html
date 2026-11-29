@@ -3,32 +3,76 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Inspect the validated tip and recent blocks on the Monario testnet.">
+  <meta name="theme-color" content="#131613">
+  <meta name="description" content="Inspect the validated tip, pending mempool, indexed block history and transparent addresses of the Monario testnet.">
   <title>Testnet Explorer · Monario</title>
   <link rel="icon" href="monario-mark.png">
-  <link rel="stylesheet" href="style.css?v=2">
-  <script src="explorer.js?v=2" defer></script>
+  <link rel="stylesheet" href="style.css?v=7">
+  <script src="explorer-validation.js?v=4" defer></script>
+  <script src="explorer.js?v=8" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header><div class="shell header">
     <a class="brand" href="https://monario.org/"><img src="monario-mark.png" alt="" width="37" height="37">Monario</a>
     <p class="network">Testnet</p>
   </div></header>
-  <main class="shell">
+  <main class="shell" id="main-content">
     <section class="intro">
       <div><h1>Block explorer</h1><p>Follow the Monario testnet chain.</p></div>
       <div class="height"><span>Chain height</span><strong id="height">—</strong></div>
     </section>
-    <section aria-labelledby="recent">
-      <div class="section-heading">
-        <div><h2 id="recent">Recent blocks</h2><p id="status" role="status">Loading chain data…</p></div>
-        <form id="search" role="search">
-          <label for="query">Filter recent blocks</label>
-          <div class="search-field"><input id="query" type="search" maxlength="64" placeholder="Height, block hash or transaction ID" autocomplete="off" spellcheck="false"></div>
-        </form>
+    <section class="live" aria-label="Network estimates and pending transactions">
+      <div class="panel">
+        <h2>Network estimates</h2>
+        <p class="estimate-note">Calculated by the validating node from confirmed headers and cumulative work. Approximate, not a precise measurement.</p>
+        <div id="network" role="status">Waiting for validated network data…</div>
       </div>
-      <ul id="blocks" aria-label="Blocks"></ul>
-      <p id="empty" hidden></p>
+      <div class="panel">
+        <h2>Mempool</h2>
+        <p class="estimate-note">Unconfirmed transactions from one node's local mempool. They are not in a block and may change or disappear.</p>
+        <div id="mempool" role="status">Waiting for the node mempool…</div>
+      </div>
+    </section>
+    <section class="lookups" aria-label="Search the blockchain">
+      <form id="search" role="search">
+        <label for="query">Search the blockchain</label>
+        <div class="search-field">
+          <input id="query" name="q" type="search" inputmode="search" enterkeyhint="search" maxlength="64" placeholder="Search block height, hash, tx ID, or address…" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <button type="submit">Search</button>
+        </div>
+      </form>
+      <p id="search-status" role="status"></p>
+      <div id="search-result" hidden></div>
+    </section>
+    <nav class="tabs" role="tablist" aria-label="Explorer views">
+      <button type="button" role="tab" id="tab-blocks" data-view-tab="blocks" tabindex="0" aria-selected="true" aria-controls="view-blocks">Blocks</button>
+      <button type="button" role="tab" id="tab-addresses" data-view-tab="addresses" tabindex="-1" aria-selected="false" aria-controls="view-addresses">Addresses</button>
+    </nav>
+    <div id="view-blocks" role="tabpanel" aria-labelledby="tab-blocks">
+      <section aria-labelledby="recent">
+        <div class="section-heading">
+          <div><h2 id="recent">Recent blocks</h2><p id="status" role="status">Loading chain data…</p></div>
+        </div>
+        <ul id="blocks" aria-label="Blocks"></ul>
+        <p id="empty" hidden></p>
+      </section>
+      <section aria-labelledby="history-title">
+        <div class="section-heading">
+          <div><h2 id="history-title">Indexed block history</h2><p id="history-status" role="status">Loading indexed blocks…</p></div>
+          <div class="lookup-pages" id="history-pages"></div>
+        </div>
+        <ul id="history" aria-label="Indexed block history"></ul>
+      </section>
+    </div>
+    <section id="view-addresses" role="tabpanel" aria-labelledby="tab-addresses" hidden>
+      <div class="section-heading">
+        <div><h2 id="addresses-title">Transparent addresses</h2><p id="addresses-status" role="status">Loading confirmed transparent addresses…</p></div>
+        <div class="lookup-pages" id="addresses-pages"></div>
+      </div>
+      <p class="estimate-note">Confirmed transparent addresses in ascending address order. Shielded addresses and pending activity are never listed.</p>
+      <p class="estimate-note">Balances include confirmed unspent mining rewards that may still be immature, so a wallet’s available-to-spend amount can be lower.</p>
+      <ul id="addresses" aria-label="Transparent addresses"></ul>
     </section>
   </main>
   <footer class="shell">Monario <span>·</span> Testnet explorer</footer>

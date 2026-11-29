@@ -96,6 +96,7 @@ pub enum Error {
     RecoveryLocked,
     Output,
     Scan,
+    ScanBusy,
     /// The node was opened with a bounded header window that no longer covers
     /// this wallet's scan cursor.
     ScanHistory,
@@ -118,6 +119,9 @@ impl Error {
             }
             Self::Scan => {
                 "validated balance scan unavailable, incomplete or outside configured limits"
+            }
+            Self::ScanBusy => {
+                "the local node is opening or updating the chain; wait until it is ready, then refresh the balance"
             }
             Self::ScanHistory => {
                 "the node no longer retains the history this wallet needs; rescan against a node that retains full history"

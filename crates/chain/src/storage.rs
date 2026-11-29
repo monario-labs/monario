@@ -3,7 +3,11 @@
 use super::*;
 use num_bigint::BigUint;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::{path::Path, time::Duration};
+use std::{
+    fs::{self, File, OpenOptions},
+    path::Path,
+    time::Duration,
+};
 #[cfg(test)]
 mod service_tests;
 mod snapshot;
@@ -18,6 +22,8 @@ pub enum StorageError {
     Consensus(Error),
     Identity,
     Corrupt,
+    Busy,
+    ReadOnly,
     UnsupportedEngine,
     Poisoned,
     CheckpointBusy,
@@ -54,10 +60,41 @@ impl From<Error> for StorageError {
 pub struct DurableChain<V: TransactionVerifier> {
     chain: Chain<V>,
     db: Connection,
+    _lock: Option<File>,
+    read_only: bool,
     poisoned: bool,
     /// `(pruned_below, boundary block id)` once block bodies were pruned.
     pruning: Option<(u64, Hash)>,
 }
+
+fn database_lock(path: &Path) -> Result<File, StorageError> {
+    let parent = path.parent().ok_or(StorageError::Identity)?;
+    let mut name = path.file_name().ok_or(StorageError::Identity)?.to_os_string();
+    name.push(".lock");
+    let lock_path = parent.join(name);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+            return Err(StorageError::Identity);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(StorageError::Identity),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path).map_err(|_| StorageError::Identity)?;
+    if !file.metadata().map_err(|_| StorageError::Identity)?.is_file() {
+        return Err(StorageError::Identity);
+    }
+    file.try_lock().map_err(|_| StorageError::Busy)?;
+    Ok(file)
+}
+
 /// Local receipt from pruning block bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PruneReceipt {
@@ -146,20 +183,90 @@ impl<V: TransactionVerifier> DurableChain<V> {
         pow: &mut P,
         snapshot: Option<(TrustedCheckpoint, SnapshotLimits)>,
     ) -> Result<Self, StorageError> {
+        Self::open_recovered_mode(path, config, root, verifier, now, pow, snapshot, false)
+    }
+    /// Open an independently validated read-only snapshot while the node owns
+    /// the writable database. SQLite WAL readers see one consistent tip.
+    pub fn open_read_only(
+        path: &Path,
+        config: Config,
+        root: Root,
+        verifier: V,
+        now: u64,
+    ) -> Result<Self, StorageError> {
+        let mut pow = PowEngine::default();
+        let mut recovered = Self::open_recovered_mode(
+            path, config, root, verifier, now, &mut pow, None, true,
+        )?;
+        recovered.chain.pow = pow;
+        Ok(recovered)
+    }
+    /// Read-only counterpart of checkpoint-assisted recovery.
+    pub fn open_read_only_with_checkpoint(
+        path: &Path,
+        config: Config,
+        root: Root,
+        verifier: V,
+        now: u64,
+        trusted: TrustedCheckpoint,
+        limits: SnapshotLimits,
+    ) -> Result<Self, StorageError> {
+        let mut pow = PowEngine::default();
+        let mut recovered = Self::open_recovered_mode(
+            path,
+            config,
+            root,
+            verifier,
+            now,
+            &mut pow,
+            Some((trusted, limits)),
+            true,
+        )?;
+        recovered.chain.pow = pow;
+        Ok(recovered)
+    }
+    fn open_recovered_mode<P: PowCheck>(
+        path: &Path,
+        config: Config,
+        root: Root,
+        verifier: V,
+        now: u64,
+        pow: &mut P,
+        snapshot: Option<(TrustedCheckpoint, SnapshotLimits)>,
+        read_only: bool,
+    ) -> Result<Self, StorageError> {
         let mut chain = Chain::new(config.clone(), root, verifier)?;
         // This floor includes SQLite's WAL-reset fix. No dynamic/system SQLite.
         if rusqlite::version_number() < 3_051_003 {
             return Err(StorageError::UnsupportedEngine);
         }
-        let mut db = Connection::open_with_flags(
-            path,
+        // Writers take an exclusive sidecar lock to prevent concurrent state
+        // mutation. Read-only snapshots rely on SQLite WAL reader locks so they
+        // can coexist with that single writer.
+        let lock = if read_only {
+            None
+        } else {
+            Some(database_lock(path)?)
+        };
+        let flags = if read_only {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        };
+        let mut db = Connection::open_with_flags(path, flags)?;
         db.busy_timeout(Duration::from_millis(250))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA locking_mode=EXCLUSIVE;")?;
+        if read_only {
+            db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN DEFERRED;")?;
+        } else {
+            // The advisory sidecar lock enforces one writer while allowing
+            // independent SQLite WAL readers such as wallet balance scans.
+            db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA locking_mode=NORMAL;")?;
+        }
         let application: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let tables: i64 = db.query_row(
@@ -167,6 +274,9 @@ impl<V: TransactionVerifier> DurableChain<V> {
             [],
             |r| r.get(0),
         )?;
+        if read_only && tables == 0 {
+            return Err(StorageError::Identity);
+        }
         if (application != APPLICATION_ID || version != SCHEMA)
             && !(application == 0 && version == 0 && tables == 0)
         {
@@ -181,10 +291,12 @@ impl<V: TransactionVerifier> DurableChain<V> {
                 return Err(StorageError::Identity);
             }
         }
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA foreign_keys=ON;")?;
+        if !read_only {
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA foreign_keys=ON;")?;
+        }
         let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         let sync: i64 = db.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
-        if mode != "wal" || sync != 2 {
+        if mode != "wal" || (!read_only && sync != 2) {
             return Err(StorageError::UnsupportedEngine);
         }
         let identity = identity(&config, root);
@@ -295,11 +407,19 @@ impl<V: TransactionVerifier> DurableChain<V> {
         }
         drop(rows);
         drop(statement);
-        ensure_index(&mut db, &chain, records)?;
+        if read_only {
+            if !index_matches(&db, &chain, records)? {
+                return Err(StorageError::Corrupt);
+            }
+        } else {
+            ensure_index(&mut db, &chain, records)?;
+        }
         chain.pow = PowEngine::default();
         Ok(Self {
             chain,
             db,
+            _lock: lock,
+            read_only,
             poisoned: false,
             pruning: pruned,
         })
@@ -435,6 +555,9 @@ impl<V: TransactionVerifier> DurableChain<V> {
         &mut self,
         limits: SnapshotLimits,
     ) -> Result<TrustedCheckpoint, StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         if self.poisoned {
             return Err(StorageError::Poisoned);
         }
@@ -575,6 +698,9 @@ impl<V: TransactionVerifier> DurableChain<V> {
     /// storage you control, every commitment you may still need to open this
     /// database: a deleted checkpoint can no longer authenticate a restore.
     pub fn prune_checkpoints(&mut self, keep: usize) -> Result<(usize, usize), StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         if self.poisoned {
             return Err(StorageError::Poisoned);
         }
@@ -639,6 +765,9 @@ impl<V: TransactionVerifier> DurableChain<V> {
         keep: u64,
         limits: SnapshotLimits,
     ) -> Result<PruneReceipt, StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         self.prune_below_hooked(height, keep, limits, |_| {})
     }
     fn prune_below_hooked(
@@ -718,15 +847,17 @@ impl<V: TransactionVerifier> DurableChain<V> {
         })
     }
     pub fn submit(&mut self, block: Block, now: u64) -> Result<Accepted, StorageError> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         let mut pow = std::mem::take(&mut self.chain.pow);
         let result = self.submit_checked(block, now, &mut pow);
         self.chain.pow = pow;
         result
     }
     /// Select the existing interpreter or W^X JIT for subsequent PoW checks.
-    /// The default remains the interpreter. This drops the old VM/cache, does not
-    /// change consensus identity/state, and is not persisted or a validation bypass.
-    /// Opening/replaying an existing database happens before this explicit choice.
+    /// The default is secure W^X JIT with an interpreter fallback if JIT setup
+    /// is unavailable. This choice does not change consensus identity or state.
     pub fn set_verification_mode(&mut self, mode: VerificationMode) -> Result<(), StorageError> {
         if self.poisoned {
             return Err(StorageError::Poisoned);
@@ -1189,7 +1320,10 @@ mod tests {
     fn explicit_verification_mode_resets_vm_preserves_profile_and_rejects_poisoned_owner() {
         let dir = tempfile::tempdir().unwrap();
         let mut source = open(&dir.path().join("mode.sqlite"));
-        assert!(source.chain.pow.mode.is_none());
+        assert!(matches!(
+            source.chain.pow.mode,
+            Some(VerificationMode::SecureJit)
+        ));
         let profile = source.profile_id().unwrap();
         let tip = source.chain().unwrap().tip();
         source

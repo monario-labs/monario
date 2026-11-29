@@ -159,12 +159,151 @@ fn block_transactions_returns_authenticated_coinbase_and_public_recipient() {
     let result = &result["result"];
     assert_eq!(result["ids"], json!([expected]));
     assert_eq!(result["transaction_count"], 1);
+    assert_eq!(result["header"]["timestamp"], "1105");
+    assert_eq!(result["header"]["version"], candidate.block.header.version);
+    assert_eq!(result["header"]["bits"], format!("{:08x}", candidate.block.header.bits));
+    assert_eq!(result["header"]["merkle_root"], hex(&candidate.block.header.merkle_root));
+    assert_eq!(result["header"]["size_bytes"], block.len());
     assert_eq!(result["coinbase_output_count"], 1);
     let output = &result["coinbase_outputs"][0];
     assert_eq!(output["atoms"], "100");
     assert_eq!(output["address"], recipient.encode());
     assert_eq!(call_for(root().id, "test")["error"], "not-found");
     assert_eq!(call_for(block_id, "invalid")["error"], "invalid-params");
+    let by_height = call(&node, json!({"id":1,"method":"explorer-hash","params":{"height":"1"}}));
+    assert_eq!(by_height["result"]["id"], hex(&block_id));
+    let public = call(&node, json!({"id":2,"method":"explorer-transaction",
+        "params":{"id":hex(&block_id),"position":0,"offset":0,"network":"test"}}));
+    assert_eq!(public["result"]["id"], expected);
+    assert_eq!(public["result"]["input_count"], 0);
+    assert_eq!(public["result"]["output_count"], 1);
+    assert_eq!(public["result"]["outputs"][0]["address"], recipient.encode());
+}
+
+#[test]
+fn explorer_stats_require_minimum_history_and_match_validated_work() {
+    use crate::tests::{REAL, append, root};
+    let _serial = REAL.lock().unwrap();
+    let (_dir, mut node) = crate::tests::node();
+
+    let initial = call(&node, json!({"id": 1, "method": "explorer-stats"}));
+    assert_eq!(initial["ok"], true);
+    assert_eq!(initial["result"]["available"], false);
+    assert_eq!(initial["result"]["reason"], "insufficient-history");
+    assert_eq!(initial["result"]["estimated"], true);
+    assert_eq!(initial["result"]["height"], "0");
+
+    let mut parent = root().id;
+    for _ in 0..4 {
+        parent = append(&mut node, parent, vec![], 0);
+    }
+
+    let mut cache = ExplorerBlock::default();
+    let line = serde_json::to_vec(&json!({"id": 2, "method": "explorer-stats"})).unwrap();
+    let result = serde_json::from_slice::<Value>(&handle_request_cached(&node, &line, &mut cache))
+        .unwrap()["result"]
+        .clone();
+    assert_eq!(result["available"], true);
+    assert_eq!(result["estimated"], true);
+    assert_eq!(result["height"], "4");
+    assert_eq!(result["window_from_height"], "1");
+    assert_eq!(result["sample_blocks"], "3");
+    assert_eq!(result["minimum_intervals"], 2);
+    assert_eq!(result["difficulty_scope"], "expected-hashes-per-block");
+    assert!(result["note"].as_str().unwrap().contains("Estimate"));
+
+    let source = node.source();
+    let chain = source.chain().unwrap();
+    let tip = chain.tip();
+    let tip_header = source.indexed_header(tip).unwrap().unwrap();
+    let block = source.stored_block(tip).unwrap();
+    let expected_difficulty = monario_pow::Target::from_compact(block.header.bits)
+        .unwrap()
+        .work();
+    assert_eq!(result["difficulty"], expected_difficulty.to_string());
+    let start_header = source
+        .indexed_header(chain.ancestor(tip, 1).unwrap())
+        .unwrap()
+        .unwrap();
+    let seconds = tip_header.timestamp - start_header.timestamp;
+    let work = tip_header.work.clone() - start_header.work.clone();
+    assert_eq!(result["estimated_hashrate"], (work / seconds).to_string());
+    assert_eq!(result["elapsed_seconds"], seconds.to_string());
+    let millis = u128::from(seconds) * 1_000 / 3;
+    assert_eq!(
+        result["average_block_interval_seconds"],
+        json!(format!("{}.{:03}", millis / 1_000, millis % 1_000))
+    );
+
+    // A new validated tip must not reuse the previous estimate.
+    append(&mut node, parent, vec![], 0);
+    let next = serde_json::from_slice::<Value>(&handle_request_cached(&node, &line, &mut cache))
+        .unwrap()["result"]
+        .clone();
+    assert_eq!(next["height"], "5");
+    assert_eq!(next["available"], true);
+}
+
+#[test]
+fn explorer_mempool_is_labelled_and_bounded() {
+    let (_dir, node) = crate::tests::node();
+    let empty = call(&node, json!({"id": 1, "method": "explorer-mempool"}))["result"].clone();
+    assert_eq!(empty["unconfirmed"], true);
+    assert_eq!(empty["status"], "pending");
+    assert_eq!(empty["scope"], "local-mempool-view");
+    assert_eq!(empty["count"], 0);
+    assert_eq!(empty["transactions"], json!([]));
+    assert_eq!(empty["truncated"], false);
+
+    for params in [
+        json!({"offset": "0"}),
+        json!({"limit": 0}),
+        json!({"limit": 25}),
+        json!({"offset": 100_001}),
+        json!({"unknown": 1}),
+        json!({"offset": -1}),
+    ] {
+        let bad = call(
+            &node,
+            json!({"id": 2, "method": "explorer-mempool", "params": params}),
+        );
+        assert_eq!(bad["error"], "invalid-params");
+    }
+}
+
+#[test]
+fn mempool_page_reports_only_pending_identifiers_and_sizes() {
+    let page = mempool_page(
+        (1u8..=5).map(|index| ([index; 32], usize::from(index) * 10)),
+        5,
+        1,
+        2,
+    );
+    assert_eq!(page["count"], 5);
+    assert_eq!(page["offset"], 1);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["transactions"].as_array().unwrap().len(), 2);
+    assert_eq!(page["transactions"][0]["id"], hex(&[2; 32]));
+    assert_eq!(page["transactions"][0]["size_bytes"], 20);
+    assert!(page["transactions"][0].get("address").is_none());
+    assert!(page["transactions"][0].get("raw").is_none());
+
+    let all = mempool_page((1u8..=2).map(|index| ([index; 32], 10)), 2, 0, 10);
+    assert_eq!(all["truncated"], false);
+    let beyond = mempool_page(std::iter::empty::<([u8; 32], usize)>(), 0, 5, 10);
+    assert_eq!(beyond["transactions"], json!([]));
+    assert_eq!(beyond["truncated"], false);
+}
+
+#[test]
+fn hashrate_and_interval_labels_are_deterministic() {
+    assert_eq!(human_hashrate("0"), "0 H/s");
+    assert_eq!(human_hashrate("999"), "999 H/s");
+    assert_eq!(human_hashrate("1000"), "1 kH/s");
+    assert_eq!(human_hashrate("1234567"), "1.23 MH/s");
+    assert_eq!(human_hashrate("1000000000"), "1 GH/s");
+    assert_eq!(format_milliseconds(315, 3), "105.000");
+    assert_eq!(format_milliseconds(1, 3), "0.333");
 }
 
 #[test]

@@ -10,6 +10,7 @@ services:
       - "${MONARIO_EXPLORER_ROOT:?set explorer root}/private:/replica:rw"
       - "${MONARIO_EXPLORER_ROOT:?set explorer root}/publish.py:/opt/explorer/publish.py:ro"
       - "${MONARIO_EXPLORER_ROOT:?set explorer root}/run-replica.py:/opt/explorer/run-replica.py:ro"
+      - "${MONARIO_EXPLORER_ROOT:?set explorer root}/explorer_index.py:/opt/explorer/explorer_index.py:ro"
       - "${MONARIO_EXPLORER_ROOT:?set explorer root}/snapshots:/snapshots:rw"
     read_only: true
     security_opt:

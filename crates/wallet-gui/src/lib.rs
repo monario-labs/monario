@@ -7,16 +7,20 @@
 
 pub mod app;
 pub mod backend;
+mod compact;
+mod onboarding_files;
 pub mod pages;
 pub mod state;
 pub mod theme;
-mod onboarding_files;
-mod compact;
+mod updater;
 mod wallet_tools;
 
 use eframe::egui;
 
 pub fn run() -> eframe::Result<()> {
+    if updater::launch_staged_version() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1320.0, 860.0])

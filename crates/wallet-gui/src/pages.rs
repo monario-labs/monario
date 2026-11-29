@@ -252,7 +252,11 @@ fn folder_field(ui: &mut egui::Ui, label: &str, folder: &mut String, wallet_subf
         if ui.add(setup_button(ui, "Browse…", false)).clicked()
             && let Some(path) = rfd::FileDialog::new().set_title(label).pick_folder()
         {
-            let path = if wallet_subfolder { path.join("Monario Wallets") } else { path };
+            let path = if wallet_subfolder {
+                path.join("Monario Wallets")
+            } else {
+                path
+            };
             if let Some(text) = path.to_str() {
                 *folder = text.to_owned();
             }
@@ -323,7 +327,9 @@ fn spendable_rows(
         let range = compact::list(ui, id, len, 3);
         render(ui, range);
     } else {
-        egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| render(ui, 0..len));
+        egui::ScrollArea::vertical()
+            .max_height(190.0)
+            .show(ui, |ui| render(ui, 0..len));
     }
 }
 
@@ -335,30 +341,34 @@ fn section_card(ui: &mut egui::Ui, tab: &str, add: impl FnOnce(&mut egui::Ui)) {
 
 impl GuiApp {
     pub(crate) fn overview(&mut self, ui: &mut egui::Ui) {
-        page_header(
-            ui,
-            "Wallet overview",
-            "Balances reflect your last validated chain scan.",
-        );
+        page_header(ui, "Wallet", "Your balances and recent activity.");
 
         let balance = self.balance.clone();
         let address = self.addresses.first().cloned();
         let node_running = self.node.is_some();
         let busy = self.is_busy();
+        let balance_scanning = self.balance_scan_inflight || self.inputs_scan_inflight;
+        let address_queued = self.queued_address.is_some();
         let scan_configured = self.state.source.validate().is_ok();
         let live = self.live_chain_now();
         let scanned = self.scanned_height();
 
-        let mut refresh = false;
         let mut derive = false;
         let mut copy: Option<String> = None;
         let mut go_node = false;
         let mut stop = false;
+        let mut payment_page = None;
 
-        section_card(ui, "Balance", |ui| {
-            ui.label(theme::section("Confirmed balance"));
+        let mut balance_panel = |ui: &mut egui::Ui, go_node: &mut bool| {
+            if !compact::includes(ui, "Balance") {
+                return;
+            }
+            theme::balance_card(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(theme::section("Total wallet balance"));
             if let Some(balance) = &balance {
-                ui.label(theme::amount(&format!("{} MONAR", backend::format_monar(balance.total()))));
+                ui.label(theme::amount(&format!("{} MONAR", backend::format_monar(balance.total_funds()))));
+                theme::key_value(ui, "Available now", &atom_text(balance.total()));
                 ui.add_space(6.0);
                 ui.columns(2, |columns| {
                     theme::inset(&columns[0]).show(&mut columns[0], |ui| {
@@ -373,7 +383,10 @@ impl GuiApp {
                     });
                 });
                 if balance.immature > 0 {
-                    theme::key_value(ui, "Mining rewards awaiting maturity", &atom_text(balance.immature));
+                    theme::key_value(ui, "Immature mining rewards", &atom_text(balance.immature));
+                    ui.label(theme::caption(
+                        "Immature rewards are included in total funds but cannot be spent until coinbase maturity.",
+                    ));
                 }
                 if balance.pending > 0 {
                     theme::key_value(ui, "Pending reservations", &balance.pending.to_string());
@@ -384,21 +397,32 @@ impl GuiApp {
                     GuiApp::short(&balance.tip)
                 )));
             } else {
-                ui.label(theme::title("Balance unavailable"));
+                ui.label(theme::amount("— MONAR"));
                 ui.label(theme::caption(if scan_configured {
-                    "Refresh your balance to scan the configured chain."
+                    if balance_scanning {
+                        "Scanning the locally validated chain for your balance…"
+                    } else {
+                        "Balance appears automatically after the wallet validates the chain."
+                    }
                 } else {
                     "Connect a validated chain source to see your balance. You can create receive addresses offline."
                 }));
             }
             ui.add_space(6.0);
-            if scan_configured {
-                refresh = ui.add_enabled(!busy, theme::button_secondary("Refresh balance")).clicked();
-            } else if ui.add(theme::button_secondary("Set up balance scanning")).clicked() {
-                go_node = true;
-            }
-        });
-        ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(theme::button_primary("Send")).clicked() {
+                    payment_page = Some(Page::Send);
+                }
+                if ui.add(theme::button_secondary("Receive")).clicked() {
+                    payment_page = Some(Page::Receive);
+                }
+                if !scan_configured && ui.add(theme::button_secondary("Set up balance scanning")).clicked() {
+                    *go_node = true;
+                }
+            });
+            });
+            ui.add_space(12.0);
+        };
 
         let mut receive = |ui: &mut egui::Ui| {
             section_card(ui, "Receive", |ui| {
@@ -419,11 +443,18 @@ impl GuiApp {
                     ));
                 }
                 derive = ui
-                    .add_enabled(!busy, theme::button_primary("New transparent address"))
+                    .add_enabled(
+                        !busy || (balance_scanning && !address_queued),
+                        theme::button_primary(if address_queued {
+                            "Address request queued…"
+                        } else {
+                            "New transparent address"
+                        }),
+                    )
                     .clicked();
             });
         };
-        let mut node = |ui: &mut egui::Ui| {
+        let mut node = |ui: &mut egui::Ui, go_node: &mut bool| {
             section_card(ui, "Local node", |ui| {
                 ui.label(theme::section("Local node"));
                 ui.label(theme::subtitle(if node_running {
@@ -437,9 +468,30 @@ impl GuiApp {
                     let (height, peers) = GuiApp::chain_readout(true, live.as_ref());
                     theme::key_value(ui, "Local height", &height);
                     theme::key_value(ui, "Connected peers", &peers);
+                    theme::key_value(
+                        ui,
+                        "Peer-reported height",
+                        &live
+                            .as_ref()
+                            .and_then(|chain| chain.peer_height)
+                            .map(|height| height.to_string())
+                            .unwrap_or_else(|| {
+                                if node_running && live.is_none() {
+                                    "available after local validation".into()
+                                } else {
+                                    "not advertised".into()
+                                }
+                            }),
+                    );
                 } else {
                     ui.label(theme::caption(
-                        "Manage the node and chain used by this wallet.",
+                        if self.state.node.is_some() && self.state.node_auto_start {
+                            "Starts after unlock once the chain database is ready. Testnet uses signed peers; other networks need pinned peers."
+                        } else if self.state.node.is_some() {
+                            "Start the configured node from Node settings."
+                        } else {
+                            "Set up a local node and pinned peers in Node settings."
+                        },
                     ));
                 }
                 if let Some(height) = scanned {
@@ -449,29 +501,60 @@ impl GuiApp {
                     .add(theme::button_secondary("Open node settings"))
                     .clicked()
                 {
-                    go_node = true;
+                    *go_node = true;
                 }
                 if node_running && ui.add(theme::button_danger(ui, "Stop node")).clicked() {
                     stop = true;
                 }
             });
         };
-        if !compact::is_active(ui) && ui.available_width() >= 720.0 {
-            ui.columns(2, |columns| {
-                receive(&mut columns[0]);
-                node(&mut columns[1]);
+        let activity = |ui: &mut egui::Ui| {
+            section_card(ui, "Activity", |ui| {
+                ui.label(theme::section("Recent activity"));
+                if self.activity.is_empty() {
+                    ui.label(theme::caption("No wallet activity in this session."));
+                }
+                for (index, entry) in self.activity.iter().rev().take(6).enumerate() {
+                    if index > 0 {
+                        theme::divider(ui);
+                    }
+                    ui.label(theme::caption(entry));
+                }
+            });
+        };
+        if !compact::is_active(ui) && ui.available_width() >= 820.0 {
+            let usable_width = ui.available_width() - ui.spacing().item_spacing.x;
+            let primary_width = usable_width * 0.6;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(primary_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(primary_width);
+                        balance_panel(ui, &mut go_node);
+                        activity(ui);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(usable_width - primary_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(usable_width - primary_width);
+                        receive(ui);
+                        node(ui, &mut go_node);
+                    },
+                );
             });
         } else {
+            balance_panel(ui, &mut go_node);
             receive(ui);
-            node(ui);
+            node(ui, &mut go_node);
+            activity(ui);
         }
 
         if let Some(text) = copy {
             ui.ctx().copy_text(text);
             self.success("Address copied to the clipboard.");
-        }
-        if refresh {
-            self.refresh_balance();
         }
         if derive {
             self.new_address(AddressKind::Transparent);
@@ -482,19 +565,8 @@ impl GuiApp {
 
         if go_node {
             self.page = Page::Node;
-        }
-
-        if compact::is_active(ui) && compact::includes(ui, "Activity") && self.activity.is_empty() {
-            ui.label(theme::caption("No wallet activity in this session."));
-        }
-        if !self.activity.is_empty() {
-            section_card(ui, "Activity", |ui| {
-                ui.label(theme::section("RECENT ACTIVITY"));
-                ui.add_space(4.0);
-                for entry in self.activity.iter().rev().take(6) {
-                    ui.label(theme::caption(entry));
-                }
-            });
+        } else if let Some(page) = payment_page {
+            self.page = page;
         }
     }
 
@@ -503,7 +575,7 @@ impl GuiApp {
         page_header(
             ui,
             "Send MONAR",
-            "Choose the funding pool for each payment. A shielded send never falls back to transparent funds, and a transparent send never spends notes.",
+            "Move funds between transparent and private addresses. Transparent → private shields value; private → transparent withdraws value. Each send uses only its selected funding pool.",
         );
 
         let busy = self.is_busy();
@@ -533,7 +605,7 @@ impl GuiApp {
                     "Spends public transparent outputs. The recipient and amount are public. Change follows the Change setting under Advanced settings."
                 }
                 backend::FundingPool::Shielded => {
-                    "Spends only your private notes, so amounts stay hidden. The recipient must be a private address on this network, and change always returns privately."
+                    "Spends only private notes. Send to a private address to keep the payment shielded, or to a transparent address to withdraw publicly. Change always returns privately."
                 }
             }));
         });
@@ -545,45 +617,45 @@ impl GuiApp {
         let scan_configured = self.state.source.validate().is_ok();
         let inputs_height = self.inputs_height;
         let construct = self.construct.clone();
-        let mut load = false;
+        let mut refresh_inputs = false;
+        let mut amount_changed = false;
+        let mut fee_changed = false;
         let mut sign = false;
 
         let mut funding = |app: &mut Self, ui: &mut egui::Ui| {
             section_card(ui, "Funds", |ui| {
                 ui.label(theme::section("Spendable funds"));
-                ui.horizontal_wrapped(|ui| {
-                    if scan_configured {
-                        load = ui
-                            .add_enabled(
-                                !busy,
-                                theme::button_secondary("Scan for spendable outputs"),
-                            )
-                            .clicked();
-                    } else if ui
+                if !scan_configured {
+                    if ui
                         .add(theme::button_secondary("Set up chain source"))
                         .clicked()
                     {
                         app.page = Page::Node;
                     }
-                });
+                }
                 if let Some(height) = inputs_height {
                     theme::key_value(ui, "Validated tip", &GuiApp::short(&app.inputs_tip));
                     theme::key_value(ui, "Height", &height.to_string());
+                    refresh_inputs = ui
+                        .add_enabled(!busy, theme::button_secondary("Update spendable funds"))
+                        .clicked();
                 } else {
-                    ui.label(theme::caption(if scan_configured {
-                        "Scan the local chain to find funds available to spend."
-                    } else {
-                        "Set up a chain source in Node before sending."
-                    }));
+                    ui.label(theme::caption(
+                        if app.inputs_scan_inflight || app.balance_scan_inflight {
+                            "Checking your spendable funds against the validated chain…"
+                        } else if scan_configured {
+                            "Spendable funds are checked automatically when you open Send."
+                        } else {
+                            "Set up a chain source in Node before sending."
+                        },
+                    ));
                 }
             });
 
             if mode == backend::FundingPool::Shielded {
                 section_card(ui, "Funds", |ui| {
                     ui.label(theme::section("Select private notes"));
-                    ui.label(theme::caption(
-                        "Each note is shown by its amount only. Reserved notes belong to a signed transaction and can't be selected.",
-                    ));
+                    ui.label(theme::caption("Select private notes to send. Reserved notes belong to a signed transaction."));
                     ui.add_space(4.0);
                     if notes.is_empty() {
                         ui.label(theme::caption(if inputs_height.is_some() {
@@ -593,67 +665,59 @@ impl GuiApp {
                         }));
                     } else {
                         spendable_rows(ui, "shielded-notes", notes.len(), |ui, range| {
-                                for index in range {
-                                    let note = &notes[index];
-                                    let mut selected = app.send_notes.contains(&note.nullifier);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !busy && note.selectable(),
-                                                egui::Checkbox::without_text(&mut selected),
-                                            )
-                                            .changed()
-                                        {
+                            for index in range {
+                                let note = &notes[index];
+                                let mut selected = app.send_notes.contains(&note.nullifier);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_enabled_ui(!busy && note.selectable(), |ui| {
+                                        if ui.checkbox(&mut selected, "").changed() {
                                             if selected {
                                                 app.send_notes.insert(note.nullifier.clone());
                                             } else {
                                                 app.send_notes.remove(&note.nullifier);
                                             }
+                                            app.auto_inputs_selection = false;
                                         }
-                                        ui.label(theme::caption(&format!("Note {}", index + 1)));
-                                        ui.label(theme::caption(if note.selectable() {
-                                            "spendable"
-                                        } else {
-                                            "reserved"
-                                        }));
-                                        ui.label(theme::mono(&atom_text(note.atoms)));
                                     });
-                                }
-                            });
+                                    ui.label(theme::caption(&format!("Note {}", index + 1)));
+                                    ui.label(theme::caption(if note.selectable() {
+                                        "spendable"
+                                    } else {
+                                        "reserved"
+                                    }));
+                                    ui.label(theme::mono(&atom_text(note.atoms)));
+                                });
+                            }
+                        });
                     }
                 });
             } else {
-            section_card(ui, "Funds", |ui| {
-                ui.label(theme::section("Select transparent outputs"));
-                ui.label(theme::caption(
-                "Select outputs that are mature and aren't already reserved by a signed transaction.",
-            ));
-                ui.add_space(4.0);
-                if coins.is_empty() {
-                    ui.label(theme::caption(if inputs_height.is_some() {
-                        "No unspent transparent outputs found."
+                section_card(ui, "Funds", |ui| {
+                    ui.label(theme::section("Select transparent outputs"));
+                    ui.label(theme::caption("A small set of mature, unreserved outputs is selected to cover the amount and fee. You can adjust it."));
+                    ui.add_space(4.0);
+                    if coins.is_empty() {
+                        ui.label(theme::caption(if inputs_height.is_some() {
+                            "No unspent transparent outputs found."
+                        } else {
+                            "Outputs appear here after scanning."
+                        }));
                     } else {
-                        "Outputs appear here after scanning."
-                    }));
-                } else {
-                    spendable_rows(ui, "transparent-outputs", coins.len(), |ui, range| {
+                        spendable_rows(ui, "transparent-outputs", coins.len(), |ui, range| {
                             for coin in &coins[range] {
                                 let key = (coin.transaction.clone(), coin.index);
                                 let mut selected = app.send_coins.contains(&key);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !busy && coin.selectable(),
-                                            egui::Checkbox::without_text(&mut selected),
-                                        )
-                                        .changed()
-                                    {
-                                        if selected {
-                                            app.send_coins.insert(key.clone());
-                                        } else {
-                                            app.send_coins.remove(&key);
+                                    ui.add_enabled_ui(!busy && coin.selectable(), |ui| {
+                                        if ui.checkbox(&mut selected, "").changed() {
+                                            if selected {
+                                                app.send_coins.insert(key.clone());
+                                            } else {
+                                                app.send_coins.remove(&key);
+                                            }
+                                            app.auto_inputs_selection = false;
                                         }
-                                    }
+                                    });
                                     ui.label(theme::mono(&GuiApp::short(&coin.transaction)));
                                     ui.label(theme::caption(&format!("#{}", coin.index)));
                                     let note = if !coin.mature_next_block {
@@ -668,8 +732,8 @@ impl GuiApp {
                                 });
                             }
                         });
-                }
-            });
+                    }
+                });
             }
         };
         let mut payment = |app: &mut Self, ui: &mut egui::Ui| {
@@ -706,21 +770,30 @@ impl GuiApp {
                             ));
                         } else if recipient.starts_with(private) {
                             ui.label(theme::caption(
-                                "Private address format. The selected transparent inputs remain public.",
+                                "Shielding: recipient and amount become private; transparent inputs remain publicly visible.",
                             ));
                         }
                     }
                     backend::FundingPool::Shielded => {
-                        theme::field(ui, &mut app.send_address, &format!("{private}…"));
+                        theme::field(
+                            ui,
+                            &mut app.send_address,
+                            &format!("{private}… or {transparent}…"),
+                        );
                         let recipient = app.send_address.trim();
                         if recipient.is_empty() {
                             ui.label(theme::caption(
-                                "Enter a private address on this network. Transparent addresses are refused.",
+                                "A private address keeps the output shielded. A transparent address withdraws funds publicly.",
                             ));
                         } else {
-                            match backend::validate_private_recipient(recipient, app.form_network) {
+                            match backend::validate_payment_recipient(recipient, app.form_network) {
+                                Ok(()) if recipient.starts_with(private) => {
+                                    ui.label(theme::caption(
+                                        "Private recipient: payment amount is shielded.",
+                                    ))
+                                }
                                 Ok(()) => ui.label(theme::caption(
-                                    "Valid private recipient. The amount stays hidden.",
+                                    "Transparent recipient: this withdrawal is public.",
                                 )),
                                 Err(error) => ui.label(theme::caption(&error.to_string())),
                             };
@@ -730,9 +803,11 @@ impl GuiApp {
                 ui.add_space(4.0);
                 ui.columns(2, |columns| {
                     columns[0].label(theme::caption("Amount (MONAR)"));
-                    theme::field(&mut columns[0], &mut app.send_amount, "0.0");
+                    amount_changed =
+                        theme::field(&mut columns[0], &mut app.send_amount, "0.0").changed();
                     columns[1].label(theme::caption("Fee (MONAR)"));
-                    theme::field(&mut columns[1], &mut app.send_fee, "0.001");
+                    fee_changed =
+                        theme::field(&mut columns[1], &mut app.send_fee, "0.001").changed();
                 });
                 egui::CollapsingHeader::new("Advanced transaction settings").show(ui, |ui| {
                     ui.add_space(4.0);
@@ -745,10 +820,8 @@ impl GuiApp {
                         if mode == backend::FundingPool::Shielded {
                             columns[2].label(theme::caption("Private, required"));
                         } else {
-                            columns[2].checkbox(
-                                &mut app.state.send_change_private,
-                                "Private change",
-                            );
+                            columns[2]
+                                .checkbox(&mut app.state.send_change_private, "Private change");
                         }
                     });
                 });
@@ -760,14 +833,26 @@ impl GuiApp {
                     &format!("{} MONAR", backend::format_monar(balance_atoms)),
                 );
                 let ready = match mode {
-                    backend::FundingPool::Transparent => balance_atoms > 0,
+                    backend::FundingPool::Transparent => {
+                        let required =
+                            backend::parse_monar(&app.send_amount)
+                                .ok()
+                                .and_then(|amount| {
+                                    backend::parse_monar(&app.send_fee)
+                                        .ok()
+                                        .and_then(|fee| amount.checked_add(fee))
+                                });
+                        let enough = required.is_some_and(|required| balance_atoms >= required);
+                        if !enough && !app.send_amount.trim().is_empty() {
+                            ui.label(theme::caption(
+                                "The selected funds do not cover the amount and fee.",
+                            ));
+                        }
+                        enough
+                    }
                     backend::FundingPool::Shielded => match app.shielded_draft() {
                         Ok(plan) => {
-                            theme::key_value(
-                                ui,
-                                "Private change",
-                                &atom_text(plan.change_atoms),
-                            );
+                            theme::key_value(ui, "Private change", &atom_text(plan.change_atoms));
                             true
                         }
                         Err(error) => {
@@ -779,21 +864,16 @@ impl GuiApp {
                     },
                 };
                 ui.add_space(8.0);
-                ui.checkbox(
-                    &mut app.confirm_reserve,
-                    "Reserve the selected inputs when signing",
-                );
                 ui.add_space(6.0);
                 if ui
                 .add_enabled(
                     !busy
                         && scan_configured
                         && inputs_height.is_some()
-                        && app.confirm_reserve
                         && ready,
                     theme::button_primary("Sign transaction"),
                 )
-                .on_disabled_hover_text("Scan for funds, select outputs, and confirm input reservation before signing.")
+                .on_disabled_hover_text("Wait for the scan, enter a valid payment, and select enough spendable funds.")
                 .clicked()
             {
                 sign = true;
@@ -812,79 +892,80 @@ impl GuiApp {
 
         let mut estimator = |ui: &mut egui::Ui| {
             card(ui, |ui| {
-            ui.label(theme::caption(
+                ui.label(theme::caption(
                 "Historical fee samples from the active validated branch. This is a heuristic, not mempool policy or an inclusion guarantee.",
             ));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let quarter = (ui.available_width() - 3.0 * (ui.spacing().item_spacing.x + 10.0)) / 4.0;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(quarter, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Blocks"));
-                        theme::field(ui, &mut self.fee_blocks, "20");
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(quarter, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Samples"));
-                        theme::field(ui, &mut self.fee_samples, "200");
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(quarter, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Tx bytes"));
-                        theme::field(ui, &mut self.fee_tx_bytes, "250");
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(quarter, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Floor (MONAR)"));
-                        theme::field(ui, &mut self.fee_floor, "0");
-                    },
-                );
-            });
-            ui.add_space(6.0);
-            if ui
-                .add_enabled(
-                    !busy && scan_configured,
-                    theme::button_secondary("Estimate fee"),
-                )
-                .clicked()
-            {
-                self.estimate_fee();
-            }
-            if let Some(result) = &self.fee_result {
-                let text = |key: &str| {
-                    result
-                        .get(key)
-                        .map(|value| {
-                            value
-                                .as_u64()
-                                .map(|n| n.to_string())
-                                .or_else(|| value.as_str().map(str::to_owned))
-                                .or_else(|| value.as_bool().map(|b| b.to_string()))
-                                .unwrap_or_else(|| value.to_string())
-                        })
-                        .unwrap_or_else(|| "—".into())
-                };
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let quarter =
+                        (ui.available_width() - 3.0 * (ui.spacing().item_spacing.x + 10.0)) / 4.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(quarter, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Blocks"));
+                            theme::field(ui, &mut self.fee_blocks, "20");
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(quarter, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Samples"));
+                            theme::field(ui, &mut self.fee_samples, "200");
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(quarter, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Tx bytes"));
+                            theme::field(ui, &mut self.fee_tx_bytes, "250");
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(quarter, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Floor (MONAR)"));
+                            theme::field(ui, &mut self.fee_floor, "0");
+                        },
+                    );
+                });
                 ui.add_space(6.0);
-                theme::key_value(ui, "Rate samples", &text("rate_sample_count"));
-                theme::key_value(ui, "Enough data", &text("enough_data"));
-                theme::key_value(ui, "Median atoms/KB", &text("median_atoms_per_kb"));
-                theme::key_value(ui, "P75 atoms/KB", &text("p75_atoms_per_kb"));
-                theme::key_value(ui, "Suggested atoms", &text("suggested_fee_atoms"));
-            }
+                if ui
+                    .add_enabled(
+                        !busy && scan_configured,
+                        theme::button_secondary("Estimate fee"),
+                    )
+                    .clicked()
+                {
+                    self.estimate_fee();
+                }
+                if let Some(result) = &self.fee_result {
+                    let text = |key: &str| {
+                        result
+                            .get(key)
+                            .map(|value| {
+                                value
+                                    .as_u64()
+                                    .map(|n| n.to_string())
+                                    .or_else(|| value.as_str().map(str::to_owned))
+                                    .or_else(|| value.as_bool().map(|b| b.to_string()))
+                                    .unwrap_or_else(|| value.to_string())
+                            })
+                            .unwrap_or_else(|| "—".into())
+                    };
+                    ui.add_space(6.0);
+                    theme::key_value(ui, "Rate samples", &text("rate_sample_count"));
+                    theme::key_value(ui, "Enough data", &text("enough_data"));
+                    theme::key_value(ui, "Median atoms/KB", &text("median_atoms_per_kb"));
+                    theme::key_value(ui, "P75 atoms/KB", &text("p75_atoms_per_kb"));
+                    theme::key_value(ui, "Suggested atoms", &text("suggested_fee_atoms"));
+                }
             });
         };
         if compact::is_active(ui) {
@@ -896,10 +977,14 @@ impl GuiApp {
         }
 
         if compact::is_active(ui) && compact::includes(ui, "Signed") && construct.is_none() {
-            ui.label(theme::caption("No transaction has been signed in this session."));
+            ui.label(theme::caption(
+                "No transaction has been signed in this session.",
+            ));
         }
         if compact::is_active(ui) && compact::includes(ui, "Status") && self.last_status.is_none() {
-            ui.label(theme::caption("Check a signed transaction to see its status here."));
+            ui.label(theme::caption(
+                "Check a signed transaction to see its status here.",
+            ));
         }
         if let Some(construct) = &construct {
             section_card(ui, "Signed", |ui| {
@@ -957,8 +1042,12 @@ impl GuiApp {
             });
         }
 
-        if load {
+        if refresh_inputs {
             self.refresh_spendable_outputs();
+        }
+        if amount_changed || fee_changed {
+            self.auto_inputs_selection = true;
+            self.select_send_inputs_for_amount();
         }
         if sign {
             self.construct_payment();
@@ -972,6 +1061,8 @@ impl GuiApp {
             "Create a transparent or private address to share with the sender.",
         );
         let busy = self.is_busy();
+        let balance_scanning = self.balance_scan_inflight;
+        let address_queued = self.queued_address.is_some();
         let mut transparent = false;
         let mut private = false;
         let mut copy: Option<String> = None;
@@ -982,13 +1073,27 @@ impl GuiApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy, theme::button_primary("Transparent address"))
+                    .add_enabled(
+                        !busy || (balance_scanning && !address_queued),
+                        theme::button_primary(if address_queued {
+                            "Address request queued…"
+                        } else {
+                            "Transparent address"
+                        }),
+                    )
                     .clicked()
                 {
                     transparent = true;
                 }
                 if ui
-                    .add_enabled(!busy, theme::button_secondary("Private address"))
+                    .add_enabled(
+                        !busy || (balance_scanning && !address_queued),
+                        theme::button_secondary(if address_queued {
+                            "Address request queued…"
+                        } else {
+                            "Private address"
+                        }),
+                    )
                     .clicked()
                 {
                     private = true;
@@ -1350,7 +1455,11 @@ impl GuiApp {
                             Some(backend::PoolPhase::Offline) => "offline",
                             Some(backend::PoolPhase::Rejected) => "rejected",
                             Some(backend::PoolPhase::Unknown) | None => {
-                                if pool.connected { "yes" } else { "no" }
+                                if pool.connected {
+                                    "yes"
+                                } else {
+                                    "no"
+                                }
                             }
                         };
                         theme::key_value(ui, "Pool connection", connection);
@@ -1385,7 +1494,7 @@ impl GuiApp {
         page_header(
             ui,
             "Node settings",
-            "Configure the chain used for wallet scans and manage your local node.",
+            "Your wallet’s local node keeps balances and transactions up to date.",
         );
         let busy = self.is_busy();
         let running = self.node.is_some();
@@ -1397,369 +1506,417 @@ impl GuiApp {
         let mut pull_remote = false;
         let mut stop = false;
         let mut copy: Option<String> = None;
+        let mut auto_start_changed = false;
 
-        section_card(ui, "Identity", |ui| {
-            ui.label(theme::section("NODE IDENTITY"));
-            ui.label(theme::caption(
-                "Set up a local node identity to sync and submit transactions.",
-            ));
-            ui.add_space(4.0);
-            ui.label(theme::caption("Directory"));
-            theme::field(ui, &mut self.node_dir, "C:\\Monario\\node");
-            ui.add_space(4.0);
-            ui.label(theme::caption("Validation profile"));
-            theme::field(ui, &mut self.node_profile, "64 lowercase hex");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Peers file"));
-                        theme::field(ui, &mut self.node_peers, "peers.json");
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Chain manifest"));
-                        theme::field(ui, &mut self.node_manifest, "chain.json");
-                    },
-                );
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Public key (existing)"));
-                        theme::field(ui, &mut self.node_public_key, "64 lowercase hex");
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Revision"));
-                        theme::field(ui, &mut self.node_revision, "0");
-                    },
-                );
-            });
-            ui.add_space(4.0);
-            ui.label(theme::caption("Submission inbox name"));
-            theme::field(ui, &mut self.state.inbox, "wallet");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, theme::button_primary("Create identity"))
-                    .clicked()
-                {
-                    create_identity = true;
-                }
-                if ui
-                    .add_enabled(!busy, theme::button_secondary("Verify existing"))
-                    .clicked()
-                {
-                    verify_identity = true;
-                }
-            });
-            ui.add_space(4.0);
-            if ui
-                .add_enabled(!busy, theme::button_secondary("Create inbox"))
-                .clicked()
-            {
-                create_inbox = true;
+        section_card(ui, "Overview", |ui| {
+            ui.label(theme::section("LOCAL NODE"));
+            ui.label(theme::subtitle(if running {
+                "Connected node is running"
+            } else if self.state.node.is_some() {
+                "Node is ready to start"
+            } else {
+                "Node setup required"
+            }));
+            if running {
+                let (height, peers) = GuiApp::chain_readout(true, live.as_ref());
+                ui.horizontal_wrapped(|ui| {
+                    theme::key_value(ui, "Height", &height);
+                    theme::key_value(ui, "Peers", &peers);
+                });
+            } else {
+                ui.label(theme::caption(if self.state.node.is_some() {
+                    "The bundled signed peer list is used automatically on Testnet. Other networks need pinned peers."
+                } else {
+                    "Set up a node once to validate blocks and keep your wallet in sync."
+                }));
             }
-        });
-        section_card(ui, "Peers", |ui| {
-            ui.label(theme::section("PINNED PEERS MANIFEST"));
-            ui.label(theme::caption(
-                "Explicit pinned peers only. DNS names are rejected, the listener may be 'off', and automatic peer discovery is not implemented.",
-            ));
-            ui.add_space(4.0);
-            theme::multiline_field(
-                ui,
-                &mut self.peers_text,
-                "{\"version\":1,\"profile\":\"…\",\"listen\":\"off\",\"peers\":[]}",
-                7,
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, theme::button_secondary("Load offline template"))
-                    .clicked()
-                {
-                    self.load_peers_template();
-                }
-                if ui
-                    .add_enabled(!busy, theme::button_secondary("Validate and write"))
-                    .clicked()
-                {
-                    self.write_peers();
-                }
-            });
-            ui.label(theme::caption(
-                "The writer refuses to replace an existing peers file. Remove it explicitly to rotate pinned peers.",
-            ));
-        });
-        section_card(ui, "Chain", |ui| {
-            ui.label(theme::section("CHAIN SOURCE"));
-            ui.label(theme::caption(
-                "Point at an existing, independently validated chain database and its manifest.",
-            ));
-            ui.add_space(4.0);
-            ui.label(theme::caption("Chain directory"));
-            theme::field(ui, &mut self.state.source.directory, "C:\\Monario\\chain");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Manifest file"));
-                        theme::field(ui, &mut self.state.source.manifest, "chain.json");
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Validation profile"));
-                        theme::field(ui, &mut self.state.source.profile, "64 lowercase hex");
-                    },
-                );
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let third = (ui.available_width() - 2.0 * (ui.spacing().item_spacing.x + 10.0)) / 3.0;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(third, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("External window"));
-                        let mut text = self.state.source.external.to_string();
-                        if theme::field(ui, &mut text, "20").changed() {
-                            self.state.source.external = text.parse().unwrap_or(0);
-                        }
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(third, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Internal window"));
-                        let mut text = self.state.source.internal.to_string();
-                        if theme::field(ui, &mut text, "20").changed() {
-                            self.state.source.internal = text.parse().unwrap_or(0);
-                        }
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(third, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Account"));
-                        let mut text = self.state.source.account.to_string();
-                        if theme::field(ui, &mut text, "0").changed() {
-                            self.state.source.account = text.parse().unwrap_or(0);
-                        }
-                    },
-                );
-            });
-            ui.add_space(4.0);
-            ui.label(theme::caption("Trusted chain checkpoint (optional)"));
-            theme::field(ui, &mut self.state.source.checkpoint, "64 lowercase hex");
-            ui.checkbox(&mut self.state.source.rescan, "Force a full scan rebuild");
-            ui.add_space(6.0);
-            if ui.add(theme::button_secondary("Save settings")).clicked() {
-                match self.state.save() {
-                    Ok(()) => self.success("Settings saved."),
-                    Err(error) => self.error(error),
-                }
-            }
-            ui.label(theme::caption(
-                    "A checkpoint pin must come from independently validated state. A missing or corrupt pin never silently falls back.",
-                ));
-        });
-
-        section_card(ui, "Remote scan", |ui| {
-            ui.label(theme::section("REMOTE PAGE BOOTSTRAP"));
-            ui.label(theme::caption(
-                "Pull pages from a node started with --enable-scan. Every block is fully validated and committed locally; no wallet or password is opened. Non-loopback endpoints require the node's published scan public key and use the encrypted, key-pinned scan transport.",
-            ));
-            ui.add_space(4.0);
-            ui.label(theme::caption("Remote scan endpoint (numeric HOST:PORT)"));
-            theme::field(ui, &mut self.state.remote_address, "127.0.0.1:PORT");
-            ui.add_space(4.0);
-            ui.label(theme::caption(
-                "Scan public key from the node receipt (required unless loopback)",
-            ));
-            theme::field(ui, &mut self.state.remote_public_key, "64 lowercase hex");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Token file under the chain directory"));
-                        theme::field(ui, &mut self.state.remote_token_file, "scan.token");
-                    },
-                );
-                ui.add_space(10.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(half, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.label(theme::caption("Blocks per pull"));
-                        let mut text = self.state.remote_max_blocks.to_string();
-                        if theme::field(ui, &mut text, "1000").changed() {
-                            self.state.remote_max_blocks = text.parse().unwrap_or(0);
-                        }
-                    },
-                );
-            });
-            ui.add_space(6.0);
-            if ui
-                .add_enabled(!busy, theme::button_secondary("Pull remote pages"))
-                .clicked()
-            {
-                pull_remote = true;
-            }
-            if let Some(value) = &self.remote_result {
-                let blocks = value.get("blocks").and_then(|v| v.as_u64()).unwrap_or(0);
-                let height = value.get("height").and_then(|v| v.as_str()).unwrap_or("?");
-                let tip = value.get("tip").and_then(|v| v.as_str()).unwrap_or("?");
-                ui.label(theme::caption(&format!(
-                    "Committed {blocks} blocks. Local height {height}. Tip {tip}."
-                )));
-            }
-            ui.label(theme::caption(
-                "Repeat to continue past the block limit, then run Balance to scan the updated chain. The source can withhold data but cannot forge a block.",
-            ));
-        });
-
-        section_card(ui, "Runtime", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::section("RUNTIME"));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            auto_start_changed = ui
+                .checkbox(
+                    &mut self.state.node_auto_start,
+                    "Start node when wallet unlocks",
+                )
+                .changed();
+            ui.horizontal_wrapped(|ui| {
+                if running {
                     if ui
-                        .add_enabled(!busy && running, theme::button_danger(ui, "Stop node"))
+                        .add_enabled(!busy, theme::button_danger(ui, "Stop node"))
                         .clicked()
                     {
                         stop = true;
                     }
-                });
-            });
-            ui.label(theme::caption("Optional trusted checkpoint for startup"));
-            theme::field(ui, &mut self.node_checkpoint, "64 lowercase hex");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy
-                            && !running
-                            && self.state.node.is_some()
-                            && !self.node_manifest.trim().is_empty(),
-                        theme::button_primary("Start node and connect to peers"),
-                    )
-                    .clicked()
+                } else if self.state.node.is_some()
+                    && ui
+                        .add_enabled(
+                            !busy && !self.node_manifest.trim().is_empty(),
+                            theme::button_primary("Start node"),
+                        )
+                        .clicked()
                 {
                     start_run = true;
                 }
-            });
-            ui.add_space(6.0);
-            if let Some(kind) = self.node_kind {
-                ui.label(theme::caption(match kind {
-                    NodeKind::Run => "Node runtime is active.",
-                    NodeKind::Mine => "Local miner runtime is active.",
-                }));
-            } else if running {
-                ui.label(theme::caption("A process is active."));
-            } else {
-                ui.label(theme::caption("No node process is active."));
-            }
-            ui.label(theme::caption(
-                "Ctrl-C also requests shutdown in a terminal. This GUI writes a bounded stop file and waits, then kills only if the process does not exit.",
-            ));
-        });
-
-        if compact::is_active(ui) && compact::includes(ui, "Live") && self.node_status.is_none() {
-            ui.label(theme::caption("No node status is available."));
-        }
-        if let Some(status) = &self.node_status {
-            section_card(ui, "Live", |ui| {
-                ui.label(theme::section("LIVE SNAPSHOT"));
-                let (height, peers) = GuiApp::chain_readout(true, live.as_ref());
-                theme::key_value(ui, "Local height", &height);
-                theme::key_value(ui, "Tip", &GuiApp::short(&status.tip));
-                theme::key_value(ui, "Connected peers", &peers);
-                theme::key_value(
-                    ui,
-                    "Stopped flag",
-                    if status.stopped { "true" } else { "false" },
-                );
-                if let Some(mining) = &status.mining {
-                    theme::key_value(ui, "Mining workers", &mining.workers.to_string());
-                }
-                if !status.candidates.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(theme::section("UNTRUSTED DISCOVERY CANDIDATES"));
-                    let range = if compact::is_active(ui) {
-                        compact::list(ui, "peer-candidates", status.candidates.len(), 3)
-                    } else {
-                        0..status.candidates.len()
-                    };
-                    for candidate in &status.candidates[range] {
-                        ui.horizontal(|ui| {
-                            ui.label(theme::mono(&candidate.address));
-                            ui.label(theme::mono(&GuiApp::short(&candidate.public_key)));
-                            if ui.add(theme::button_secondary("Copy JSON")).clicked() {
-                                copy = Some(format!(
-                                    "{{\"address\":\"{}\",\"public_key\":\"{}\"}}",
-                                    candidate.address, candidate.public_key
-                                ));
-                            }
-                        });
-                    }
+                if self.state.node.is_none() {
                     ui.label(theme::caption(
-                        "Peer-supplied and never dialed automatically. Paste into the pinned peers manifest and validate explicitly.",
+                        "Create or open a node identity in Advanced node configuration.",
                     ));
                 }
             });
-        }
+            ui.label(theme::caption(
+                "Runs only while this wallet is open and never mines. Inbound listening stays off unless you enable it in Advanced.",
+            ));
+        });
 
-        if let Some(text) = copy {
-            ui.ctx().copy_text(text);
-            self.success("Candidate JSON copied. Paste and validate it explicitly.");
-        }
-
-        if compact::is_active(ui) && compact::includes(ui, "Logs") && self.node.is_none() {
-            ui.label(theme::caption("No node process is running."));
-        }
-        if let Some(node) = &self.node {
-            let stderr = node.stderr_tail();
-            if !stderr.trim().is_empty() {
-                section_card(ui, "Logs", |ui| {
-                    ui.label(theme::section("RECENT STDERR"));
-                    let mut text = stderr;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
+        let advanced = |ui: &mut egui::Ui| {
+            section_card(ui, "Identity", |ui| {
+                ui.label(theme::section("NODE IDENTITY"));
+                ui.label(theme::caption(
+                    "Set up a local node identity to sync and submit transactions.",
+                ));
+                ui.add_space(4.0);
+                ui.label(theme::caption("Directory"));
+                theme::field(ui, &mut self.node_dir, "C:\\Monario\\node");
+                ui.add_space(4.0);
+                ui.label(theme::caption("Validation profile"));
+                theme::field(ui, &mut self.node_profile, "64 lowercase hex");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Peers file"));
+                            theme::field(ui, &mut self.node_peers, "peers.json");
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Chain manifest"));
+                            theme::field(ui, &mut self.node_manifest, "chain.json");
+                        },
                     );
                 });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Public key (existing)"));
+                            theme::field(ui, &mut self.node_public_key, "64 lowercase hex");
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Revision"));
+                            theme::field(ui, &mut self.node_revision, "0");
+                        },
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(theme::caption("Submission inbox name"));
+                theme::field(ui, &mut self.state.inbox, "wallet");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, theme::button_primary("Create identity"))
+                        .clicked()
+                    {
+                        create_identity = true;
+                    }
+                    if ui
+                        .add_enabled(!busy, theme::button_secondary("Verify existing"))
+                        .clicked()
+                    {
+                        verify_identity = true;
+                    }
+                });
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(!busy, theme::button_secondary("Create inbox"))
+                    .clicked()
+                {
+                    create_inbox = true;
+                }
+            });
+            section_card(ui, "Peers", |ui| {
+                ui.label(theme::section("PINNED PEERS MANIFEST"));
+                ui.label(theme::caption(
+                    "Explicit pinned peers only. DNS names are rejected, the listener may be 'off', and automatic peer discovery is not implemented.",
+                ));
+                ui.add_space(4.0);
+                theme::multiline_field(
+                    ui,
+                    &mut self.peers_text,
+                    "{\"version\":1,\"profile\":\"…\",\"listen\":\"off\",\"peers\":[]}",
+                    7,
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, theme::button_secondary("Load offline template"))
+                        .clicked()
+                    {
+                        self.load_peers_template();
+                    }
+                    if ui
+                        .add_enabled(!busy, theme::button_secondary("Validate and write"))
+                        .clicked()
+                    {
+                        self.write_peers();
+                    }
+                });
+                ui.label(theme::caption(
+                    "The writer refuses to replace an existing peers file. Remove it explicitly to rotate pinned peers.",
+                ));
+            });
+            section_card(ui, "Chain", |ui| {
+                ui.label(theme::section("CHAIN SOURCE"));
+                ui.label(theme::caption(
+                    "Point at an existing, independently validated chain database and its manifest.",
+                ));
+                ui.add_space(4.0);
+                ui.label(theme::caption("Chain directory"));
+                theme::field(ui, &mut self.state.source.directory, "C:\\Monario\\chain");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Manifest file"));
+                            theme::field(ui, &mut self.state.source.manifest, "chain.json");
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Validation profile"));
+                            theme::field(ui, &mut self.state.source.profile, "64 lowercase hex");
+                        },
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let third =
+                        (ui.available_width() - 2.0 * (ui.spacing().item_spacing.x + 10.0)) / 3.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(third, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("External window"));
+                            let mut text = self.state.source.external.to_string();
+                            if theme::field(ui, &mut text, "20").changed() {
+                                self.state.source.external = text.parse().unwrap_or(0);
+                            }
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(third, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Internal window"));
+                            let mut text = self.state.source.internal.to_string();
+                            if theme::field(ui, &mut text, "20").changed() {
+                                self.state.source.internal = text.parse().unwrap_or(0);
+                            }
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(third, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Account"));
+                            let mut text = self.state.source.account.to_string();
+                            if theme::field(ui, &mut text, "0").changed() {
+                                self.state.source.account = text.parse().unwrap_or(0);
+                            }
+                        },
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(theme::caption("Trusted chain checkpoint (optional)"));
+                theme::field(ui, &mut self.state.source.checkpoint, "64 lowercase hex");
+                ui.checkbox(&mut self.state.source.rescan, "Force a full scan rebuild");
+                ui.add_space(6.0);
+                if ui.add(theme::button_secondary("Save settings")).clicked() {
+                    match self.state.save() {
+                        Ok(()) => self.success("Settings saved."),
+                        Err(error) => self.error(error),
+                    }
+                }
+                ui.label(theme::caption(
+                        "A checkpoint pin must come from independently validated state. A missing or corrupt pin never silently falls back.",
+                    ));
+            });
+
+            section_card(ui, "Remote scan", |ui| {
+                ui.label(theme::section("REMOTE PAGE BOOTSTRAP"));
+                ui.label(theme::caption(
+                    "Pull pages from a node started with --enable-scan. Every block is fully validated and committed locally; no wallet or password is opened. Non-loopback endpoints require the node's published scan public key and use the encrypted, key-pinned scan transport.",
+                ));
+                ui.add_space(4.0);
+                ui.label(theme::caption("Remote scan endpoint (numeric HOST:PORT)"));
+                theme::field(ui, &mut self.state.remote_address, "127.0.0.1:PORT");
+                ui.add_space(4.0);
+                ui.label(theme::caption(
+                    "Scan public key from the node receipt (required unless loopback)",
+                ));
+                theme::field(ui, &mut self.state.remote_public_key, "64 lowercase hex");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let half = (ui.available_width() - ui.spacing().item_spacing.x - 10.0) * 0.5;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Token file under the chain directory"));
+                            theme::field(ui, &mut self.state.remote_token_file, "scan.token");
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(half, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(theme::caption("Blocks per pull"));
+                            let mut text = self.state.remote_max_blocks.to_string();
+                            if theme::field(ui, &mut text, "1000").changed() {
+                                self.state.remote_max_blocks = text.parse().unwrap_or(0);
+                            }
+                        },
+                    );
+                });
+                ui.add_space(6.0);
+                if ui
+                    .add_enabled(!busy, theme::button_secondary("Pull remote pages"))
+                    .clicked()
+                {
+                    pull_remote = true;
+                }
+                if let Some(value) = &self.remote_result {
+                    let blocks = value.get("blocks").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let height = value.get("height").and_then(|v| v.as_str()).unwrap_or("?");
+                    let tip = value.get("tip").and_then(|v| v.as_str()).unwrap_or("?");
+                    ui.label(theme::caption(&format!(
+                        "Committed {blocks} blocks. Local height {height}. Tip {tip}."
+                    )));
+                }
+                ui.label(theme::caption(
+                    "Repeat to continue past the block limit, then run Balance to scan the updated chain. The source can withhold data but cannot forge a block.",
+                ));
+            });
+
+            section_card(ui, "Runtime", |ui| {
+                ui.label(theme::section("RUNTIME DETAILS"));
+                ui.add_space(6.0);
+                ui.label(theme::caption("Optional trusted checkpoint for startup"));
+                theme::field(ui, &mut self.node_checkpoint, "64 lowercase hex");
+                ui.add_space(6.0);
+                if let Some(kind) = self.node_kind {
+                    ui.label(theme::caption(match kind {
+                        NodeKind::Run => "Node runtime is active.",
+                        NodeKind::Mine => "Local miner runtime is active.",
+                    }));
+                } else if running {
+                    ui.label(theme::caption("A process is active."));
+                } else {
+                    ui.label(theme::caption("No node process is active."));
+                }
+                ui.label(theme::caption(
+                    "Ctrl-C also requests shutdown in a terminal. This GUI writes a bounded stop file and waits, then kills only if the process does not exit.",
+                ));
+            });
+
+            if compact::is_active(ui) && compact::includes(ui, "Live") && self.node_status.is_none()
+            {
+                ui.label(theme::caption("No node status is available."));
             }
+            if let Some(status) = &self.node_status {
+                section_card(ui, "Live", |ui| {
+                    ui.label(theme::section("LIVE SNAPSHOT"));
+                    let (height, peers) = GuiApp::chain_readout(true, live.as_ref());
+                    theme::key_value(ui, "Local height", &height);
+                    theme::key_value(ui, "Tip", &GuiApp::short(&status.tip));
+                    theme::key_value(ui, "Connected peers", &peers);
+                    theme::key_value(
+                        ui,
+                        "Peer-reported height (unverified)",
+                        &status.peer_height.as_deref().unwrap_or("waiting"),
+                    );
+                    theme::key_value(
+                        ui,
+                        "Stopped flag",
+                        if status.stopped { "true" } else { "false" },
+                    );
+                    if let Some(mining) = &status.mining {
+                        theme::key_value(ui, "Mining workers", &mining.workers.to_string());
+                    }
+                    if !status.candidates.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(theme::section("UNTRUSTED DISCOVERY CANDIDATES"));
+                        let range = if compact::is_active(ui) {
+                            compact::list(ui, "peer-candidates", status.candidates.len(), 3)
+                        } else {
+                            0..status.candidates.len()
+                        };
+                        for candidate in &status.candidates[range] {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::mono(&candidate.address));
+                                ui.label(theme::mono(&GuiApp::short(&candidate.public_key)));
+                                if ui.add(theme::button_secondary("Copy JSON")).clicked() {
+                                    copy = Some(format!(
+                                        "{{\"address\":\"{}\",\"public_key\":\"{}\"}}",
+                                        candidate.address, candidate.public_key
+                                    ));
+                                }
+                            });
+                        }
+                        ui.label(theme::caption(
+                            "Peer-supplied and never dialed automatically. Paste into the pinned peers manifest and validate explicitly.",
+                        ));
+                    }
+                });
+            }
+
+            if let Some(text) = copy {
+                ui.ctx().copy_text(text);
+                self.success("Candidate JSON copied. Paste and validate it explicitly.");
+            }
+
+            if compact::is_active(ui) && compact::includes(ui, "Logs") && self.node.is_none() {
+                ui.label(theme::caption("No node process is running."));
+            }
+            if let Some(node) = &self.node {
+                let stderr = node.stderr_tail();
+                if !stderr.trim().is_empty() {
+                    section_card(ui, "Logs", |ui| {
+                        ui.label(theme::section("RECENT STDERR"));
+                        let mut text = stderr;
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                }
+            }
+        };
+        if compact::is_active(ui) {
+            advanced(ui);
+        } else {
+            ui.collapsing("Advanced node and scan configuration", advanced);
         }
 
         if create_identity {
@@ -1779,6 +1936,14 @@ impl GuiApp {
         }
         if stop {
             self.stop_node();
+        }
+        if auto_start_changed {
+            if let Err(error) = self.state.save() {
+                self.state.node_auto_start = !self.state.node_auto_start;
+                self.error(error);
+            } else if self.state.node_auto_start && self.unlocked {
+                self.auto_start_node_after_unlock();
+            }
         }
     }
 
@@ -1855,7 +2020,12 @@ impl GuiApp {
             ui.label(theme::caption("Backup name"));
             theme::field(ui, &mut self.backup_name, "backup");
             ui.add_space(4.0);
-            folder_field(ui, "Backup destination (optional)", &mut self.backup_destination, false);
+            folder_field(
+                ui,
+                "Backup destination (optional)",
+                &mut self.backup_destination,
+                false,
+            );
             ui.add_space(4.0);
             ui.label(theme::caption("Backup password"));
             if self.reveal {
@@ -1894,15 +2064,23 @@ impl GuiApp {
                 {
                     ui.ctx().copy_text(receipt.clone());
                 }
-                self.report_receipt_save(save_receipt(ui, &receipt, "monario-recovery-receipt.txt"));
+                self.report_receipt_save(save_receipt(
+                    ui,
+                    &receipt,
+                    "monario-recovery-receipt.txt",
+                ));
             }
             if let Some(wallet) = &self.state.wallet {
                 let receipt = format!(
                     "Monario wallet receipt\nNetwork: {}\nWallet id: {}\nRevision: {}",
-                    wallet.network.as_str(), wallet.wallet_id, wallet.revision,
+                    wallet.network.as_str(),
+                    wallet.wallet_id,
+                    wallet.revision,
                 );
                 ui.add_space(8.0);
-                ui.label(theme::caption("Save the current wallet receipt to open this wallet on another computer."));
+                ui.label(theme::caption(
+                    "Save the current wallet receipt to open this wallet on another computer.",
+                ));
                 self.report_receipt_save(save_receipt(ui, &receipt, "monario-wallet-receipt.txt"));
             }
         });
@@ -1914,7 +2092,8 @@ impl GuiApp {
             ));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let quarter = (ui.available_width() - 3.0 * (ui.spacing().item_spacing.x + 10.0)) / 4.0;
+                let quarter =
+                    (ui.available_width() - 3.0 * (ui.spacing().item_spacing.x + 10.0)) / 4.0;
                 ui.allocate_ui_with_layout(
                     Vec2::new(quarter, ui.available_height()),
                     egui::Layout::top_down(egui::Align::LEFT),
@@ -2059,6 +2238,78 @@ impl GuiApp {
                 ] {
                     ui.label(theme::caption(&format!("• {line}")));
                 }
+            }
+        });
+
+        section_card(ui, "Updates", |ui| {
+            ui.label(theme::section("MONARIO UPDATES"));
+            ui.horizontal(|ui| {
+                theme::key_value(ui, "Installed version", crate::app::APP_VERSION);
+                if ui
+                    .add_enabled(
+                        self.state.network() == backend::Network::Test
+                            && !matches!(
+                                self.update_view,
+                                crate::app::UpdateView::Checking
+                                    | crate::app::UpdateView::Downloading
+                                    | crate::app::UpdateView::Installing
+                            ),
+                        theme::button_secondary("Check for updates"),
+                    )
+                    .clicked()
+                {
+                    self.check_updates();
+                }
+            });
+            match self.update_view.clone() {
+                crate::app::UpdateView::Idle => {
+                    ui.label(theme::caption(
+                        "Updates are checked only when you ask. Monario verifies the release signature before offering a download.",
+                    ));
+                }
+                crate::app::UpdateView::Checking => {
+                    ui.label(theme::caption("Checking the signed release information…"));
+                }
+                crate::app::UpdateView::Current => {
+                    ui.label(theme::caption("This wallet is up to date."));
+                }
+                crate::app::UpdateView::Available(update) => {
+                    if self.state.network() == backend::Network::Test {
+                        ui.label(theme::caption(&format!(
+                            "Version {} is available for this device.",
+                            update.version
+                        )));
+                        if ui
+                            .add_enabled(self.node.is_none(), theme::button_primary("Update now"))
+                            .clicked()
+                        {
+                            self.download_update(update);
+                        }
+                        if self.node.is_some() {
+                            ui.label(theme::caption(
+                                "Stop the local node before installing an update.",
+                            ));
+                        }
+                    }
+                }
+                crate::app::UpdateView::Downloading => {
+                    ui.label(theme::caption(
+                        "Downloading and verifying the signed update…",
+                    ));
+                }
+                crate::app::UpdateView::Installing => {
+                    ui.label(theme::caption(
+                        "Update verified. Restarting Monario; your wallet files stay in place…",
+                    ));
+                }
+                crate::app::UpdateView::Failed(message) => {
+                    ui.label(theme::caption(message));
+                }
+            }
+            if self.state.network() != backend::Network::Test {
+                ui.label(theme::caption(
+                    "Signed desktop updates are available for Testnet only at this stage.",
+                ));
             }
         });
     }

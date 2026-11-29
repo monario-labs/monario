@@ -9,6 +9,7 @@ pub(crate) fn tabs(page: Page) -> &'static [&'static str] {
         Page::Receive => &["New address", "Addresses"],
         Page::Mining => &["Setup", "Start", "Status"],
         Page::Node => &[
+            "Overview",
             "Identity",
             "Peers",
             "Chain",
@@ -25,6 +26,7 @@ pub(crate) fn tabs(page: Page) -> &'static [&'static str] {
             "Discovery",
             "Helpers",
             "Limits",
+            "Updates",
         ],
         Page::Tools => &["Wallet", "Message", "Sign", "Verify", "Result", "Console"],
     }

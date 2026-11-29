@@ -138,7 +138,15 @@ fn backup_explicit_directory_is_added_before_process() {
     )
     .unwrap();
     let tail = &spec.args[spec.args.len() - 4..];
-    assert_eq!(tail, ["--backup-name", "backup1", "--backup-directory", "D:/backups"]);
+    assert_eq!(
+        tail,
+        [
+            "--backup-name",
+            "backup1",
+            "--backup-directory",
+            "D:/backups"
+        ]
+    );
 }
 
 #[test]

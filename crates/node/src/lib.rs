@@ -77,6 +77,7 @@ struct Peer {
     hello: bool,
     ready: bool,
     tip: Hash,
+    announced_height: u64,
     decoder: wire::Decoder,
     inbox: Option<wire::Frame>,
     out: VecDeque<Send>,
@@ -260,6 +261,15 @@ impl Node {
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
+    /// Highest completed peer handshake height, for UI progress only. It is
+    /// untrusted and is never used for fork choice or validation.
+    pub fn peer_height_hint(&self) -> Option<u64> {
+        self.peers
+            .values()
+            .filter(|peer| peer.ready)
+            .map(|peer| peer.announced_height)
+            .max()
+    }
     pub fn contains_peer(&self, id: PeerId) -> bool {
         self.peers.contains_key(&id)
     }
@@ -359,6 +369,7 @@ impl Node {
             hello: false,
             ready: false,
             tip: [0; 32],
+            announced_height: 0,
             decoder: wire::Decoder::new(),
             inbox: None,
             out: VecDeque::new(),
@@ -584,6 +595,9 @@ impl Node {
                 p.remote_nonce = Some(nonce);
                 p.hello = true;
                 p.tip = b[48..80].try_into().map_err(|_| Error::Protocol)?;
+                p.announced_height = u64::from_le_bytes(
+                    b[80..88].try_into().map_err(|_| Error::Protocol)?,
+                );
                 // The advertised height is deliberately never used for fork choice.
             }
             wire::ACK => {
@@ -723,6 +737,13 @@ impl Node {
                 } else {
                     self.import_block(&b[32..], clock)?;
                 }
+                if let Some(info) = self
+                    .store
+                    .block_info(&p.tip)
+                    .map_err(|_| Error::Storage)?
+                {
+                    p.announced_height = info.height;
+                }
                 let live: BTreeSet<_> = self
                     .pool
                     .relay_transactions(self.store.chain().map_err(|_| Error::Storage)?)
@@ -777,6 +798,13 @@ impl Node {
                 let tip = b.try_into().map_err(|_| Error::Protocol)?;
                 if p.tip != tip {
                     p.tip = tip;
+                    if let Some(info) = self
+                        .store
+                        .block_info(&tip)
+                        .map_err(|_| Error::Storage)?
+                    {
+                        p.announced_height = info.height;
+                    }
                     p.next_sync = now;
                 }
             }

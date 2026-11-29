@@ -1,6 +1,7 @@
 //! Native Monario wallet shell. Every privileged action is delegated to the
 //! existing `monario-wallet` / `monario-node` subprocesses; the GUI never links
-//! consensus code, creates genesis or starts a listener implicitly.
+//! consensus code or creates a block. Opening Testnet may initialize its signed
+//! height-zero profile and start an outbound node.
 use crate::backend::{
     self, BackendError, ChainSource, Coin, CommandSpec, ManagedNode, MiningConfig, Network,
     NodeLaunch, NodeRef, NodeStatus, Payment, PaymentRequest, PoolMode, PoolSpec, StopOutcome,
@@ -8,6 +9,7 @@ use crate::backend::{
 };
 use crate::state::{self, Appearance, PersistedState};
 use crate::theme;
+use crate::updater::{self, CheckResult, UpdateError, UpdateStage, VerifiedUpdate};
 use crate::wallet_tools::{self, BalanceSnapshot, ConsoleSnapshot, ToolAction, ToolsState};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 use std::{
@@ -163,6 +165,10 @@ impl BalanceView {
     pub fn total(&self) -> u64 {
         self.transparent.saturating_add(self.private)
     }
+
+    pub fn total_funds(&self) -> u64 {
+        self.total().saturating_add(self.immature)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +241,7 @@ enum JobTag {
     Recover(WalletRef),
     Address,
     Balance,
+    AutoBalance,
     Inputs(SendScope),
     Discover,
     FeeEstimate,
@@ -245,14 +252,177 @@ enum JobTag {
     NodeCreate,
     NodeInfo,
     InboxCreate,
+    AutoNodeSetup,
     PasswordChange,
     Backup,
     PullRemote,
-    ToolSign { generation: u64 },
-    ToolVerify { generation: u64 },
+    ToolSign {
+        generation: u64,
+    },
+    ToolVerify {
+        generation: u64,
+    },
 }
 
 type JobResult = (JobTag, Result<serde_json::Value, BackendError>);
+
+fn prepare_default_testnet_node(inbox: &str) -> Result<serde_json::Value, BackendError> {
+    backend::validate_name(inbox)?;
+    let directory = state::prepare_default_testnet_files().map_err(BackendError::Invalid)?;
+    let directory_text = directory.to_string_lossy().into_owned();
+    let password = state::default_node_password(&directory).map_err(BackendError::Invalid)?;
+    let selector = state::load_default_node_selector(&directory).map_err(BackendError::Invalid)?;
+    let node = match selector {
+        Some(node) => {
+            let receipt = backend::run_json(&backend::node_identity_info(&node, &password)?)?;
+            let Some((public_key, revision)) = backend::node_checkpoint_of(&receipt) else {
+                return Err(BackendError::NotJson("node identity receipt".into()));
+            };
+            if public_key != node.public_key
+                || revision < node.revision
+                || receipt["profile"].as_str() != Some(state::TESTNET_PROFILE)
+            {
+                return Err(BackendError::Invalid(
+                    "the saved local node identity does not match Testnet".into(),
+                ));
+            }
+            NodeRef { revision, ..node }
+        }
+        None => {
+            let identity_path = directory.join("node.monp");
+            match std::fs::symlink_metadata(&identity_path) {
+                Ok(_) => {
+                    return Err(BackendError::Invalid(
+                        "a local node identity exists without its saved profile; refusing to replace it".into(),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(BackendError::Io(
+                        "cannot inspect the local node identity".into(),
+                    ));
+                }
+            }
+            let receipt = backend::run_json(&backend::node_identity_create(
+                &directory_text,
+                state::TESTNET_PROFILE,
+                "peers.json",
+                &password,
+            )?)?;
+            let Some((public_key, revision)) = backend::node_checkpoint_of(&receipt) else {
+                return Err(BackendError::NotJson(
+                    "node identity creation receipt".into(),
+                ));
+            };
+            if receipt["profile"].as_str() != Some(state::TESTNET_PROFILE) || revision != 0 {
+                return Err(BackendError::Invalid(
+                    "the new node identity receipt does not match Testnet".into(),
+                ));
+            }
+            let node = NodeRef {
+                directory: directory_text.clone(),
+                profile: state::TESTNET_PROFILE.into(),
+                public_key,
+                revision,
+            };
+            state::save_default_node_selector(&directory, &node).map_err(BackendError::Invalid)?;
+            node
+        }
+    };
+
+    let manifest_path = directory.join("chain.json");
+    let manifest_meta = std::fs::symlink_metadata(&manifest_path)
+        .map_err(|_| BackendError::Invalid("the bundled Testnet manifest is unavailable".into()))?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err(BackendError::Invalid(
+            "the bundled Testnet manifest is not a regular file".into(),
+        ));
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&manifest_path)
+            .map_err(|_| BackendError::Io("cannot read the Testnet manifest".into()))?,
+    )
+    .map_err(|_| BackendError::Invalid("the bundled Testnet manifest is malformed".into()))?;
+    let chain_file = manifest["chain_file"]
+        .as_str()
+        .ok_or_else(|| BackendError::Invalid("the Testnet manifest has no chain file".into()))?;
+    backend::validate_filename(chain_file)?;
+    let chain_path = directory.join(chain_file);
+    match std::fs::symlink_metadata(&chain_path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {}
+        Ok(_) => {
+            return Err(BackendError::Invalid(
+                "the Testnet chain path is not a regular file".into(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let receipt = backend::run_json(&backend::node_chain_init(
+                &node,
+                "chain.json",
+                "root.json",
+                &password,
+            )?)?;
+            if receipt["operation"].as_str() != Some("chain-init")
+                || receipt["profile"].as_str() != Some(state::TESTNET_PROFILE)
+                || receipt["height"].as_u64() != Some(0)
+                || receipt["block_created"].as_bool() != Some(false)
+                || receipt["network_started"].as_bool() != Some(false)
+            {
+                return Err(BackendError::NotJson(
+                    "height-zero initialization receipt".into(),
+                ));
+            }
+        }
+        Err(_) => {
+            return Err(BackendError::Io(
+                "cannot inspect the Testnet chain database".into(),
+            ));
+        }
+    }
+
+    let inbox_path = directory.join(format!("{inbox}.mons"));
+    match std::fs::symlink_metadata(&inbox_path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {}
+        Ok(_) => {
+            return Err(BackendError::Invalid(
+                "the wallet submission inbox is not a regular file".into(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            backend::run_json(&backend::node_submission_create(&node, inbox, &password)?)?;
+        }
+        Err(_) => {
+            return Err(BackendError::Io(
+                "cannot inspect the wallet submission inbox".into(),
+            ));
+        }
+    }
+    state::node_autostart_ready(&directory_text, &node.profile, "chain.json", "peers.json")
+        .map_err(BackendError::Invalid)?;
+    Ok(serde_json::json!({
+        "directory": node.directory,
+        "profile": node.profile,
+        "public_key": node.public_key,
+        "revision": node.revision,
+    }))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum UpdateView {
+    Idle,
+    Checking,
+    Current,
+    Available(VerifiedUpdate),
+    Downloading,
+    Installing,
+    Failed(&'static str),
+}
+
+enum UpdateMessage {
+    Checked(Result<(CheckResult, Option<VerifiedUpdate>), UpdateError>),
+    Staged(Result<UpdateStage, UpdateError>),
+    Restarted(Result<(), UpdateError>),
+}
 
 impl JobTag {
     fn is_tool(&self) -> bool {
@@ -297,6 +467,9 @@ pub struct GuiApp {
     pub(crate) last_action: String,
     pub(crate) banner: Option<Banner>,
     pub(crate) activity: VecDeque<String>,
+    update_sender: mpsc::Sender<UpdateMessage>,
+    update_receiver: Receiver<UpdateMessage>,
+    pub(crate) update_view: UpdateView,
 
     // Authentication stays in memory only.
     pub(crate) pool_credential: Zeroizing<String>,
@@ -325,6 +498,11 @@ pub struct GuiApp {
 
     // Wallet data
     pub(crate) balance: Option<BalanceView>,
+    pub(crate) balance_scan_inflight: bool,
+    balance_scan_attempt: Option<(String, Instant)>,
+    pub(crate) inputs_scan_inflight: bool,
+    inputs_scan_attempt: Option<(SendScope, Instant)>,
+    pub(crate) queued_address: Option<backend::AddressKind>,
     pub(crate) coins: Vec<Coin>,
     pub(crate) inputs_tip: String,
     pub(crate) inputs_height: Option<u64>,
@@ -339,8 +517,8 @@ pub struct GuiApp {
     pub(crate) send_mode: backend::FundingPool,
     pub(crate) private_notes: Vec<backend::PrivateNote>,
     pub(crate) send_notes: BTreeSet<String>,
+    pub(crate) auto_inputs_selection: bool,
     pub(crate) inputs_scope: Option<SendScope>,
-    pub(crate) confirm_reserve: bool,
     pub(crate) construct: Option<ConstructView>,
     pub(crate) exported_hex: String,
     pub(crate) last_status: Option<serde_json::Value>,
@@ -356,6 +534,7 @@ pub struct GuiApp {
     pub(crate) last_poll: Instant,
     pub(crate) stop_rx: Option<Receiver<StopOutcome>>,
     pub(crate) node_started: Instant,
+    auto_node_setup_pending: bool,
 
     // Node identity forms
     pub(crate) node_dir: String,
@@ -395,10 +574,13 @@ impl GuiApp {
         let state = PersistedState::load();
         theme::apply(&cc.egui_ctx);
         theme::set_appearance(&cc.egui_ctx, state.appearance);
-        Self::from_state(state)
+        let mut app = Self::from_state(state);
+        app.start_default_node_on_launch();
+        app
     }
 
     fn from_state(state: PersistedState) -> Self {
+        let (update_sender, update_receiver) = mpsc::channel();
         let mut app = Self {
             page: Page::Overview,
             jobs: Jobs::new(),
@@ -406,6 +588,9 @@ impl GuiApp {
             last_action: String::new(),
             banner: None,
             activity: VecDeque::new(),
+            update_sender,
+            update_receiver,
+            update_view: UpdateView::Idle,
             pool_credential: Zeroizing::new(String::new()),
             worker_limit: monario_randomx::mining_worker_limit(),
             last_worker_probe: Instant::now(),
@@ -428,6 +613,11 @@ impl GuiApp {
             form_new_name: "restored".into(),
             form_recover_source: String::new(),
             balance: None,
+            balance_scan_inflight: false,
+            balance_scan_attempt: None,
+            inputs_scan_inflight: false,
+            inputs_scan_attempt: None,
+            queued_address: None,
             coins: Vec::new(),
             inputs_tip: String::new(),
             inputs_height: None,
@@ -442,8 +632,8 @@ impl GuiApp {
             send_mode: backend::FundingPool::Transparent,
             private_notes: Vec::new(),
             send_notes: BTreeSet::new(),
+            auto_inputs_selection: true,
             inputs_scope: None,
-            confirm_reserve: false,
             construct: None,
             exported_hex: String::new(),
             last_status: None,
@@ -455,6 +645,7 @@ impl GuiApp {
             last_poll: Instant::now(),
             stop_rx: None,
             node_started: Instant::now(),
+            auto_node_setup_pending: false,
             node_dir: String::new(),
             node_profile: String::new(),
             node_peers: "peers.json".into(),
@@ -629,6 +820,7 @@ impl GuiApp {
         self.password.clear();
         self.confirm.clear();
         self.unlocked = false;
+        self.queued_address = None;
         self.construct = None;
         self.clear_send_inventory();
         self.tools_generation = self.tools_generation.wrapping_add(1);
@@ -656,7 +848,8 @@ impl GuiApp {
         self.inputs_tip.clear();
         self.inputs_height = None;
         self.inputs_scope = None;
-        self.confirm_reserve = false;
+        self.inputs_scan_attempt = None;
+        self.auto_inputs_selection = true;
     }
 
     /// Clear a loaded inventory when the wallet, network, chain source or
@@ -673,7 +866,76 @@ impl GuiApp {
             self.send_mode = mode;
             self.send_coins.clear();
             self.send_notes.clear();
-            self.confirm_reserve = false;
+            self.auto_inputs_selection = true;
+            self.select_send_inputs_for_amount();
+        }
+    }
+
+    pub(crate) fn select_send_inputs_for_amount(&mut self) {
+        if !self.auto_inputs_selection {
+            return;
+        }
+        self.send_coins.clear();
+        self.send_notes.clear();
+        let Ok(amount) = backend::parse_monar(&self.send_amount) else {
+            return;
+        };
+        let Ok(fee) = backend::parse_monar(&self.send_fee) else {
+            return;
+        };
+        let Some(required) = amount.checked_add(fee) else {
+            return;
+        };
+        match self.send_mode {
+            backend::FundingPool::Transparent => {
+                let mut candidates: Vec<_> =
+                    self.coins.iter().filter(|coin| coin.selectable()).collect();
+                candidates.sort_by(|left, right| {
+                    right
+                        .atoms
+                        .cmp(&left.atoms)
+                        .then_with(|| left.transaction.cmp(&right.transaction))
+                        .then_with(|| left.index.cmp(&right.index))
+                });
+                let mut total = 0u64;
+                for coin in candidates {
+                    let Some(next) = total.checked_add(coin.atoms) else {
+                        self.send_coins.clear();
+                        return;
+                    };
+                    self.send_coins
+                        .insert((coin.transaction.clone(), coin.index));
+                    total = next;
+                    if total >= required {
+                        break;
+                    }
+                }
+            }
+            backend::FundingPool::Shielded => {
+                let mut candidates: Vec<_> = self
+                    .private_notes
+                    .iter()
+                    .filter(|note| note.selectable())
+                    .collect();
+                candidates.sort_by(|left, right| {
+                    right
+                        .atoms
+                        .cmp(&left.atoms)
+                        .then_with(|| left.nullifier.cmp(&right.nullifier))
+                });
+                let mut total = 0u64;
+                for note in candidates.into_iter().take(backend::MAX_PRIVATE_INPUTS) {
+                    let Some(next) = total.checked_add(note.atoms) else {
+                        self.send_notes.clear();
+                        return;
+                    };
+                    self.send_notes.insert(note.nullifier.clone());
+                    total = next;
+                    if total >= required {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -686,7 +948,7 @@ impl GuiApp {
             .as_ref()
             .map(|wallet| wallet.network)
             .ok_or_else(|| BackendError::Invalid("open a wallet first".into()))?;
-        backend::validate_private_recipient(self.send_address.trim(), network)?;
+        backend::validate_payment_recipient(self.send_address.trim(), network)?;
         let amount = backend::parse_monar(&self.send_amount)?;
         let fee = backend::parse_monar(&self.send_fee)?;
         let max_fee = backend::parse_monar(&self.send_max_fee)?;
@@ -735,7 +997,8 @@ impl GuiApp {
         }
         let spec = backend::wallet_create(&directory, &name, self.form_network, &self.password);
         if spec.is_ok()
-            && let Err(error) = crate::onboarding_files::prepare_destination(std::path::Path::new(&directory))
+            && let Err(error) =
+                crate::onboarding_files::prepare_destination(std::path::Path::new(&directory))
         {
             self.error(error);
             return;
@@ -762,7 +1025,10 @@ impl GuiApp {
                 return;
             }
         };
-        let revision = self.state.wallet.as_ref()
+        let revision = self
+            .state
+            .wallet
+            .as_ref()
             .filter(|saved| saved.network == self.form_network && saved.wallet_id == wallet_id)
             .map_or(revision, |saved| revision.max(saved.revision));
         let wallet = WalletRef {
@@ -822,7 +1088,8 @@ impl GuiApp {
             source,
         );
         if spec.is_ok()
-            && let Err(error) = crate::onboarding_files::prepare_destination(std::path::Path::new(&directory))
+            && let Err(error) =
+                crate::onboarding_files::prepare_destination(std::path::Path::new(&directory))
         {
             self.error(error);
             return;
@@ -854,6 +1121,10 @@ impl GuiApp {
     }
 
     pub(crate) fn refresh_balance(&mut self) {
+        self.refresh_balance_with_tag(JobTag::Balance);
+    }
+
+    fn refresh_balance_with_tag(&mut self, tag: JobTag) {
         let (wallet, source, secret) = match (self.wallet(), self.source(), self.secret()) {
             (Ok(wallet), Ok(source), Ok(secret)) => (wallet, source, secret),
             (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
@@ -863,10 +1134,41 @@ impl GuiApp {
         };
         let spec = backend::wallet_balance(&wallet, &source, &secret);
         self.last_action = "Scanning validated balance".into();
-        self.spawn(JobTag::Balance, spec);
+        self.spawn(tag, spec);
+    }
+
+    fn schedule_balance_scan(&mut self, target: String) {
+        if !self.unlocked
+            || self.balance_scan_inflight
+            || self.busy > 0
+            || self.state.source.validate().is_err()
+        {
+            return;
+        }
+        if self.balance.as_ref().is_some_and(|balance| {
+            balance.profile == self.state.source.profile.trim() && balance.tip == target
+        }) {
+            return;
+        }
+        if self
+            .balance_scan_attempt
+            .as_ref()
+            .is_some_and(|(previous, at)| {
+                previous == &target && at.elapsed() < Duration::from_secs(30)
+            })
+        {
+            return;
+        }
+        self.balance_scan_attempt = Some((target, Instant::now()));
+        let before = self.busy;
+        self.refresh_balance_with_tag(JobTag::AutoBalance);
+        self.balance_scan_inflight = self.busy > before;
     }
 
     pub(crate) fn refresh_spendable_outputs(&mut self) {
+        if self.inputs_scan_inflight || self.is_busy() {
+            return;
+        }
         let (wallet, source, secret) = match (self.wallet(), self.source(), self.secret()) {
             (Ok(wallet), Ok(source), Ok(secret)) => (wallet, source, secret),
             (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
@@ -880,11 +1182,46 @@ impl GuiApp {
         };
         let inputs = backend::wallet_inputs(&wallet, &source, &secret);
         self.clear_send_inventory();
+        self.auto_inputs_selection = true;
+        self.inputs_scan_inflight = inputs.is_ok();
+        self.inputs_scan_attempt = Some((scope.clone(), Instant::now()));
         self.last_action = "Scanning wallet outputs".into();
         self.spawn(JobTag::Inputs(scope), inputs);
     }
 
+    pub(crate) fn ensure_spendable_outputs(&mut self) {
+        if self.unlocked
+            && self.state.source.validate().is_ok()
+            && self.inputs_height.is_none()
+            && !self.balance_scan_inflight
+            && !self.inputs_scan_inflight
+            && !self.is_busy()
+            && !self
+                .inputs_scan_attempt
+                .as_ref()
+                .is_some_and(|(scope, at)| {
+                    self.send_scope().as_ref() == Some(scope)
+                        && at.elapsed() < Duration::from_secs(30)
+                })
+        {
+            self.refresh_spendable_outputs();
+        }
+    }
+
     pub(crate) fn new_address(&mut self, kind: backend::AddressKind) {
+        if self.balance_scan_inflight || self.inputs_scan_inflight {
+            if self.queued_address.is_none() {
+                self.queued_address = Some(kind);
+                self.info("Address request queued until the wallet scan finishes.");
+            }
+            return;
+        }
+        if self.is_busy() {
+            self.info(
+                "Wait for the current wallet operation to finish before creating an address.",
+            );
+            return;
+        }
         let (wallet, secret) = match (self.wallet(), self.secret()) {
             (Ok(wallet), Ok(secret)) => (wallet, secret),
             (Err(error), _) | (_, Err(error)) => {
@@ -895,6 +1232,15 @@ impl GuiApp {
         let spec = backend::wallet_address(&wallet, kind, self.state.source.account, &secret);
         self.last_action = "Deriving a fresh address".into();
         self.spawn(JobTag::Address, spec);
+    }
+
+    fn start_queued_address(&mut self) {
+        let Some(kind) = self.queued_address.take() else {
+            return;
+        };
+        if self.unlocked && !self.is_busy() {
+            self.new_address(kind);
+        }
     }
 
     fn next_request_name(&mut self, prefix: &str) -> String {
@@ -979,10 +1325,6 @@ impl GuiApp {
                 return;
             }
         };
-        if !self.confirm_reserve {
-            self.error("confirm that signing reserves the selected inputs");
-            return;
-        }
         let Some(height) = self.inputs_height else {
             self.error("scan for spendable outputs before building a transaction");
             return;
@@ -1337,16 +1679,37 @@ impl GuiApp {
             self.error("create or open a node identity first");
             return;
         };
-        if self.password.len() < 12 {
-            self.error("enter the node password");
+        let node_password = if state::is_default_testnet_node(&node.directory) {
+            match state::default_node_password(std::path::Path::new(&node.directory)) {
+                Ok(password) => password,
+                Err(error) => {
+                    self.error(error);
+                    return;
+                }
+            }
+        } else if self.password.len() >= 12 {
+            self.password.clone()
+        } else {
+            self.error("unlock the wallet before starting this manually configured node");
             return;
-        }
+        };
         if self.node_manifest.trim().is_empty() {
             self.error("choose the chain manifest inside the node directory");
             return;
         }
-        if !self.source_profile_matches(&node) {
+        if !state::is_default_testnet_node(&node.directory) && !self.source_profile_matches(&node) {
             self.error("the node profile does not match the configured chain profile");
+            return;
+        }
+        if state::is_default_testnet_node(&node.directory)
+            && let Err(error) = state::node_autostart_ready(
+                &node.directory,
+                &node.profile,
+                self.node_manifest.trim(),
+                self.node_peers.trim(),
+            )
+        {
+            self.error(error);
             return;
         }
         let manifest = self.node_manifest.trim().to_owned();
@@ -1369,7 +1732,7 @@ impl GuiApp {
                 &status_file,
                 &stop_file,
                 inbox,
-                &self.password,
+                &node_password,
             ),
             NodeKind::Mine => {
                 self.worker_limit = monario_randomx::mining_worker_limit();
@@ -1414,7 +1777,7 @@ impl GuiApp {
                     &stop_file,
                     &mining,
                     self.state.mining_network_enabled,
-                    &self.password,
+                    &node_password,
                 )
             }
         };
@@ -1452,6 +1815,57 @@ impl GuiApp {
             }
             Err(error) => self.error(error.to_string()),
         }
+    }
+
+    pub(crate) fn auto_start_node_after_unlock(&mut self) {
+        if !self.unlocked || !self.state.node_auto_start || self.node.is_some() {
+            return;
+        }
+        let Some(node) = self.state.node.as_ref() else {
+            return;
+        };
+        if !self.source_profile_matches(node) {
+            self.info("Node auto-start skipped: its profile does not match the wallet network.");
+            return;
+        }
+        if let Err(reason) = state::node_autostart_ready(
+            &node.directory,
+            &node.profile,
+            self.node_manifest.trim(),
+            self.node_peers.trim(),
+        ) {
+            self.info(format!("Node auto-start skipped: {reason}."));
+            return;
+        }
+        self.start_node(NodeKind::Run);
+    }
+
+    fn start_default_node_on_launch(&mut self) {
+        if !self.state.node_auto_start
+            || self.state.network() != Network::Test
+            || self.node.is_some()
+        {
+            return;
+        }
+        if let Some(node) = self.state.node.as_ref() {
+            if state::is_default_testnet_node(&node.directory) {
+                self.start_node(NodeKind::Run);
+            }
+            return;
+        }
+        if self.auto_node_setup_pending {
+            return;
+        }
+        let inbox = self.state.inbox.clone();
+        let sender = self.jobs.sender.clone();
+        self.auto_node_setup_pending = true;
+        self.busy = self.busy.saturating_add(1);
+        self.last_action = "Preparing the local Testnet node".into();
+        self.info("Starting the local Testnet node. Wallet keys remain locked.");
+        std::thread::spawn(move || {
+            let result = prepare_default_testnet_node(&inbox);
+            let _ = sender.send((JobTag::AutoNodeSetup, result));
+        });
     }
 
     fn source_profile_matches(&self, node: &NodeRef) -> bool {
@@ -1569,7 +1983,8 @@ impl GuiApp {
         ) {
             Ok(spec) => spec,
             Err(_) => {
-                self.tools.set_failure("The message could not be signed. Check its length.");
+                self.tools
+                    .set_failure("The message could not be signed. Check its length.");
                 return;
             }
         };
@@ -1624,12 +2039,16 @@ impl GuiApp {
         if signing {
             match wallet_tools::signed_receipt(&value) {
                 Some((proof, signer)) => self.tools.set_signed(proof, signer),
-                None => self.tools.set_failure("The signing receipt was not understood."),
+                None => self
+                    .tools
+                    .set_failure("The signing receipt was not understood."),
             }
         } else {
             match wallet_tools::verified_receipt(&value) {
                 Some((valid, signer)) => self.tools.set_verified(valid, signer),
-                None => self.tools.set_failure("The verification receipt was not understood."),
+                None => self
+                    .tools
+                    .set_failure("The verification receipt was not understood."),
             }
         }
     }
@@ -1652,7 +2071,16 @@ impl GuiApp {
 
     fn drain_jobs(&mut self) {
         while let Ok((tag, result)) = self.jobs.receiver.try_recv() {
+            let balance_job = matches!(tag, JobTag::Balance | JobTag::AutoBalance);
+            let inputs_job = matches!(tag, JobTag::Inputs(_));
+            let auto_balance_job = tag == JobTag::AutoBalance;
             self.busy = self.busy.saturating_sub(1);
+            if balance_job {
+                self.balance_scan_inflight = false;
+            }
+            if inputs_job {
+                self.inputs_scan_inflight = false;
+            }
             let mut cleanup_failed = false;
             if matches!(tag, JobTag::Construct(_))
                 && let Some(path) = self.pending_request.take()
@@ -1677,6 +2105,9 @@ impl GuiApp {
                     Some(banner) => banner.text = format!("{} {NOTE}", banner.text),
                     None => self.info(NOTE),
                 }
+            }
+            if auto_balance_job || inputs_job {
+                self.start_queued_address();
             }
         }
     }
@@ -1711,12 +2142,13 @@ impl GuiApp {
                 && current.name == wallet.name
         }) {
             self.balance = None;
+            self.balance_scan_attempt = None;
+            self.queued_address = None;
             self.clear_send_inventory();
             self.addresses.clear();
             self.construct = None;
             self.exported_hex.clear();
             self.last_status = None;
-            self.confirm_reserve = false;
         }
         self.form_dir.clone_from(&wallet.directory);
         self.form_name.clone_from(&wallet.name);
@@ -1751,6 +2183,18 @@ impl GuiApp {
                 self.page = Page::Overview;
                 self.success("Wallet unlocked.");
                 self.persist();
+                self.auto_start_node_after_unlock();
+                if self.node.is_none()
+                    && self.state.source.validate().is_ok()
+                    && let Some(wallet) = self.state.wallet.as_ref()
+                {
+                    let target = format!(
+                        "offline:{}:{}",
+                        self.state.source.profile.trim(),
+                        wallet.wallet_id
+                    );
+                    self.schedule_balance_scan(target);
+                }
             }
             JobTag::Create {
                 directory,
@@ -1840,13 +2284,21 @@ impl GuiApp {
                 }
                 self.success("Fresh address derived.");
             }
-            JobTag::Balance => match BalanceView::parse(&value) {
-                Some(balance) => {
-                    self.balance = Some(balance);
-                    self.success("Validated balance refreshed.");
+            balance_tag @ (JobTag::Balance | JobTag::AutoBalance) => {
+                if balance_tag == JobTag::AutoBalance && !self.unlocked {
+                    self.queued_address = None;
+                    return;
                 }
-                None => self.error("the balance receipt was not understood"),
-            },
+                match BalanceView::parse(&value) {
+                    Some(balance) => {
+                        self.balance = Some(balance);
+                        if balance_tag == JobTag::Balance {
+                            self.success("Balance updated from the validated chain.");
+                        }
+                    }
+                    None => self.error("the balance receipt was not understood"),
+                }
+            }
             JobTag::Inputs(scope) => {
                 if !self.unlocked || self.send_scope().as_ref() != Some(&scope) {
                     return;
@@ -1902,6 +2354,7 @@ impl GuiApp {
                 self.success(format!(
                     "Scan complete. {spendable} spendable outputs and {shielded} unreserved private notes."
                 ));
+                self.select_send_inputs_for_amount();
             }
             JobTag::Discover => {
                 self.discovery_result = Some(value);
@@ -1948,7 +2401,6 @@ impl GuiApp {
                     }
                 }
                 self.construct = Some(construct);
-                self.confirm_reserve = false;
                 self.success("Transaction signed. Inputs are reserved; review before submitting.");
             }
             JobTag::Export => {
@@ -1999,6 +2451,54 @@ impl GuiApp {
             }
             JobTag::InboxCreate => {
                 self.success("Pinned submission inbox ready.");
+            }
+            JobTag::AutoNodeSetup => {
+                self.auto_node_setup_pending = false;
+                if !self.state.node_auto_start || self.state.network() != Network::Test {
+                    return;
+                }
+                let (Some(directory), Some(profile), Some(public_key), Some(revision)) = (
+                    value.get("directory").and_then(serde_json::Value::as_str),
+                    value.get("profile").and_then(serde_json::Value::as_str),
+                    value.get("public_key").and_then(serde_json::Value::as_str),
+                    value.get("revision").and_then(serde_json::Value::as_u64),
+                ) else {
+                    self.error("automatic Testnet setup returned an invalid node profile");
+                    return;
+                };
+                if profile != state::TESTNET_PROFILE
+                    || backend::validate_hex(public_key, 32, "node public key").is_err()
+                {
+                    self.error("automatic Testnet setup returned a mismatched node identity");
+                    return;
+                }
+                let node = NodeRef {
+                    directory: directory.to_owned(),
+                    profile: profile.to_owned(),
+                    public_key: public_key.to_owned(),
+                    revision,
+                };
+                self.node_dir.clone_from(&node.directory);
+                self.node_profile.clone_from(&node.profile);
+                self.node_public_key.clone_from(&node.public_key);
+                self.node_revision = revision.to_string();
+                self.node_manifest = "chain.json".into();
+                self.node_peers = "peers.json".into();
+                self.state.node_manifest = self.node_manifest.clone();
+                self.state.peers_file = self.node_peers.clone();
+                self.state.node = Some(node);
+                if self.state.source.directory.is_empty() {
+                    self.state.source.directory = directory.to_owned();
+                    self.state.source.manifest = "chain.json".into();
+                    self.state.source.profile = profile.to_owned();
+                }
+                if let Err(error) = self.state.save() {
+                    self.error(format!(
+                        "automatic node settings could not be saved: {error}"
+                    ));
+                    return;
+                }
+                self.start_node(NodeKind::Run);
             }
             JobTag::PasswordChange => {
                 self.password.clear();
@@ -2064,7 +2564,10 @@ impl GuiApp {
     ) -> (String, String) {
         match live {
             Some(chain) if running => (chain.height.to_string(), chain.peers.to_string()),
-            _ if running => ("waiting".to_owned(), "waiting".to_owned()),
+            _ if running => (
+                "validating local chain".to_owned(),
+                "connecting after validation".to_owned(),
+            ),
             _ => ("not running".to_owned(), "not running".to_owned()),
         }
     }
@@ -2075,8 +2578,14 @@ impl GuiApp {
         scanned: Option<u64>,
     ) -> String {
         let mut text = if running {
-            let (height, peers) = Self::chain_readout(running, live);
-            format!("Local height {height} · Connected peers {peers}")
+            if let Some(chain) = live {
+                format!(
+                    "Local height {} · Connected peers {}",
+                    chain.height, chain.peers
+                )
+            } else {
+                "Node starting · validating local chain before peer sync".to_owned()
+            }
         } else {
             "Node not running".to_owned()
         };
@@ -2127,10 +2636,7 @@ impl GuiApp {
                 self.node_status = None;
                 let rejected = terminal.as_ref().is_some_and(|status| {
                     status.pid == Some(pid)
-                        && status
-                            .pool
-                            .as_ref()
-                            .and_then(|pool| pool.phase)
+                        && status.pool.as_ref().and_then(|pool| pool.phase)
                             == Some(backend::PoolPhase::Rejected)
                 });
                 if rejected {
@@ -2156,6 +2662,12 @@ impl GuiApp {
         } else {
             ctx.request_repaint_after(Duration::from_millis(1000));
         }
+        if self.unlocked
+            && let Some(chain) = self.live_chain_now()
+            && self.state.source.profile.trim() == self.live_profile
+        {
+            self.schedule_balance_scan(chain.tip);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2170,7 +2682,11 @@ impl GuiApp {
         egui::TopBottomPanel::top("top-bar")
             .show_separator_line(false)
             .frame(
-                theme::chrome(ctx.theme(), Margin::symmetric(if compact { 9 } else { 17 }, 8)).outer_margin(Margin {
+                theme::chrome(
+                    ctx.theme(),
+                    Margin::symmetric(if compact { 9 } else { 17 }, 8),
+                )
+                .outer_margin(Margin {
                     left: if compact { 8 } else { 14 },
                     right: if compact { 8 } else { 14 },
                     top: if compact { 6 } else { 12 },
@@ -2200,7 +2716,9 @@ impl GuiApp {
                             );
                     });
                     if compact {
-                        let label = Page::ALL.iter().find(|(page, _)| *page == self.page)
+                        let label = Page::ALL
+                            .iter()
+                            .find(|(page, _)| *page == self.page)
                             .map_or("Overview", |(_, label)| *label);
                         egui::ComboBox::from_id_salt("compact-page")
                             .width(107.0)
@@ -2402,13 +2920,17 @@ impl GuiApp {
                             4.0,
                             banner.color(theme::palette(ctx.theme())),
                         );
-                        ui.add(egui::Label::new(RichText::new(&banner.text).size(14.0).color(
-                            if banner.level == Level::Error {
-                                theme::palette(ctx.theme()).danger
-                            } else {
-                                theme::palette(ctx.theme()).muted
-                            },
-                        )).truncate()).on_hover_text(&banner.text);
+                        ui.add(
+                            egui::Label::new(RichText::new(&banner.text).size(14.0).color(
+                                if banner.level == Level::Error {
+                                    theme::palette(ctx.theme()).danger
+                                } else {
+                                    theme::palette(ctx.theme()).muted
+                                },
+                            ))
+                            .truncate(),
+                        )
+                        .on_hover_text(&banner.text);
                     } else if !compact {
                         ui.label(theme::caption("Ready."));
                     }
@@ -2445,49 +2967,48 @@ impl GuiApp {
                 Vec2::new(width, ui.available_height()),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    theme::card(ui)
-                        .show(ui, |ui| {
-                            if self.choosing_wallet
-                                && ui
-                                    .add_enabled(!self.is_busy(), theme::button_secondary("Back to saved wallet"))
-                                    .clicked()
-                                && let Some(wallet) = self.state.wallet.clone()
+                    theme::card(ui).show(ui, |ui| {
+                        if self.choosing_wallet
+                            && ui
+                                .add_enabled(
+                                    !self.is_busy(),
+                                    theme::button_secondary("Back to saved wallet"),
+                                )
+                                .clicked()
+                            && let Some(wallet) = self.state.wallet.clone()
+                        {
+                            self.password.zeroize();
+                            self.new_password.zeroize();
+                            self.confirm.zeroize();
+                            self.reveal = false;
+                            self.select_wallet(wallet);
+                            return;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_label(self.open_mode == OpenMode::Create, "Create")
+                                .clicked()
                             {
-                                self.password.zeroize();
-                                self.new_password.zeroize();
-                                self.confirm.zeroize();
-                                self.reveal = false;
-                                self.select_wallet(wallet);
-                                return;
+                                self.set_onboarding_mode(OpenMode::Create);
                             }
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .selectable_label(self.open_mode == OpenMode::Create, "Create")
-                                    .clicked()
-                                {
-                                    self.set_onboarding_mode(OpenMode::Create);
-                                }
-                                if ui
-                                    .selectable_label(self.open_mode == OpenMode::Open, "Open")
-                                    .clicked()
-                                {
-                                    self.set_onboarding_mode(OpenMode::Open);
-                                }
-                                if ui
-                                    .selectable_label(
-                                        self.open_mode == OpenMode::Recover,
-                                        "Recover",
-                                    )
-                                    .clicked()
-                                {
-                                    self.set_onboarding_mode(OpenMode::Recover);
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.add_enabled_ui(!self.is_busy(), |ui| {
-                                crate::pages::onboard_form(self, ui, short);
-                            });
+                            if ui
+                                .selectable_label(self.open_mode == OpenMode::Open, "Open")
+                                .clicked()
+                            {
+                                self.set_onboarding_mode(OpenMode::Open);
+                            }
+                            if ui
+                                .selectable_label(self.open_mode == OpenMode::Recover, "Recover")
+                                .clicked()
+                            {
+                                self.set_onboarding_mode(OpenMode::Recover);
+                            }
                         });
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(!self.is_busy(), |ui| {
+                            crate::pages::onboard_form(self, ui, short);
+                        });
+                    });
                 },
             );
         });
@@ -2528,7 +3049,11 @@ impl GuiApp {
                 theme::brand(ui, 64.0);
                 ui.add_space(10.0);
             }
-            ui.label(if short { theme::subtitle("Unlock your wallet") } else { theme::title("Unlock your wallet") });
+            ui.label(if short {
+                theme::subtitle("Unlock your wallet")
+            } else {
+                theme::title("Unlock your wallet")
+            });
             ui.add_space(2.0);
             if let Some(wallet) = &self.state.wallet {
                 ui.label(theme::caption(&format!(
@@ -2547,57 +3072,64 @@ impl GuiApp {
                 Vec2::new(width, ui.available_height()),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    theme::card(ui)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(theme::section("PASSWORD"));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.checkbox(&mut self.reveal, "Show");
-                                    },
-                                );
-                            });
+                    theme::card(ui).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section("PASSWORD"));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.checkbox(&mut self.reveal, "Show");
+                                },
+                            );
+                        });
+                        let unlock_on_enter =
                             password_input(self, ui, "Enter your wallet password");
-                            ui.add_space(10.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if (unlock_on_enter && !self.is_busy())
+                                || ui
                                     .add_enabled(
                                         !self.is_busy(),
                                         theme::button_primary("Unlock wallet"),
                                     )
                                     .clicked()
-                                {
-                                    self.open_wallet();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !self.is_busy(),
-                                        theme::button_secondary("Open another wallet…"),
-                                    )
-                                    .on_hover_text(
-                                        "Choose another wallet file or recover from a backup.",
-                                    )
-                                    .clicked()
-                                {
-                                    self.set_onboarding_mode(OpenMode::Create);
-                                    self.set_onboarding_mode(OpenMode::Open);
-                                    self.choosing_wallet = true;
-                                }
-                            });
+                            {
+                                self.open_wallet();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.is_busy(),
+                                    theme::button_secondary("Open another wallet…"),
+                                )
+                                .on_hover_text(
+                                    "Choose another wallet file or recover from a backup.",
+                                )
+                                .clicked()
+                            {
+                                self.set_onboarding_mode(OpenMode::Create);
+                                self.set_onboarding_mode(OpenMode::Open);
+                                self.choosing_wallet = true;
+                            }
                         });
+                    });
                 },
             );
         });
     }
 }
 
-fn password_input(app: &mut GuiApp, ui: &mut egui::Ui, hint: &str) {
-    if app.reveal {
-        theme::field(ui, &mut app.password, hint);
+fn password_input(app: &mut GuiApp, ui: &mut egui::Ui, hint: &str) -> bool {
+    let response = if app.reveal {
+        theme::field(ui, &mut app.password, hint)
     } else {
-        theme::password_field(ui, &mut app.password, hint);
-    }
+        theme::password_field(ui, &mut app.password, hint)
+    };
+    password_enter_pressed(&response, ui)
+}
+
+fn password_enter_pressed(response: &egui::Response, ui: &egui::Ui) -> bool {
+    (response.has_focus() || response.lost_focus())
+        && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }
 
 impl eframe::App for GuiApp {
@@ -2620,6 +3152,7 @@ impl eframe::App for GuiApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         theme::set_appearance(ctx, self.state.appearance);
+        self.poll_updates(ctx);
         self.poll_node(ctx);
         self.drain_jobs();
         self.render_ui(ctx);
@@ -2627,6 +3160,79 @@ impl eframe::App for GuiApp {
 }
 
 impl GuiApp {
+    pub(crate) fn check_updates(&mut self) {
+        if self.state.network() != Network::Test {
+            self.update_view = UpdateView::Failed(
+                "Signed desktop updates are available for Testnet only at this stage.",
+            );
+            return;
+        }
+        if matches!(
+            self.update_view,
+            UpdateView::Checking | UpdateView::Downloading | UpdateView::Installing
+        ) {
+            return;
+        }
+        self.update_view = UpdateView::Checking;
+        let sender = self.update_sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(UpdateMessage::Checked(updater::check_latest()));
+        });
+    }
+
+    pub(crate) fn download_update(&mut self, update: VerifiedUpdate) {
+        if self.node.is_some() {
+            self.update_view =
+                UpdateView::Failed("Stop the local node before installing a wallet update.");
+            return;
+        }
+        self.update_view = UpdateView::Downloading;
+        let sender = self.update_sender.clone();
+        std::thread::spawn(move || {
+            let result = updater::stage(&update);
+            let _ = sender.send(UpdateMessage::Staged(result));
+        });
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.update_receiver.try_recv() {
+            match message {
+                UpdateMessage::Checked(Ok((CheckResult::Current, _))) => {
+                    self.update_view = UpdateView::Current;
+                }
+                UpdateMessage::Checked(Ok((CheckResult::Available, Some(update)))) => {
+                    self.update_view = UpdateView::Available(update);
+                }
+                UpdateMessage::Checked(Ok((CheckResult::Available, None))) => {
+                    self.update_view = UpdateView::Failed(UpdateError::InvalidManifest.message());
+                }
+                UpdateMessage::Checked(Err(error)) | UpdateMessage::Staged(Err(error)) => {
+                    self.update_view = UpdateView::Failed(error.message());
+                }
+                UpdateMessage::Staged(Ok(stage)) => {
+                    if self.node.is_some() {
+                        self.update_view = UpdateView::Failed(
+                            "Stop the local node, then check for the update again.",
+                        );
+                    } else {
+                        self.update_view = UpdateView::Installing;
+                        let sender = self.update_sender.clone();
+                        std::thread::spawn(move || {
+                            let result = updater::install_and_restart(&stage);
+                            let _ = sender.send(UpdateMessage::Restarted(result));
+                        });
+                    }
+                }
+                UpdateMessage::Restarted(Ok(())) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateMessage::Restarted(Err(error)) => {
+                    self.update_view = UpdateView::Failed(error.message());
+                }
+            }
+        }
+    }
+
     fn render_ui(&mut self, ctx: &egui::Context) {
         let background = ctx.layer_painter(egui::LayerId::background());
         theme::backdrop(&background, ctx.screen_rect(), ctx.theme());
@@ -2638,13 +3244,11 @@ impl GuiApp {
         }
         self.status_strip(ctx, compact);
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE.inner_margin(if compact {
-                    Margin::symmetric(12, 10)
-                } else {
-                    Margin::symmetric(34, 28)
-                }),
-            )
+            .frame(egui::Frame::NONE.inner_margin(if compact {
+                Margin::symmetric(12, 10)
+            } else {
+                Margin::symmetric(34, 28)
+            }))
             .show(ctx, |ui| {
                 if short {
                     if self.page != Page::Tools && !self.unlocked {
@@ -2655,6 +3259,11 @@ impl GuiApp {
                         }
                         return;
                     }
+                    theme::compact_controls(ui);
+                    crate::compact::show(ui, self.page, |ui| self.wallet_page(ui));
+                    return;
+                }
+                if self.page == Page::Settings {
                     theme::compact_controls(ui);
                     crate::compact::show(ui, self.page, |ui| self.wallet_page(ui));
                     return;
@@ -2687,7 +3296,10 @@ impl GuiApp {
     fn wallet_page(&mut self, ui: &mut egui::Ui) {
         match self.page {
             Page::Overview => self.overview(ui),
-            Page::Send => self.send(ui),
+            Page::Send => {
+                self.ensure_spendable_outputs();
+                self.send(ui);
+            }
             Page::Receive => self.receive(ui),
             Page::Mining => self.mining(ui),
             Page::Node => self.node(ui),
@@ -2705,6 +3317,32 @@ pub(crate) fn atom_text(atoms: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn enter_unlocks_when_the_password_field_has_focus() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("unlock-password-test");
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut unlock = false;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut password = String::new();
+                let response = ui.add(egui::TextEdit::singleline(&mut password).id(id));
+                unlock = password_enter_pressed(&response, ui);
+            });
+        });
+        assert!(unlock);
+    }
+
     fn test_wallet() -> WalletRef {
         WalletRef {
             directory: "wallet-fixture".into(),
@@ -2720,7 +3358,10 @@ mod tests {
         let folder = std::env::temp_dir().join(format!(
             "monario-restart-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let path = folder.join("wallet-gui.json");
         let mut app = GuiApp::from_state(PersistedState::default());
@@ -2744,43 +3385,204 @@ mod tests {
     }
 
     #[test]
+    fn auto_start_never_launches_with_an_incomplete_node_setup() {
+        let mut app = GuiApp::from_state(PersistedState {
+            node: Some(NodeRef {
+                directory: String::new(),
+                profile: "ab".repeat(32),
+                public_key: "cd".repeat(32),
+                revision: 0,
+            }),
+            ..PersistedState::default()
+        });
+        app.unlocked = true;
+        app.auto_start_node_after_unlock();
+        assert!(app.node.is_none());
+        assert!(
+            app.banner
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("auto-start skipped")
+        );
+
+        app.state.node_auto_start = false;
+        app.last_action.clear();
+        app.auto_start_node_after_unlock();
+        assert!(app.node.is_none());
+        assert!(app.last_action.is_empty());
+    }
+
+    #[test]
+    fn update_checks_are_disabled_for_mainnet_without_network_access() {
+        let mut app = GuiApp::from_state(PersistedState {
+            wallet: Some(WalletRef {
+                directory: "wallet-fixture".into(),
+                name: "primary".into(),
+                network: Network::Main,
+                wallet_id: "ab".repeat(16),
+                revision: 1,
+            }),
+            ..PersistedState::default()
+        });
+        app.check_updates();
+        assert!(matches!(
+            app.update_view,
+            UpdateView::Failed(
+                "Signed desktop updates are available for Testnet only at this stage."
+            )
+        ));
+    }
+
+    #[test]
     fn every_wallet_screen_exposes_its_compact_sections() {
         for (page, expected) in [
-            (Page::Overview, &["Confirmed balance", "Receive", "Local node", "No wallet activity in this session."][..]),
-            (Page::Send, &["Funding pool", "Payment details", "Estimate fee", "No transaction has been signed in this session.", "Check a signed transaction to see its status here."][..]),
-            (Page::Receive, &["NEW RECEIVE ADDRESS", "No address derived in this session yet."][..]),
-            (Page::Mining, &["Mining mode", "Start mining", "Mining status"][..]),
-            (Page::Node, &["NODE IDENTITY", "PINNED PEERS MANIFEST", "CHAIN SOURCE", "REMOTE PAGE BOOTSTRAP", "RUNTIME", "No node status is available.", "No node process is running."][..]),
-            (Page::Settings, &["ACTIVE WALLET", "CHANGE PASSWORD", "ENCRYPTED BACKUP", "WALLET RECEIPTS", "ACCOUNT DISCOVERY", "HELPER PROGRAMS", "WALLET LIMITS"][..]),
-            (Page::Tools, &["Wallet snapshot", "Message", "Sign message", "Verify signature", "Sign or verify a message to see its result.", "Read-only console"][..]),
+            (
+                Page::Overview,
+                &[
+                    "Total wallet balance",
+                    "Receive",
+                    "Local node",
+                    "No wallet activity in this session.",
+                ][..],
+            ),
+            (
+                Page::Send,
+                &[
+                    "Funding pool",
+                    "Payment details",
+                    "Estimate fee",
+                    "No transaction has been signed in this session.",
+                    "Check a signed transaction to see its status here.",
+                ][..],
+            ),
+            (
+                Page::Receive,
+                &[
+                    "NEW RECEIVE ADDRESS",
+                    "No address derived in this session yet.",
+                ][..],
+            ),
+            (
+                Page::Mining,
+                &["Mining mode", "Start mining", "Mining status"][..],
+            ),
+            (
+                Page::Node,
+                &[
+                    "LOCAL NODE",
+                    "NODE IDENTITY",
+                    "PINNED PEERS MANIFEST",
+                    "CHAIN SOURCE",
+                    "REMOTE PAGE BOOTSTRAP",
+                    "RUNTIME DETAILS",
+                    "No node status is available.",
+                    "No node process is running.",
+                ][..],
+            ),
+            (
+                Page::Settings,
+                &[
+                    "ACTIVE WALLET",
+                    "CHANGE PASSWORD",
+                    "ENCRYPTED BACKUP",
+                    "WALLET RECEIPTS",
+                    "ACCOUNT DISCOVERY",
+                    "HELPER PROGRAMS",
+                    "WALLET LIMITS",
+                    "MONARIO UPDATES",
+                ][..],
+            ),
+            (
+                Page::Tools,
+                &[
+                    "Wallet snapshot",
+                    "Message",
+                    "Sign message",
+                    "Verify signature",
+                    "Sign or verify a message to see its result.",
+                    "Read-only console",
+                ][..],
+            ),
         ] {
             assert_eq!(crate::compact::tabs(page).len(), expected.len());
             for (index, expected) in expected.iter().enumerate() {
                 let mut app = GuiApp::from_state(PersistedState {
-                    wallet: Some(test_wallet()), ..Default::default()
+                    wallet: Some(test_wallet()),
+                    ..Default::default()
                 });
                 app.unlocked = true;
                 app.page = page;
                 let ctx = egui::Context::default();
                 theme::apply(&ctx);
                 ctx.data_mut(|data| data.insert_temp(crate::compact::selection_id(page), index));
-                let output = ctx.run(egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(540.0, 460.0))),
-                    ..Default::default()
-                }, |ctx| app.render_ui(ctx));
-                assert!(output.shapes.iter().any(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == *expected => {
-                        shape.clip_rect.contains_rect(text.visual_bounding_rect())
-                    }
-                    _ => false,
-                }), "{page:?} section {index}: {expected}; {:?}",
-                    output.shapes.iter().filter_map(|shape| match &shape.shape {
-                        egui::Shape::Text(text) => Some((&text.galley.job.text, text.visual_bounding_rect(), shape.clip_rect)),
-                        _ => None,
-                    }).collect::<Vec<_>>());
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(540.0, 460.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| app.render_ui(ctx),
+                );
+                assert!(
+                    output.shapes.iter().any(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == *expected => {
+                            shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                        }
+                        _ => false,
+                    }),
+                    "{page:?} section {index}: {expected}; {:?}",
+                    output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => Some((
+                                &text.galley.job.text,
+                                text.visual_bounding_rect(),
+                                shape.clip_rect
+                            )),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                );
                 assert!(app.node.is_none());
             }
         }
+    }
+
+    #[test]
+    fn node_page_keeps_operator_details_behind_advanced_disclosure() {
+        let mut app = GuiApp::from_state(PersistedState {
+            wallet: Some(test_wallet()),
+            ..PersistedState::default()
+        });
+        app.unlocked = true;
+        app.page = Page::Node;
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ctx| app.render_ui(ctx),
+        );
+        let visible = |label: &str| {
+            output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    let bounds = text.visual_bounding_rect();
+                    viewport.contains_rect(bounds) && clipped.clip_rect.contains_rect(bounds)
+                }
+                _ => false,
+            })
+        };
+        assert!(visible("LOCAL NODE"));
+        assert!(visible("Advanced node and scan configuration"));
+        assert!(!visible("NODE IDENTITY"));
+        assert!(app.node.is_none());
     }
 
     #[test]
@@ -2808,14 +3610,26 @@ mod tests {
             };
             assert!(visible("Testnet"), "network selector at {width}x{height}");
             assert!(visible("Overview"), "page navigation at {width}x{height}");
-            assert!(visible("Node not running"), "chain status at {width}x{height}");
+            assert!(
+                visible("Node not running"),
+                "chain status at {width}x{height}"
+            );
             assert!(visible("Create"), "setup tabs at {width}x{height}");
             assert!(visible("Browse…"), "file picker at {width}x{height}");
-            assert!(visible("Create encrypted wallet"), "primary action without scrolling at {width}x{height}: {:?}",
-                output.shapes.iter().filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == "Create encrypted wallet" => Some((text.visual_bounding_rect(), clipped.clip_rect)),
-                    _ => None,
-                }).collect::<Vec<_>>());
+            assert!(
+                visible("Create encrypted wallet"),
+                "primary action without scrolling at {width}x{height}: {:?}",
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text)
+                            if text.galley.job.text == "Create encrypted wallet" =>
+                            Some((text.visual_bounding_rect(), clipped.clip_rect)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            );
             assert!(app.node.is_none());
         }
     }
@@ -2844,13 +3658,16 @@ mod tests {
                 },
                 |ctx| app.render_ui(ctx),
             );
-            assert!(output.shapes.iter().any(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.job.text == action => {
-                    let bounds = text.visual_bounding_rect();
-                    viewport.contains_rect(bounds) && clipped.clip_rect.contains_rect(bounds)
-                }
-                _ => false,
-            }), "{mode:?} step {step}: {action}");
+            assert!(
+                output.shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == action => {
+                        let bounds = text.visual_bounding_rect();
+                        viewport.contains_rect(bounds) && clipped.clip_rect.contains_rect(bounds)
+                    }
+                    _ => false,
+                }),
+                "{mode:?} step {step}: {action}"
+            );
             assert!(app.node.is_none());
         }
     }
@@ -2914,7 +3731,11 @@ mod tests {
             configure_scan_source(app);
             app.overview(ui);
         });
-        assert!(overview.iter().any(|label| label == "Refresh balance"));
+        assert!(
+            overview.iter().any(|label| label
+                == "Balance appears automatically after the wallet validates the chain.")
+        );
+        assert!(!overview.iter().any(|label| label == "Refresh balance"));
         assert!(
             !overview
                 .iter()
@@ -2927,6 +3748,11 @@ mod tests {
         });
         assert!(
             send.iter()
+                .any(|label| label.contains("automatically when you open Send"))
+        );
+        assert!(
+            !send
+                .iter()
                 .any(|label| label == "Scan for spendable outputs")
         );
     }
@@ -2945,11 +3771,43 @@ mod tests {
     }
 
     #[test]
+    fn wallet_total_includes_coinbase_rewards_while_available_balance_excludes_them() {
+        let balance = BalanceView {
+            transparent: 382_672_969_852,
+            private: 0,
+            immature: 142_431_525_937,
+            height: 818,
+            tip: "ab".repeat(32),
+            profile: "cd".repeat(32),
+            full_chain_replay: false,
+            pending: 0,
+        };
+
+        assert_eq!(balance.total(), 382_672_969_852);
+        assert_eq!(balance.total_funds(), 525_104_495_789);
+    }
+
+    #[test]
+    fn receive_address_request_queues_during_background_balance_scan() {
+        let mut app = GuiApp::from_state(PersistedState::default());
+        app.unlocked = true;
+        app.balance_scan_inflight = true;
+        app.busy = 1;
+
+        app.new_address(backend::AddressKind::Transparent);
+
+        assert_eq!(app.queued_address, Some(backend::AddressKind::Transparent));
+        assert_eq!(app.busy, 1);
+        assert!(app.banner.as_ref().unwrap().text.contains("queued"));
+    }
+
+    #[test]
     fn status_text_separates_live_values_from_waiting_and_scan_height() {
         let live = backend::LiveChain {
             height: 42,
             tip: "ab".repeat(32),
             peers: 3,
+            peer_height: None,
         };
         assert_eq!(
             GuiApp::status_chain_text(true, Some(&live), None),
@@ -2957,7 +3815,7 @@ mod tests {
         );
         assert_eq!(
             GuiApp::status_chain_text(true, None, Some(7)),
-            "Local height waiting · Connected peers waiting · Last validated scan height 7"
+            "Node starting · validating local chain before peer sync · Last validated scan height 7"
         );
         assert_eq!(
             GuiApp::status_chain_text(false, Some(&live), None),
@@ -2969,7 +3827,10 @@ mod tests {
         );
         assert_eq!(
             GuiApp::chain_readout(true, None),
-            ("waiting".to_owned(), "waiting".to_owned())
+            (
+                "validating local chain".to_owned(),
+                "connecting after validation".to_owned()
+            )
         );
         assert_eq!(
             GuiApp::chain_readout(false, Some(&live)),
@@ -3058,7 +3919,13 @@ mod tests {
             app.mining(ui);
             assert!(app.node.is_none());
         });
-        for text in ["Pool host or IP", "Port", "Pool credential", "Use maximum", "Secure JIT"] {
+        for text in [
+            "Pool host or IP",
+            "Port",
+            "Pool credential",
+            "Use maximum",
+            "Secure JIT",
+        ] {
             assert!(custom.iter().any(|label| label == text));
         }
         assert!(
@@ -3131,6 +3998,73 @@ mod tests {
     }
 
     #[test]
+    fn funding_pool_change_selects_only_mature_unreserved_inputs() {
+        let mut app = scanned_shielded_app();
+        app.send_amount = "0.00000001".into();
+        app.send_fee = "0".into();
+        app.coins = vec![
+            Coin {
+                transaction: "11".repeat(32),
+                index: 0,
+                atoms: 100,
+                mature_next_block: true,
+                reserved: false,
+            },
+            Coin {
+                transaction: "22".repeat(32),
+                index: 0,
+                atoms: 200,
+                mature_next_block: false,
+                reserved: false,
+            },
+            Coin {
+                transaction: "33".repeat(32),
+                index: 0,
+                atoms: 300,
+                mature_next_block: true,
+                reserved: true,
+            },
+        ];
+        app.private_notes.push(backend::PrivateNote {
+            nullifier: "cd".repeat(32),
+            atoms: 7,
+            reserved: true,
+        });
+        app.set_send_mode(backend::FundingPool::Shielded);
+        app.set_send_mode(backend::FundingPool::Transparent);
+        assert_eq!(app.send_coins, BTreeSet::from([("11".repeat(32), 0)]));
+        assert!(app.send_notes.is_empty());
+        app.set_send_mode(backend::FundingPool::Shielded);
+        assert!(app.send_coins.is_empty());
+        assert_eq!(app.send_notes, BTreeSet::from(["ab".repeat(32)]));
+    }
+
+    #[test]
+    fn automatic_coin_selection_uses_a_small_deterministic_set() {
+        let mut app = GuiApp::from_state(PersistedState::default());
+        app.send_amount = "0.00000015".into();
+        app.send_fee = "0.00000001".into();
+        app.coins = vec![
+            Coin {
+                transaction: "11".repeat(32),
+                index: 0,
+                atoms: 100,
+                mature_next_block: true,
+                reserved: false,
+            },
+            Coin {
+                transaction: "22".repeat(32),
+                index: 0,
+                atoms: 200,
+                mature_next_block: true,
+                reserved: false,
+            },
+        ];
+        app.select_send_inputs_for_amount();
+        assert_eq!(app.send_coins, BTreeSet::from([("22".repeat(32), 0)]));
+    }
+
+    #[test]
     fn shielded_draft_spends_only_selected_unreserved_notes() {
         const PRIVATE: &str =
             "rmonz1qypgluecd9cuke9cuaufjzxa367hm6f2drjcdg6dhrl2nx006gqkltnkw5904elwjstyd09ey8n3q4";
@@ -3164,7 +4098,17 @@ mod tests {
         app.send_notes.remove(&"bb".repeat(32));
 
         app.send_address = "rmont1qyqqqqgzqvzq2ps8pqys5zcvp58q7yq3zgfs7grwe7".into();
-        assert!(app.shielded_draft().is_err());
+        assert!(app.shielded_draft().is_ok());
+    }
+
+    #[test]
+    fn private_funding_accepts_a_transparent_withdrawal_recipient() {
+        let mut app = scanned_shielded_app();
+        app.send_address = "rmont1qyqqqqgzqvzq2ps8pqys5zcvp58q7yq3zgfs7grwe7".into();
+        app.send_amount = "0.00000001".into();
+        app.send_fee = "0.00000001".into();
+        app.send_max_fee = "0.00000010".into();
+        assert!(app.shielded_draft().is_ok());
     }
 
     fn configure_scan_source(app: &mut GuiApp) {

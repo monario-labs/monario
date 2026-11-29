@@ -239,7 +239,11 @@ pub(crate) fn console_output(command: Command, snapshot: &ConsoleSnapshot) -> Ve
             format!("Network: {}", snapshot.network),
             format!(
                 "Wallet: {}",
-                if snapshot.unlocked { "unlocked" } else { "locked" }
+                if snapshot.unlocked {
+                    "unlocked"
+                } else {
+                    "locked"
+                }
             ),
         ],
         Command::Network => vec![format!("Network: {}", snapshot.network)],
@@ -465,7 +469,6 @@ impl ToolsState {
         let reset = compact_layout || std::mem::take(&mut self.reset_undo);
         let unlocked = snapshot.unlocked;
         let mut action = None;
-        let mut refresh = false;
         let mut copy: Option<String> = None;
 
         if !compact_layout {
@@ -505,10 +508,6 @@ impl ToolsState {
                         theme::key_value(ui, "Validated height", &balance.height.to_string());
                     }
                 }
-                ui.add_space(6.0);
-                refresh = ui
-                    .add_enabled(!self.busy, theme::button_secondary("Refresh balance"))
-                    .clicked();
             });
             ui.add_space(12.0);
         }
@@ -644,10 +643,6 @@ impl ToolsState {
         }
         ui.add_space(12.0);
 
-        if refresh {
-            self.set_status(Tone::Info, "Balance refresh requested.");
-            action = Some(ToolAction::RefreshBalance);
-        }
         if let Some(text) = copy {
             ui.ctx().copy_text(text);
             self.set_status(Tone::Success, "Signature copied to the clipboard.");
@@ -954,7 +949,12 @@ mod tests {
         assert!(state.run_console(&snapshot).is_none());
         assert!(state.console_input.is_empty());
         assert_eq!(state.history.len(), 1);
-        assert!(state.history.iter().all(|line| !line.contains("shell-secret")));
+        assert!(
+            state
+                .history
+                .iter()
+                .all(|line| !line.contains("shell-secret"))
+        );
     }
 
     #[test]
@@ -1037,12 +1037,14 @@ mod tests {
 
     #[test]
     fn signed_receipt_requires_bounded_ascii_proof_and_valid_address() {
-        let good = serde_json::json!({"address": "mon1signer", "proof": "monmsg1:mon1signer:aa:bb"});
+        let good =
+            serde_json::json!({"address": "mon1signer", "proof": "monmsg1:mon1signer:aa:bb"});
         let (proof, address) = signed_receipt(&good).unwrap();
         assert_eq!(proof, "monmsg1:mon1signer:aa:bb");
         assert_eq!(address, "mon1signer");
 
-        let too_long = serde_json::json!({"address": "mon1signer", "proof": "p".repeat(MAX_PROOF_BYTES + 1)});
+        let too_long =
+            serde_json::json!({"address": "mon1signer", "proof": "p".repeat(MAX_PROOF_BYTES + 1)});
         assert!(signed_receipt(&too_long).is_none());
         let non_ascii = serde_json::json!({"address": "mon1signer", "proof": "pröof"});
         assert!(signed_receipt(&non_ascii).is_none());
@@ -1055,9 +1057,15 @@ mod tests {
     #[test]
     fn verified_receipt_reads_validity_and_address() {
         let valid = serde_json::json!({"valid": true, "address": "mon1signer"});
-        assert_eq!(verified_receipt(&valid), Some((true, "mon1signer".to_owned())));
+        assert_eq!(
+            verified_receipt(&valid),
+            Some((true, "mon1signer".to_owned()))
+        );
         let invalid = serde_json::json!({"valid": false, "address": "mon1signer"});
-        assert_eq!(verified_receipt(&invalid), Some((false, "mon1signer".to_owned())));
+        assert_eq!(
+            verified_receipt(&invalid),
+            Some((false, "mon1signer".to_owned()))
+        );
         let not_bool = serde_json::json!({"valid": "yes", "address": "mon1signer"});
         assert!(verified_receipt(&not_bool).is_none());
     }

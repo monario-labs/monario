@@ -419,7 +419,7 @@ fn recovered_wallet_status_does_not_attest_history_or_unlock_spending() {
                 nullifier: [66; 32]
             }]
         ),
-        Err(StorageError::RecoveryRequired)
+        Err(monario_wallet::storage::StorageError::RecoveryRequired)
     ));
     assert_eq!(
         restored.reservations().unwrap()[&token]

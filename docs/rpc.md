@@ -67,7 +67,9 @@ generic error.
 |---|---|---|
 | `status` | none | profile, tip, height, peers, stopped, mempool count, candidate count, `read_only: true` |
 | `block` | `{"id":"<64hex>"}` | height, parent (or null), commitment |
-| `block-transactions` | `{"id":"<64hex>","network":"test"}` | authenticated block's transaction count and first 24 effects IDs in block order, plus the first eight transparent coinbase outputs |
+| `block-transactions` | `{"id":"<64hex>","network":"test"}` | authenticated header timestamp (Unix seconds), version, compact target, Merkle root and canonical block size, plus transaction count, the first 24 effects IDs and the first eight transparent coinbase outputs |
+| `explorer-hash` | `{"height":"<decimal>"}` | selected block hash at that height (the height-zero hash is the profile anchor) |
+| `explorer-transaction` | `{"id":"<block hash>","network":"test","position":0,"offset":0}` | one authenticated transaction's ID and public metadata, up to 64 transparent input references and 64 transparent outputs |
 | `transaction` | `{"id":"<64hex>"}` | current branch block, height and depth for the transaction-effects ID |
 | `mempool` | none | admitted transaction count |
 | `peers` | none | connected peer count |
@@ -97,6 +99,12 @@ the coinbase. Public output values are decimal atom strings. The supplied
 `main`, `test` or `regtest` value controls address encoding. Outputs with an
 unrecognized script return a null address. Callers walking the current branch
 should follow parent links from the validated tip.
+
+The explorer projection returns neither shielded ciphertexts nor private
+payment details. A lookup names the full block hash and zero-based transaction
+position. The indexer confirms selected-branch membership before storing its
+result. The RPC server caches only one authenticated block and one decoded
+transaction across projection pages.
 
 ## Tests
 
