@@ -88,9 +88,16 @@ the seed-derived cache key. This does not revoke old copies of a wallet or a see
 The cache stores one scan scope at a time; switching accounts/windows replaces it
 after a complete scan. See [storage format](wallet-storage.md).
 
-With a restored wallet cache, old bodies are intentionally not read again. When
-chain validation also uses a trusted checkpoint, corruption confined to a skipped
-old body may therefore be discovered only by `--rescan` or a full chain replay.
+With a restored wallet cache, old bodies are intentionally not read again. The
+wallet GUI can adopt the local node's one-time `--write-checkpoint` commitment and
+pass it to balance, inputs and node startup. That removes repeated historical
+consensus replay from ordinary scans: the chain opens from the authenticated
+snapshot and validates the later tail, while the encrypted scan cache resumes the
+wallet projection. The first node start that creates the checkpoint still performs
+full validation, and changing the checkpoint context rebuilds the scan cache once.
+When chain validation also uses a trusted checkpoint, corruption confined to a
+skipped old body may therefore be discovered only by `--rescan` or a full chain
+replay.
 Cache authentication attests to the prior local scan; it is not an independent
 consensus verifier or evidence that historical disk sectors remain intact.
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## Incremental wallet scans from a local validated checkpoint
+
+- `monario-node run` and `mine` accept `--write-checkpoint`. After their normal
+  full validation, they persist a trusted state checkpoint and write its public
+  commitment to `wallet-scan-checkpoint.json` in the node directory. Reusing an
+  explicitly supplied `--checkpoint` remains mutually exclusive with this option.
+- The wallet GUI asks for that checkpoint once when no checkpoint is configured,
+  then saves it for both node startup and wallet scans. Balance and spend scans
+  now open the chain from the snapshot and validate only the tail instead of
+  replaying every historical block on each request.
+- The wallet scan cache is still authenticated and incremental. Adopting a new
+  checkpoint changes its context, so the first scan rebuilds the wallet cache
+  once; later scans read only new blocks. The startup that creates the checkpoint
+  still performs one full chain replay, and the GUI waits for it before the first
+  fast scan.
+
 ## One-action wallet send and faster node stop
 
 - The wallet GUI now has one primary **Send payment** action. It builds and signs

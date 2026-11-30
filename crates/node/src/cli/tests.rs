@@ -358,6 +358,18 @@ fn mining_is_explicit_bounded_and_never_implies_network_activation() {
     check_stop.extend(["--stop-file", "gui.stop"].into_iter().map(str::to_owned));
     assert!(Command::parse(check_stop.into_iter().map(OsString::from)).is_err());
 
+    let mut with_write_checkpoint = mine.clone();
+    with_write_checkpoint.push("--write-checkpoint".into());
+    assert!(Command::parse(with_write_checkpoint.clone().into_iter().map(OsString::from))
+        .unwrap()
+        .write_checkpoint);
+    let mut both_checkpoints = with_write_checkpoint;
+    both_checkpoints.extend(["--checkpoint".into(), "11".repeat(32)]);
+    assert!(Command::parse(both_checkpoints.into_iter().map(OsString::from)).is_err());
+    let mut check_write = args("check", dir.path(), cp);
+    check_write.push("--write-checkpoint".into());
+    assert!(Command::parse(check_write.into_iter().map(OsString::from)).is_err());
+
     let mut with_rpc = mine.clone();
     with_rpc.extend(
         [

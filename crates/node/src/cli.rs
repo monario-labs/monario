@@ -52,6 +52,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Public commitment written by `--write-checkpoint` for local wallet scans.
+pub const SCAN_CHECKPOINT_FILE: &str = "wallet-scan-checkpoint.json";
+
 /// Local startup/cache limits, never consensus parameters.
 pub const STATE_CHECKPOINT_LIMITS: SnapshotLimits = SnapshotLimits {
     max_entries: 1_000_000,
@@ -61,7 +64,7 @@ pub const STATE_CHECKPOINT_LIMITS: SnapshotLimits = SnapshotLimits {
 
 pub const HELP: &str = "Monario node CLI (no launch defaults)\n\nCommands: identity-create, identity-info, peers-set, password-change, submission-create, submission-forget, submission-rotate, checkpoint-create, checkpoint-prune, blocks-import, blocks-export, transaction-get, archive-audit, prune, check, run, mine, pool-server, pool-payout, pool-status, pool-verify, pool-pay\nRequired: --directory DIR --profile HEX --password-stdin\nPool-server requires: --pool-config NAME.json plus the chain --manifest. The pool manifest names the listen address, share ledger, payout address and each client token file; tokens are read from private .token files and never from this manifest. Optional --enable-network also syncs peers. No listener is bound before the runtime loop starts. Pool-server also accepts --stop-file NAME.stop for a clean shutdown.\nPool-payout requires: --pool-config NAME.json --pool-period N --pool-pot ATOMS. It opens no chain or network, records one exact proportional settlement in the share ledger, and signs or broadcasts nothing; keep the receipt and pay the listed addresses manually. A period can settle only once.\nPool-status requires: --pool-config NAME.json. It is read-only: it validates every client token file, opens the existing ledger, checks the pool identity and reports credited, settled and available units plus credits held by clients no longer in the manifest. It binds no socket and prints no secret.\nPool-verify requires: --pool-config NAME.json --receipt NAME.json (inside the directory). It re-reads the recorded settlement for the receipt's period and requires exact agreement on pool, client, units, atoms, address and totals; the ledger is the authority, so an edited or stale receipt fails closed. It is read-only and signs nothing.\nPool-pay requires: --pool-config NAME.json --receipt NAME.json --manifest CHAIN.json --pool-fee-atoms N --pool-expiry-blocks 1..100 --pool-batch-prefix NAME. It re-verifies the receipt, then writes new payment requests (at most 32 recipients each, never overwriting) bound to the current validated tip for the wallet's plan-payment, construct and submit flow. It selects no wallet input, signs nothing and broadcasts nothing; each batch is a separate transaction with its own fee.\nExisting identity: --public-key HEX --revision N\nCreate/set peers: --peers NAME.json\nCheck/run/mine/checkpoint-create/blocks-import/blocks-export/transaction-get/archive-audit: --manifest NAME.json\nCheckpoint-create always fully replays and emits a commitment to preserve independently. Check/run/mine/block transfers/checkpoint-prune/prune optionally accept --checkpoint TRUSTED_HEX; missing/corrupt pins never fall back.\nBlocks-import requires: --block-file NAME.monb (existing bounded page). Blocks-export requires: --block-file NAME.monb --after HEX (new file; never overwrite). Interrupted transfers may leave validated commits or a partial file; inspect before retrying. Both commands are offline.\nTransaction-get requires: --transaction HEX; optional --checkpoint TRUSTED_HEX. Returns exact authenticated bytes only for current confirmed inclusion, with tip-bound depth. Protect stdout. No mempool, delivery or finality proof; offline only.\nArchive-audit requires: --after HEX; optional --checkpoint TRUSTED_HEX. Authenticates at most sixteen canonical successors against validated archive summaries. Resume with end; at_tip describes this page only, never whole-history coverage. No saved trust flag or network.
 Checkpoint-prune requires --keep N (1..1024) and deletes older state-checkpoint generations; preserve any commitment you may still need, because a removed checkpoint cannot restore. It never creates genesis or starts networking.
-Prune requires --below HEIGHT --keep-blocks N; optional --checkpoint TRUSTED_HEX. It commits a state snapshot first, then removes block bodies strictly below the boundary (minimal --below is 1; it must satisfy below <= tip - keep and must not exceed a configured finality pin/anchor; pass the same --finality-pin as run to apply that guard). Reopening a pruned database requires the emitted chain_checkpoint as --checkpoint; a pruned node refuses reorgs that would drop the retained boundary block, while reorgs above it remain valid. It never creates genesis or starts networking.\nSubmission-create requires: --submission-inbox NAME (explicit private local inbox; no chain creation).\nSubmission-forget requires: --submission-inbox NAME --submission HEX --acknowledge-not-cancellation.\nSubmission-rotate requires: --submission-inbox NAME --new-submission-inbox NAME --acknowledge-not-cancellation.\nMaintenance changes delivery history only; never cancels signatures or releases wallet claims. Retry interrupted rotation with the same source/target names.\nRun also requires: --enable-network; optional --submission-inbox NAME consumes the existing pinned inbox.\nMine also requires: --enable-mining --miner-workers auto|1..128 --miner-network main|test|regtest. Solo mode requires --miner-address ADDRESS. Use --miner-secure-jit to opt into the secure RandomX v2 mining backend. Block verification keeps the interpreter. Optional --submission-inbox NAME consumes the existing pinned inbox while mining.\nMine is an explicit local CPU miner over an existing validated chain and never creates genesis or a chain database. Workers share a 256 MiB RandomX cache, with an independent scratchpad per worker; the local CPU and memory budget cap accepted workers. --enable-network is optional; without it mine runs a local-only loop. Custom pool: --pool-mode custom --pool-address HOST:PORT --pool-credential-stdin adds a second framed input after the node password. Obtain monp1:POOL_KEY:CLIENT_ID:TOKEN from the pool operator through a trusted channel. Existing custom --pool-public-key HEX --pool-client HEX --pool-token-file NAME.token remains supported as an alternative. Pool mode opens one authenticated, encrypted outbound connection, cancels workers when the assignment changes or the session closes, and submits shares to the pool; it does not submit blocks to the local node and shares are not payouts. No Stratum V2 interoperability is claimed. Run and mine optionally accept --status-file NAME.json, a bounded public snapshot (profile, tip, height, peers, mining job/workers/accepted) under the identity directory for local dashboards; --stop-file NAME.stop requests a clean shutdown when that regular file appears under the same directory. Run and mine optionally accept --finality-pin NAME.json (source operator|signed, height, hash, mode warn|refuse): an opt-in local finality policy; a signed pin requires a threshold of configured signer signatures over the Monario/finality-pin/v1 domain. --no-checkpoint-anchor explicitly bypasses the shipped deep anchor. Finality pins are local policy, not consensus finality: they bound reorg depth and protect long syncs, and do not stop a majority miner from reorging recent blocks. Run and mine optionally accept --enable-rpc --rpc-bind IP:PORT --rpc-token-file NAME.token [--rpc-allow-remote]: an explicit, read-only, token-authenticated management listener. The bind is loopback-only unless --rpc-allow-remote is set. The token file must contain exactly 64 lowercase hex characters (optional trailing newline) and be private on Unix. RPC exposes only status/block/transaction/mempool/peers/candidates/ping; it never signs, mines, mutates or exports keys. Run and mine optionally accept --enable-scan --scan-bind IP:PORT --scan-token-file NAME.token [--scan-allow-remote]: a bounded, read-only, token-authenticated page transport for wallet bootstrap. The bind is loopback-only unless --scan-allow-remote is set; every connection is an encrypted Noise session pinned to the scan_public_key published in the startup receipt, so a remote wallet must supply that key. It never serves wallet queries, mutates chain state or accepts peer-supplied trust. Ctrl-C/SIGTERM cancels workers and requests clean shutdown. Pool mode is opt-in; shares are policy units and provide no on-chain payout.\n\nPasswords: non-terminal stdin, u16 little-endian byte length followed by 12..1024 exact bytes, then EOF. Password-change reads old and new frames. Never pass passwords in arguments/environment.\nReceipts go to stdout; preserve them independently. No command creates a chain database or genesis. Run and mine explicitly activate their runtime; Ctrl-C/SIGTERM requests shutdown.\n";
+Prune requires --below HEIGHT --keep-blocks N; optional --checkpoint TRUSTED_HEX. It commits a state snapshot first, then removes block bodies strictly below the boundary (minimal --below is 1; it must satisfy below <= tip - keep and must not exceed a configured finality pin/anchor; pass the same --finality-pin as run to apply that guard). Reopening a pruned database requires the emitted chain_checkpoint as --checkpoint; a pruned node refuses reorgs that would drop the retained boundary block, while reorgs above it remain valid. It never creates genesis or starts networking.\nSubmission-create requires: --submission-inbox NAME (explicit private local inbox; no chain creation).\nSubmission-forget requires: --submission-inbox NAME --submission HEX --acknowledge-not-cancellation.\nSubmission-rotate requires: --submission-inbox NAME --new-submission-inbox NAME --acknowledge-not-cancellation.\nMaintenance changes delivery history only; never cancels signatures or releases wallet claims. Retry interrupted rotation with the same source/target names.\nRun also requires: --enable-network; optional --submission-inbox NAME consumes the existing pinned inbox.\nMine also requires: --enable-mining --miner-workers auto|1..128 --miner-network main|test|regtest. Solo mode requires --miner-address ADDRESS. Use --miner-secure-jit to opt into the secure RandomX v2 mining backend. Block verification keeps the interpreter. Optional --submission-inbox NAME consumes the existing pinned inbox while mining.\nMine is an explicit local CPU miner over an existing validated chain and never creates genesis or a chain database. Workers share a 256 MiB RandomX cache, with an independent scratchpad per worker; the local CPU and memory budget cap accepted workers. --enable-network is optional; without it mine runs a local-only loop. Custom pool: --pool-mode custom --pool-address HOST:PORT --pool-credential-stdin adds a second framed input after the node password. Obtain monp1:POOL_KEY:CLIENT_ID:TOKEN from the pool operator through a trusted channel. Existing custom --pool-public-key HEX --pool-client HEX --pool-token-file NAME.token remains supported as an alternative. Pool mode opens one authenticated, encrypted outbound connection, cancels workers when the assignment changes or the session closes, and submits shares to the pool; it does not submit blocks to the local node and shares are not payouts. No Stratum V2 interoperability is claimed. Run and mine optionally accept --write-checkpoint to persist a trusted state checkpoint after full validation and publish its commitment in wallet-scan-checkpoint.json inside the identity directory; it is mutually exclusive with --checkpoint. Run and mine optionally accept --status-file NAME.json, a bounded public snapshot (profile, tip, height, peers, mining job/workers/accepted) under the identity directory for local dashboards; --stop-file NAME.stop requests a clean shutdown when that regular file appears under the same directory. Run and mine optionally accept --finality-pin NAME.json (source operator|signed, height, hash, mode warn|refuse): an opt-in local finality policy; a signed pin requires a threshold of configured signer signatures over the Monario/finality-pin/v1 domain. --no-checkpoint-anchor explicitly bypasses the shipped deep anchor. Finality pins are local policy, not consensus finality: they bound reorg depth and protect long syncs, and do not stop a majority miner from reorging recent blocks. Run and mine optionally accept --enable-rpc --rpc-bind IP:PORT --rpc-token-file NAME.token [--rpc-allow-remote]: an explicit, read-only, token-authenticated management listener. The bind is loopback-only unless --rpc-allow-remote is set. The token file must contain exactly 64 lowercase hex characters (optional trailing newline) and be private on Unix. RPC exposes only status/block/transaction/mempool/peers/candidates/ping; it never signs, mines, mutates or exports keys. Run and mine optionally accept --enable-scan --scan-bind IP:PORT --scan-token-file NAME.token [--scan-allow-remote]: a bounded, read-only, token-authenticated page transport for wallet bootstrap. The bind is loopback-only unless --scan-allow-remote is set; every connection is an encrypted Noise session pinned to the scan_public_key published in the startup receipt, so a remote wallet must supply that key. It never serves wallet queries, mutates chain state or accepts peer-supplied trust. Ctrl-C/SIGTERM cancels workers and requests clean shutdown. Pool mode is opt-in; shares are policy units and provide no on-chain payout.\n\nPasswords: non-terminal stdin, u16 little-endian byte length followed by 12..1024 exact bytes, then EOF. Password-change reads old and new frames. Never pass passwords in arguments/environment.\nReceipts go to stdout; preserve them independently. No command creates a chain database or genesis. Run and mine explicitly activate their runtime; Ctrl-C/SIGTERM requests shutdown.\n";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Help,
@@ -109,6 +112,7 @@ pub struct Command {
     submission: Option<[u8; 32]>,
     new_inbox: Option<String>,
     state_checkpoint: Option<[u8; 32]>,
+    write_checkpoint: bool,
     block_file: Option<String>,
     after: Option<[u8; 32]>,
     transaction: Option<[u8; 32]>,
@@ -264,6 +268,7 @@ impl Command {
                     | "--new-submission-inbox"
                     | "--acknowledge-not-cancellation"
                     | "--checkpoint"
+                    | "--write-checkpoint"
                     | "--block-file"
                     | "--after"
                     | "--transaction"
@@ -314,6 +319,7 @@ impl Command {
                     | "--enable-scan"
                     | "--scan-allow-remote"
                     | "--no-checkpoint-anchor"
+                    | "--write-checkpoint"
                     | "--acknowledge-not-cancellation"
             ) {
                 OsString::new()
@@ -345,6 +351,7 @@ impl Command {
             submission: None,
             new_inbox: None,
             state_checkpoint: None,
+            write_checkpoint: false,
             block_file: None,
             after: None,
             transaction: None,
@@ -462,6 +469,12 @@ impl Command {
                 .remove("--checkpoint")
                 .map(|s| hash(&text(Some(s))?))
                 .transpose()?;
+        }
+        if matches!(action, Action::Run | Action::Mine) {
+            command.write_checkpoint = options.remove("--write-checkpoint").is_some();
+            if command.write_checkpoint && command.state_checkpoint.is_some() {
+                return Err(Error::Arguments);
+            }
         }
         if matches!(action, Action::BlocksImport | Action::BlocksExport) {
             let file = name(&text(options.remove("--block-file"))?)?;
@@ -2134,6 +2147,38 @@ fn execute_with_pool(
                     now,
                     output,
                 );
+            }
+            // One-time local scan acceleration: retain a trusted commitment to
+            // this already fully validated state. The GUI persists the emitted
+            // commitment and supplies it on later starts and wallet scans.
+            let created_checkpoint = if command.write_checkpoint
+                && !stop.load(Ordering::Acquire)
+            {
+                let pin = chain
+                    .create_state_checkpoint(STATE_CHECKPOINT_LIMITS)
+                    .map_err(|_| Error::Storage)?;
+                chain.checkpoint().map_err(|_| Error::Storage)?;
+                Some(pin.commitment())
+            } else {
+                None
+            };
+            if let Some(checkpoint) = created_checkpoint {
+                let tip = chain.chain().map_err(|_| Error::Storage)?.tip();
+                let height = chain.chain().map_err(|_| Error::Storage)?.height();
+                let path = root.join(SCAN_CHECKPOINT_FILE);
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(Error::Configuration);
+                }
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "chain_checkpoint": hex(&checkpoint),
+                    "validated_tip": hex(&tip),
+                    "height": height.to_string(),
+                }))
+                .map_err(|_| Error::Storage)?;
+                fs::write(&path, bytes).map_err(|_| Error::Storage)?;
             }
             let mut node = Node::new(
                 chain,

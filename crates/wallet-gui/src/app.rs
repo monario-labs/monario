@@ -616,6 +616,8 @@ pub struct GuiApp {
     pub(crate) stop_rx: Option<Receiver<StopOutcome>>,
     pub(crate) stop_started: Option<Instant>,
     pub(crate) node_started: Instant,
+    /// True while this node start is creating the one-time local scan checkpoint.
+    pub(crate) awaiting_checkpoint: bool,
     auto_node_setup_pending: bool,
 
     // Node identity forms
@@ -730,6 +732,7 @@ impl GuiApp {
             stop_rx: None,
             stop_started: None,
             node_started: Instant::now(),
+            awaiting_checkpoint: false,
             auto_node_setup_pending: false,
             node_dir: String::new(),
             node_profile: String::new(),
@@ -1275,6 +1278,15 @@ impl GuiApp {
         {
             return;
         }
+        if self.awaiting_checkpoint {
+            if self.node_status.is_none() {
+                return;
+            }
+            self.awaiting_checkpoint = false;
+            self.info(
+                "The local scan checkpoint was not reported; this scan uses full chain validation and may be slower.",
+            );
+        }
         if self.balance.as_ref().is_some_and(|balance| {
             balance.profile == self.state.source.profile.trim() && balance.tip == target
         }) {
@@ -1298,6 +1310,16 @@ impl GuiApp {
     pub(crate) fn refresh_spendable_outputs(&mut self) {
         if self.inputs_scan_inflight || self.is_busy() {
             return;
+        }
+        if self.awaiting_checkpoint {
+            if self.node_status.is_none() {
+                self.info("Preparing the fast local scan checkpoint. Try again in a moment.");
+                return;
+            }
+            self.awaiting_checkpoint = false;
+            self.info(
+                "The local scan checkpoint was not reported; this scan uses full chain validation and may be slower.",
+            );
         }
         let (wallet, source, secret) = match (self.wallet(), self.source(), self.secret()) {
             (Ok(wallet), Ok(source), Ok(secret)) => (wallet, source, secret),
@@ -1903,7 +1925,17 @@ impl GuiApp {
             return;
         }
         let manifest = self.node_manifest.trim().to_owned();
-        let checkpoint = self.node_checkpoint.trim().to_owned();
+        let mut checkpoint = self.node_checkpoint.trim().to_owned();
+        if checkpoint.is_empty() {
+            checkpoint = self.state.source.checkpoint.trim().to_owned();
+        }
+        if !checkpoint.is_empty() {
+            // A checkpoint received from an earlier validated local start is
+            // also the wallet scan pin; keep both selectors in sync.
+            self.state.source.checkpoint = checkpoint.clone();
+            self.node_checkpoint = checkpoint.clone();
+        }
+        let write_checkpoint = checkpoint.is_empty();
         let status_file = self.state.status_file.clone();
         let stop_file = self.state.stop_file.clone();
         self.state.node_manifest = manifest.clone();
@@ -1972,13 +2004,16 @@ impl GuiApp {
                 )
             }
         };
-        let spec = match spec {
+        let mut spec = match spec {
             Ok(spec) => spec,
             Err(error) => {
                 self.error(error.to_string());
                 return;
             }
         };
+        if write_checkpoint {
+            spec.args.push("--write-checkpoint".into());
+        }
         let (status_path, stop_path) =
             backend::node_launch_paths(&node.directory, &status_file, &stop_file);
         match ManagedNode::launch(NodeLaunch {
@@ -1993,15 +2028,22 @@ impl GuiApp {
                 self.node_status = None;
                 self.live_profile = node.profile.clone();
                 self.node_started = Instant::now();
+                self.awaiting_checkpoint = write_checkpoint;
                 self.last_poll = Instant::now();
-                self.success(match kind {
-                    NodeKind::Run => {
-                        "Node started. A shutdown file requests a clean stop.".to_string()
-                    }
-                    NodeKind::Mine => {
-                        "Local miner started. Workers are bounded and explicit.".to_string()
-                    }
-                });
+                if write_checkpoint {
+                    self.info(
+                        "Node started. It will create a one-time local scan checkpoint before the first fast scan.",
+                    );
+                } else {
+                    self.success(match kind {
+                        NodeKind::Run => {
+                            "Node started. A shutdown file requests a clean stop.".to_string()
+                        }
+                        NodeKind::Mine => {
+                            "Local miner started. Workers are bounded and explicit.".to_string()
+                        }
+                    });
+                }
                 self.persist();
             }
             Err(error) => self.error(error.to_string()),
@@ -2079,6 +2121,7 @@ impl GuiApp {
         };
         self.node_kind = None;
         self.node_status = None;
+        self.awaiting_checkpoint = false;
         let timeout = if live {
             Duration::from_secs(5)
         } else {
@@ -2919,6 +2962,11 @@ impl GuiApp {
                 }
             }
         }
+        let checkpoint_directory = self
+            .state
+            .node
+            .as_ref()
+            .map(|node| node.directory.clone());
         if let Some(node) = self.node.as_mut() {
             if !node.refresh() {
                 // Read the terminal structured snapshot before dropping the
@@ -2932,6 +2980,7 @@ impl GuiApp {
                 self.node = None;
                 self.node_kind = None;
                 self.node_status = None;
+                self.awaiting_checkpoint = false;
                 let rejected = terminal.as_ref().is_some_and(|status| {
                     status.pid == Some(pid)
                         && status.pool.as_ref().and_then(|pool| pool.phase)
@@ -2954,6 +3003,23 @@ impl GuiApp {
                     Err(_) => self.node_status = None,
                 }
             }
+        }
+        if self.awaiting_checkpoint
+            && self
+                .node_status
+                .as_ref()
+                .is_some_and(|status| !status.stopped)
+            && let Some(directory) = checkpoint_directory
+            && let Ok(Some(checkpoint)) = backend::read_scan_checkpoint(&directory)
+        {
+            self.state.source.checkpoint = checkpoint.clone();
+            self.state.node_checkpoint = checkpoint.clone();
+            self.node_checkpoint = checkpoint;
+            self.awaiting_checkpoint = false;
+            self.persist();
+            self.success(
+                "Local scan checkpoint saved. Balance and spend scans now start from the validated tail.",
+            );
         }
         if self.node.is_some() || self.stop_rx.is_some() || self.busy > 0 {
             ctx.request_repaint_after(Duration::from_millis(200));

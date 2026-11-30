@@ -597,6 +597,33 @@ fn status_snapshots_are_bounded_and_typed() {
 }
 
 #[test]
+fn scan_checkpoint_is_read_from_the_bounded_public_file() {
+    let root = std::env::temp_dir().join(format!("monario-gui-checkpoint-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let directory = root.to_string_lossy().into_owned();
+    assert_eq!(read_scan_checkpoint(&directory).unwrap(), None);
+    std::fs::write(
+        root.join("wallet-scan-checkpoint.json"),
+        br#"{"version":1,"chain_checkpoint":"11","validated_tip":"22","height":"3"}"#,
+    )
+    .unwrap();
+    assert!(read_scan_checkpoint(&directory).is_err());
+    std::fs::write(
+        root.join("wallet-scan-checkpoint.json"),
+        format!(
+            r#"{{"version":1,"chain_checkpoint":"{}","validated_tip":"22","height":"3"}}"#,
+            "11".repeat(32)
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        read_scan_checkpoint(&directory).unwrap(),
+        Some("11".repeat(32))
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn pool_phase_status_is_optional_and_rejection_is_typed() {
     let root = std::env::temp_dir().join(format!("monario-gui-pool-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

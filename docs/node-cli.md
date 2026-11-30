@@ -55,6 +55,13 @@ a rollback above that floor. See [persistent peers](persistent-peers.md).
 or threshold-signed), not consensus finality; when absent, chainwork and reorg
 rules are unchanged. See [finality anchors and pins](finality.md).
 
+`run` and `mine` accept `--write-checkpoint` when no `--checkpoint` is supplied.
+After full validation, it persists a state checkpoint and writes the public
+commitment to `wallet-scan-checkpoint.json` in the node directory. The GUI uses
+this one-time record to make later node starts and wallet scans restore the
+authenticated snapshot instead of replaying all history. See
+[checkpoint CLI](checkpoint-cli.md).
+
 `chain-init` requires an existing encrypted node identity whose profile matches
 the manifest. It also requires a root ceremony record whose chain ID, timestamp,
 commitment and derived root ID exactly match that manifest. Run the offline

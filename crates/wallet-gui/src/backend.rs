@@ -1160,6 +1160,42 @@ pub fn read_status(path: &Path) -> Result<NodeStatus, BackendError> {
     serde_json::from_slice(&bytes).map_err(|_| BackendError::NotJson("invalid status file".into()))
 }
 
+const MAX_SCAN_CHECKPOINT_BYTES: u64 = 4 * 1024;
+
+/// Read the public one-time checkpoint written by `node run --write-checkpoint`.
+/// It contains no key material; the GUI persists it as a trusted local selector
+/// only after the exact managed node reports a live status.
+pub fn read_scan_checkpoint(directory: &str) -> Result<Option<String>, BackendError> {
+    let path = PathBuf::from(directory).join("wallet-scan-checkpoint.json");
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(BackendError::Io(error.to_string())),
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(BackendError::Invalid(
+            "the scan checkpoint is not a regular file".into(),
+        ));
+    }
+    if meta.len() > MAX_SCAN_CHECKPOINT_BYTES {
+        return Err(BackendError::OutputTooLarge);
+    }
+    let bytes = std::fs::read(&path).map_err(|error| BackendError::Io(error.to_string()))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| BackendError::NotJson("invalid scan checkpoint".into()))?;
+    if value.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return Err(BackendError::Invalid(
+            "unsupported scan checkpoint version".into(),
+        ));
+    }
+    let checkpoint = value
+        .get("chain_checkpoint")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| BackendError::Invalid("missing scan checkpoint commitment".into()))?;
+    validate_hex(checkpoint, 32, "scan checkpoint")?;
+    Ok(Some(checkpoint.to_owned()))
+}
+
 /// Newest age, in seconds, at which a node snapshot still counts as live. The
 /// GUI polls the status file once per second.
 pub const LIVE_STATUS_MAX_AGE_SECS: u64 = 10;

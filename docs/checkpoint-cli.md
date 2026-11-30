@@ -67,6 +67,24 @@ proof/signature behind a preserved effects ID. `--max-blocks` limits projection 
 not state restore or later consensus replay. Full wallet recovery verification,
 address counters, reservations and issuance/spending locks are unchanged.
 
+## One-time local scan checkpoint
+
+`monario-node run` and `mine` also accept `--write-checkpoint`, mutually
+exclusive with `--checkpoint`. It performs the normal full validation of the
+opened chain, then creates and checkpoints the current state and writes a bounded
+public record named `wallet-scan-checkpoint.json` inside the node directory. The
+record contains the version, `chain_checkpoint`, `validated_tip`, and `height`;
+it contains no key material.
+
+The wallet GUI passes this flag only when it has no saved checkpoint. It reads
+the record after the exact managed node reports a live status, saves the
+commitment as both the node and wallet chain checkpoint, and uses it on later
+node starts and wallet balance/inputs scans. Supplying the flag does not skip the
+initial full replay; subsequent opens restore the authenticated snapshot and
+validate only later records. The wallet scan cache remains authenticated and
+context-bound, so adopting a checkpoint rebuilds the wallet projection once and
+then resumes incrementally.
+
 ## Bounds and failures
 
 Both CLIs use the same local cache limits: 1,000,000 entries, 8 MiB per row and

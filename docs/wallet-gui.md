@@ -62,6 +62,13 @@ spent items are not presented as complete history and shielded entries never sho
 sender identity. Small windows use explicit section tabs so the balance, incoming
 funds, address creation, issued addresses and received notes remain reachable.
 
+When no checkpoint is configured, the managed node starts once with
+`--write-checkpoint`; the GUI saves the public commitment it emits for both node
+startup and wallet scans. Ordinary balance and spend scans then open the chain from
+the authenticated snapshot and read only later blocks. The first start still
+performs full chain validation, and adopting the checkpoint rebuilds the
+wallet-scan cache once because its context changes.
+
 ## Subprocess contract
 
 Every action builds a bounded argument vector and a bounded stdin payload:
