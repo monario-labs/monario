@@ -1,5 +1,16 @@
 # Changelog
 
+## Parallel shielded proving and overlapped key generation
+
+- Enable Orchard/Halo2 multicore proving. On the local 32-thread test machine,
+  proving-key generation dropped from about 10.0s to 4.5s; a two-action private
+  proof dropped from about 11.7s to 2.1s. Proof time still scales with the number
+  of private actions.
+- The wallet CLI starts proving-key generation as soon as the bounded request
+  shows that a proof is needed, before password KDF and chain open, so key
+  generation overlaps scanning instead of adding to the send latency.
+- Transparent-only payments remain proof-free and therefore avoid this cost.
+
 ## Incremental wallet scans from a local validated checkpoint
 
 - `monario-node run` and `mine` accept `--write-checkpoint`. After their normal

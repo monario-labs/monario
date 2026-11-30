@@ -11,7 +11,7 @@ monario-wallet = { path = "../wallet" }
 monario-chain = { path = "../chain" }
 monario-v6 = { path = "../v6" }
 monario-monetary = { path = "../.." }
-orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "std", "zeroize"] }
+orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "std", "zeroize", "multicore"] }
 incrementalmerkletree = { version = "=0.9.0", features = ["legacy-api"] }
 zcash_primitives = { version = "=0.31.0", default-features = false, features = ["std"] }
 zcash_protocol = "=0.11.0"

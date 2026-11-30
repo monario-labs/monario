@@ -59,8 +59,12 @@ use SIGHASH_ALL, committing to the payment and change outputs.
 Private construction uses the pinned upstream Ironwood v3 builder, default
 two-action-minimum padding, network-separated wallet keys, real spend/binding
 signatures and only the corrected PostNu6_3 proving key. The cached proving key
-is not selectable by an external caller. Proof/signature randomness comes from
-an OS-seeded cryptographic RNG; entropy errors have no deterministic fallback.
+is not selectable by an external caller. Orchard/Halo2 multicore proving is
+enabled, and the CLI starts key generation before password KDF and chain open
+when the request already shows that a proof is needed, overlapping it with scan
+work. Proof time still scales with the number of private actions.
+Proof/signature randomness comes from an OS-seeded cryptographic RNG; entropy
+errors have no deterministic fallback.
 The upstream builder randomizes private action ordering. Outgoing viewing keys
 permit later output recovery; the scanner's outgoing-history interface remains
 separate work.

@@ -63,6 +63,11 @@ impl Payment {
             memo: memo.map(Zeroizing::new),
         })
     }
+
+    /// Whether this output requires an Orchard bundle proof.
+    pub fn is_private(&self) -> bool {
+        matches!(self.address.receiver(), Receiver::Private(_))
+    }
 }
 /// Trusted application fee ceiling, separate from individual payment intent.
 pub struct Policy {
@@ -166,6 +171,22 @@ impl transaction::Authorization for Producer {
     type OrchardAuth = InProgress<orchard::Proof, Unauthorized>;
 }
 static PROVING_KEY: OnceLock<ProvingKey> = OnceLock::new();
+
+/// True when construction will need the Orchard proving key.
+pub fn request_needs_proving(request: &Request) -> bool {
+    matches!(request.funding, Funding::Private(_))
+        || request.payments.iter().any(Payment::is_private)
+}
+
+/// Start the expensive key build while the caller opens/scans the chain.
+/// `OnceLock` makes this idempotent; the proof path waits for the same build.
+pub fn prewarm_proving_key() {
+    let _ = std::thread::Builder::new()
+        .name("orchard-keygen".into())
+        .spawn(|| {
+            let _ = PROVING_KEY.get_or_init(|| ProvingKey::build(OrchardCircuitVersion::PostNu6_3));
+        });
+}
 fn amount(n: u64) -> Result<Amount, Error> {
     Amount::from_atoms(n).map_err(|_| Error::Amount)
 }

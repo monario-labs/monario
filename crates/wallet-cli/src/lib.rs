@@ -655,6 +655,12 @@ pub fn execute(
     if command.action == Action::VerifyMessage {
         return report(&message::verify(command.network, input)?, output);
     }
+    if command.action == Action::Construct
+        && let Some(transactions::Options::Construct { file, .. }) = &command.transaction
+        && let Ok(root) = command.directory.canonicalize()
+    {
+        transactions::prewarm_from_request(&root, file, command.network);
+    }
     let dir = directory(&command.directory)?;
     let backup_dir = command.backup_directory.as_deref().map(directory).transpose()?;
     let backup_location = backup_dir.as_ref().unwrap_or(&dir);

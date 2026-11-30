@@ -77,6 +77,30 @@ struct Recipient {
     address: String,
     amount_atoms: String,
 }
+
+/// Start key generation before password KDF and chain open when the bounded
+/// request already shows that a proof will be required. Errors are deferred to
+/// the real command so malformed requests still fail at the normal boundary.
+pub(super) fn prewarm_from_request(root: &Path, file: &str, network: Network) {
+    let Ok(bytes) = read_request(root, file) else {
+        return;
+    };
+    if needs_proving(&bytes, network) {
+        build::prewarm_proving_key();
+    }
+}
+
+/// Cheap pre-parse so key generation can overlap chain open and cache restore.
+fn needs_proving(bytes: &[u8], network: Network) -> bool {
+    let Ok(doc) = serde_json::from_slice::<Document>(bytes) else {
+        return false;
+    };
+    matches!(doc.funding, Selected::Private(_))
+        || doc.payments.iter().any(|payment| {
+            Address::decode(&payment.address, network)
+                .is_ok_and(|address| matches!(address.receiver(), monario_address::Receiver::Private(_)))
+        })
+}
 fn atoms(value: &str) -> Result<Amount, Error> {
     Amount::from_atoms(number(value).map_err(|_| Error::Transaction)?)
         .map_err(|_| Error::Transaction)
@@ -175,6 +199,10 @@ pub(super) fn execute(
         Options::Construct { file, max_fee } => {
             let bytes = read_request(root, &file)?;
             let options = scan.ok_or(Error::Arguments)?;
+            let network = store.checkpoint().map_err(storage)?.network;
+            if needs_proving(&bytes, network) {
+                build::prewarm_proving_key();
+            }
             let source = balance::open(&options)?;
             construct(store, account, &options, &source, &bytes, max_fee)
         }
@@ -191,6 +219,11 @@ pub(super) fn construct(
     let checkpoint = store.checkpoint().map_err(storage)?;
     let tip = source.chain().map_err(|_| Error::Scan)?.tip();
     let (mut request, intent) = request(bytes, checkpoint.network, account, tip)?;
+    // Prove/keygen is independent of the scan; overlap the expensive setup with
+    // chain open, cache restore and the incremental scan instead of serializing it.
+    if build::request_needs_proving(&request) {
+        build::prewarm_proving_key();
+    }
     let scanner = balance::prepare(store, account, options, source)?;
     if let Some(intent) = intent {
         request.service_record = Some(service::script(source, store, account, intent)?);
