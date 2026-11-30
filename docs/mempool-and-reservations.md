@@ -115,8 +115,9 @@ transaction IDs are all zero; unsigned records have no signed bytes. Unknown tag
 noncanonical flags/order, duplicate tokens/inputs, oversized data and nonzero
 padding fail closed. All metadata and raw bytes are inside AEAD, including backups.
 
-Capacity is explicit: 10,000 retained records, 16,384 input claims, 32 inputs per
-record, 2,000,000 bytes per transaction and the fixed total plaintext byte budget.
+Capacity is explicit: 10,000 retained records, 16,384 input claims, 512 transparent
+or 32 private inputs per record, 2,000,000 bytes per transaction and the fixed
+total plaintext byte budget.
 The byte budget may be exhausted earlier than record limits. Compaction/archive
 and a reviewed future format expansion are required before exhaustion; claims are
 never silently discarded to make room. Owned signed-byte buffers and plaintext

@@ -138,7 +138,7 @@ fn incremental_cache_restores_private_witnesses_appends_and_replays_reorgs() {
     assert!(store.reservations().unwrap().is_empty());
 }
 #[test]
-fn legacy_address_scoped_cache_migrates_without_replaying_history() {
+fn legacy_address_scoped_cache_with_notes_rebuilds_and_then_restores() {
     let dir = tempfile::tempdir().unwrap();
     let store = wallet(dir.path());
     let mut source = DurableChain::open(
@@ -161,9 +161,12 @@ fn legacy_address_scoped_cache_migrates_without_replaying_history() {
     store.save_scan_cache([0; 32], &old_format).unwrap();
 
     let mut restored = scanner(&source, 7);
-    assert!(restored.restore_cache(&store, &source, [0; 32]).unwrap());
+    // The legacy record has no authenticated note creation metadata. Reusing it
+    // would let the GUI show receipts without provenance, so it is a cache miss
+    // and the projection is rebuilt from validated blocks once.
+    assert!(!restored.restore_cache(&store, &source, [0; 32]).unwrap());
+    restored.sync(&source, 100).unwrap();
     assert_eq!(restored.scanned_tip(), cached_tip);
-    assert!(restored.cache_was_migrated());
     restored.save_cache(&store, &source, [0; 32]).unwrap();
 
     let mut reopened = scanner(&source, 7);

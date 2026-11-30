@@ -76,7 +76,8 @@ wallet's matching network/account viewing key. Recovery-locked wallets fail.
   nullifiers, and selected notes must have witnesses rooted in the current ledger.
 - Prefer the smallest single input that covers payments plus fee. Otherwise take
   descending values until covered. Canonical input identities break ties. Reject
-  insufficient funds within 32 inputs or a lower configured input bound.
+  insufficient funds within the per-pool input bound: 512 transparent inputs or
+  32 private notes, or a lower configured consensus bound.
 - Never select zero-valued inputs, estimate fees or silently adjust amounts.
   Totals use checked monetary arithmetic. Change also counts toward the 32-output
   application limit.

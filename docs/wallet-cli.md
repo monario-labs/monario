@@ -18,11 +18,12 @@ All wallet operations require `--directory DIR --name NAME --network NETWORK
 | `create` | none | New OS-random 32-byte seed, encrypted new wallet and public receipt |
 | `info` | `--wallet-id HEX --revision N` | Authenticated public receipt and recovery-lock status |
 | `address` | receipt flags plus `--type private` or `--type transparent`; optional `--account N` | Durably reserve and return one external receiving address |
+| `addresses` | receipt flags; optional `--account N` | List the newest 20 already-reserved private and newest 20 transparent external receive addresses without reserving an index or scanning the chain |
 | `service-key` | receipt flags; optional `--account N` | Durably reserve a transparent external key index and return its operator public key/address, never its secret |
 | `service-status` | receipt flags plus `--chain-directory DIR --manifest NAME --profile HEX --registration HEX`; optional `--checkpoint TRUSTED_HEX` | Read validated registration, maturity, service credit, penalty and proof-window status without scanning the wallet |
 | `service-authorize` | Same chain/registration flags as `service-status`, plus `--purpose rotation` or `reactivation` and `--operator-index N`; optional `--account N` | Public operator authorization for [service controls](service-controls.md); no input claims or key export |
 | `service-step` | Balance scan/account flags plus `--schedule NAME.json --max-fee-atoms N` and the pinned local inbox flags | One [bounded archival-proof scheduling/submission step](service-scheduling.md); no daemon or network |
-| `balance` | receipt flags plus `--chain-directory DIR --manifest NAME --profile HEX --external N --internal N`; optional `--account N --max-blocks N --checkpoint TRUSTED_HEX --rescan` | Validated, confirmed transparent/private balances for one explicit account/window |
+| `balance` | receipt flags plus `--chain-directory DIR --manifest NAME --profile HEX --external N --internal N`; optional `--account N --max-blocks N --checkpoint TRUSTED_HEX --rescan` | Validated, confirmed transparent/private balances and bounded unspent incoming receipts for one explicit account/window |
 | `discover` | receipt flags plus `--chain-directory DIR --manifest NAME --profile HEX --account N`; optional `--gap N [default 20] --start N [default 64] --max N [default 10000] --max-blocks N [default 100000] --checkpoint TRUSTED_HEX` | Bounded transparent gap-limit discovery; observed indices are lower bounds and it issues, caches, signs, broadcasts or exports nothing |
 | `pull-remote` | chain-only: `--chain-directory DIR --manifest NAME --profile HEX --remote HOST:PORT --token-file NAME.token --remote-public-key HEX`; optional `--max-blocks N [default 1000] --timeout-seconds N [default 30] --checkpoint TRUSTED_HEX` | Bounded [remote page bootstrap](scan-transport.md) into a local validated chain; no wallet, password, signing or key export |
 | `fee-estimate` | receipt flags plus `--chain-directory DIR --manifest NAME --profile HEX`; optional `--blocks N [default 20] --samples N [default 200] --tx-bytes N [default 250] --floor-atoms N [default 0] --checkpoint TRUSTED_HEX` | Historical active-branch fee samples and a deterministic suggestion; no mempool, network or inclusion guarantee |
@@ -42,7 +43,15 @@ Account defaults to zero and must be below 2^31. The `address` command has no ca
 address index, arbitrary derivation path, internal/change-address switch or private
 to transparent fallback. Addresses use the existing validated Bech32m formats.
 The private and transparent index streams remain separate. Address issuance commits
-its index before any output is published.
+its index before any output is published. `addresses` reads the same persisted
+counters and derives a bounded newest-first slice; it does not reserve an index,
+scan the chain or treat observed chain activity as the address list.
+
+`balance` also returns up to 50 confirmed unspent incoming receipts from the same
+validated scan projection used for the balance. Transparent entries include the
+output index; shielded entries never expose a sender identity and include a memo
+only after it passes bounded UTF-8/printability validation. Spent outputs leave
+the current projection, so this is not a complete transaction history.
 
 Wallet/backup names are 1..64 ASCII alphanumeric, underscore or hyphen characters. They identify
 `NAME.monw` files below the trusted directory, not arbitrary paths. Separators,
@@ -69,7 +78,7 @@ shell history, logs or unprotected files.
 | Command | Ordered password frames |
 |---|---|
 | `create` | new wallet password, confirmation |
-| `info`, `address`, `balance`, `discover`, `inputs`, `construct`, `transaction-export`, `submit`, `submission-status` | current wallet password |
+| `info`, `address`, `addresses`, `balance`, `discover`, `inputs`, `construct`, `transaction-export`, `submit`, `submission-status` | current wallet password |
 | `password-change` | current wallet password, new password, confirmation of new |
 | `backup` | current wallet password, backup password, confirmation of backup |
 | `recover` | backup password, destination password, confirmation of destination |
@@ -322,7 +331,7 @@ response-window and signed-claim recovery requirements. Existing ordinary paymen
 requests remain readable and all signing/fee/reservation checks remain in force.
 Use the exact lowercase hexadecimal identifiers returned by `inputs`; do not
 reverse their byte order.
-Each intent selects exactly one pool, 1..32 inputs, up to 32 nonzero payments and an
+Each intent selects exactly one pool, 1..512 transparent inputs or 1..32 private notes, up to 32 nonzero payments and an
 explicit `transparent` or `private` change pool. Input duplicates, unknown/duplicate
 JSON fields, wrong-network recipients and numeric/fractional amount values fail.
 All amounts are unsigned decimal atom strings. Expiry is an integer u64, from the

@@ -6,7 +6,7 @@ pub(crate) fn tabs(page: Page) -> &'static [&'static str] {
     match page {
         Page::Overview => &["Balance", "Receive", "Local node", "Activity"],
         Page::Send => &["Funds", "Payment", "Fees", "Signed", "Status"],
-        Page::Receive => &["New address", "Addresses"],
+        Page::Receive => &["Balance", "Incoming", "New address", "Addresses", "Notes"],
         Page::Mining => &["Setup", "Start", "Status"],
         Page::Node => &[
             "Overview",

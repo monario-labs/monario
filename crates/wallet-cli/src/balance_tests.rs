@@ -92,6 +92,88 @@ fn amounts(value: &serde_json::Value, transparent: &str, immature: &str, private
 }
 
 #[test]
+fn receipts_are_bounded_confirmed_and_never_expose_sender_identity() {
+    let dir = private_dir();
+    let store = wallet(dir.path());
+    let cfg = config();
+    manifest_file(dir.path(), &cfg);
+    let mut source = DurableChain::open(
+        &dir.path().join("chain.sqlite"),
+        cfg,
+        root(),
+        V6Verifier,
+        u64::MAX / 2,
+    )
+    .unwrap();
+    let mut model = Model::new();
+    model.accept(&mut source, 1, &[]);
+    model.accept(&mut source, 2, &[]);
+    model.accept(&mut source, 3, &[fixture("deposit")]);
+    let value =
+        serde_json::to_value(crate::balance::scan(&store, 0, &options(&source), &source).unwrap())
+            .unwrap();
+    assert_eq!(value["receipt_limit"], 50);
+    assert_eq!(value["receipt_count"], 1);
+    assert_eq!(value["height"], "3");
+    assert_eq!(value["complete_to_local_tip"], true);
+    let entries = value["receipts"].as_array().unwrap();
+    let deposit = Transaction::read(fixture("deposit").as_slice(), BranchId::Nu6_3).unwrap();
+    let shielded = entries
+        .iter()
+        .find(|entry| entry["kind"] == "shielded")
+        .unwrap();
+    assert_eq!(shielded["amount_atoms"], "90");
+    assert_eq!(shielded["transaction"], hex(deposit.txid().as_ref()));
+    assert_eq!(shielded["height"], "3");
+    assert_eq!(shielded["confirmations"], "1");
+    assert!(shielded.get("output_index").is_none());
+    assert!(shielded.get("memo").is_none());
+    assert!(shielded.get("sender").is_none());
+}
+
+#[test]
+fn inputs_carry_validated_shielded_note_creation_metadata() {
+    let dir = private_dir();
+    let store = wallet(dir.path());
+    let cfg = config();
+    manifest_file(dir.path(), &cfg);
+    let mut source = DurableChain::open(
+        &dir.path().join("chain.sqlite"),
+        cfg,
+        root(),
+        V6Verifier,
+        u64::MAX / 2,
+    )
+    .unwrap();
+    let mut model = Model::new();
+    model.accept(&mut source, 1, &[]);
+    model.accept(&mut source, 2, &[]);
+    model.accept(&mut source, 3, &[fixture("deposit")]);
+    let scanner = prepare(&store, 0, &options(&source), &source).unwrap();
+    let value = crate::transactions::inputs(&store, &source, &scanner, 0).unwrap();
+    let deposit = Transaction::read(fixture("deposit").as_slice(), BranchId::Nu6_3).unwrap();
+    let notes = value["private"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    let note = &notes[0];
+    assert_eq!(note["amount_atoms"], "90");
+    assert_eq!(note["transaction"], hex(deposit.txid().as_ref()));
+    assert_eq!(note["created_height"], "3");
+    assert_eq!(note["confirmations"], "1");
+    assert_eq!(note["address_index"], "0");
+    assert_eq!(note["scope"], "external");
+    assert!(note.get("memo").is_none());
+    assert!(note.get("sender").is_none());
+    let receipts = value["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["kind"], "shielded");
+    assert_eq!(receipts[0]["amount_atoms"], "90");
+    assert_eq!(receipts[0]["transaction"], hex(deposit.txid().as_ref()));
+    assert_eq!(receipts[0]["height"], "3");
+    assert_eq!(receipts[0]["confirmations"], "1");
+    assert!(receipts[0].get("sender").is_none());
+}
+
+#[test]
 fn cli_incremental_private_scans_reuse_cache_and_rebuild_on_reorg_or_explicit_rescan() {
     let dir = private_dir();
     let store = wallet(dir.path());

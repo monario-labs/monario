@@ -15,7 +15,7 @@ fn records(s: &Scanner, state: &State) -> Vec<Zeroizing<Vec<u8>>> {
     let mut out = Vec::new();
     for _ in 0..n {
         let start = r.position() as usize;
-        r.set_position(r.position() + 681);
+        r.set_position(r.position() + 721);
         crate::cache::blob(&mut r, 8192).unwrap();
         out.push(Zeroizing::new(
             encoded[start..r.position() as usize].to_vec(),
@@ -64,6 +64,8 @@ fn fixture_notes(n: u32) -> (tempfile::TempDir, Scanner, State) {
                 index: u128::from(i),
                 note,
                 memo: Zeroizing::new([i as u8; 512]),
+                created_height: 1,
+                transaction: [i as u8 + 1; 32],
                 witness: IncrementalWitness::from_tree(state.tree.clone()).unwrap(),
             },
         );
@@ -187,7 +189,7 @@ fn warm_private_checks_reject_changed_context_identity_or_witness_and_preserve_m
             .is_err()
     );
     let mut changed_memo = original.to_vec();
-    changed_memo[169] ^= 1;
+    changed_memo[209] ^= 1;
     let (_, note) = checks
         .read_note(
             &mut Cursor::new(changed_memo.as_slice()),
@@ -196,7 +198,7 @@ fn warm_private_checks_reject_changed_context_identity_or_witness_and_preserve_m
             root,
         )
         .unwrap();
-    assert_eq!(note.memo[0], changed_memo[169]);
+    assert_eq!(note.memo[0], changed_memo[209]);
     // A different profile must recompute both predicates, even with identical keys/bytes.
     reset();
     checks
@@ -209,7 +211,7 @@ fn warm_private_checks_reject_changed_context_identity_or_witness_and_preserve_m
         .unwrap();
     assert_eq!(counters().private_identities, 1);
     assert_eq!(counters().private_roots, 1);
-    for len in [0, 32, 168, 680, original.len() - 1] {
+    for len in [0, 32, 208, 720, original.len() - 1] {
         assert!(
             checks
                 .read_note(
@@ -223,8 +225,8 @@ fn warm_private_checks_reject_changed_context_identity_or_witness_and_preserve_m
     }
     let other = &raw[1];
     let mut changed = original.to_vec();
-    changed.truncate(681);
-    changed.extend_from_slice(&other[681..]);
+    changed.truncate(721);
+    changed.extend_from_slice(&other[721..]);
     assert!(
         checks
             .read_note(
@@ -256,13 +258,13 @@ fn private_check_capacity_falls_back_and_oversized_witness_vectors_are_errors() 
     assert_eq!(counters().identity_reuses, 0);
     assert_eq!(counters().witness_reuses, 0);
     // A syntactically oversized filled vector used to reach the legacy constructor.
-    let witness = &raw[0][685..];
+    let witness = &raw[0][725..];
     let mut r = Cursor::new(witness);
     zcash_primitives::merkle_tree::read_commitment_tree::<MerkleHashOrchard, _, 32>(&mut r)
         .unwrap();
     let filled = r.position() as usize;
     for bad_count in [33u8, 255] {
-        let mut bad = raw[0][..681].to_vec();
+        let mut bad = raw[0][..721].to_vec();
         let mut malformed = witness.to_vec();
         malformed[filled] = bad_count;
         bad.extend((malformed.len() as u32).to_le_bytes());
@@ -296,7 +298,7 @@ fn private_check_capacity_falls_back_and_oversized_witness_vectors_are_errors() 
     zero_depth_cursor.extend([0, 1]);
     zero_depth_cursor.extend(encoded);
     for malformed in [vec![0, 0, 0, 1, 0, 0, 0], zero_depth_cursor] {
-        let mut bad = raw[0][..681].to_vec();
+        let mut bad = raw[0][..721].to_vec();
         bad.extend((malformed.len() as u32).to_le_bytes());
         bad.extend(malformed);
         assert!(

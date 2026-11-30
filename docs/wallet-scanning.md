@@ -67,6 +67,10 @@ ancestor state when available; orphaned outputs, spends and observations cannot
 survive. Outside the retained window it uses full best-chain replay.
 An older authentic cache safely replays its missing tail. It is never a source of
 issuance counters, pending claims, recovery completion or global chain freshness.
+The current cache format also authenticates each shielded note's creation height
+and transaction id for bounded Receive receipts. Caches without that metadata are
+a miss and rebuild once from validated blocks; wallet keys, counters, revisions,
+claims and signed bytes are unaffected.
 
 Corrupt or malformed cache data fails closed. `--rescan` explicitly bypasses it,
 authenticates all selected best-chain bodies and replaces it only after reaching

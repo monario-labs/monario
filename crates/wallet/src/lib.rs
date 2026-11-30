@@ -12,9 +12,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub const COIN_TYPE: u32 = 0x004f_5645;
 /// Version of the recovery/derivation contract; unrelated to transaction versions.
 pub const DERIVATION_VERSION: u8 = 1;
-/// Wallet policy limit for transparent inputs per transaction. Consensus permits
-/// more; this cap keeps construction, signing, and durable claims bounded.
-pub const MAX_TRANSPARENT_INPUTS: usize = 250;
+/// Wallet policy limit for transparent inputs per transaction. Consensus and
+/// transaction-size limits permit more; 512 inputs stay around 77 KB and let a
+/// wallet consolidate hundreds of small rewards into a normal payment.
+pub const MAX_TRANSPARENT_INPUTS: usize = 512;
 /// Wallet policy limit for private note inputs, which require expensive proofs.
 pub const MAX_PRIVATE_INPUTS: usize = 32;
 

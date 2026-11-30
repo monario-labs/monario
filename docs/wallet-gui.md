@@ -39,7 +39,7 @@ No shell is used. A missing helper is a visible error; the GUI does not guess.
 | --- | --- |
 | Overview | Confirmed transparent/private balance, validated tip, latest receive address, node status, recent activity. |
 | Send | Select mature unreserved transparent coins, estimate a fee from validated active-branch samples, build a `version:1` request, sign it, submit it to a pinned inbox, inspect state, export signed bytes. |
-| Receive | Derive fresh transparent/private addresses. No seed or private key is exported. |
+| Receive | Review validated transparent/shielded balances and confirmed unspent incoming receipts, derive fresh transparent/private addresses, and list already-issued addresses. No seed or private key is exported. |
 | Mining | RandomX mining over a validated chain, with a hardware-bounded worker count, shared 256 MiB cache, solo and custom-pool modes, and live status. |
 | Node | Create/verify a local node identity, validate and write an explicit pinned peers manifest, create a pinned submission inbox, start the runtime, stop it cleanly, inspect the live snapshot, review untrusted discovery candidates, pull validated pages from an explicitly configured remote scan endpoint and inspect the stderr tail. |
 | Settings | Active wallet selector, password rotation, encrypted backup, bounded account discovery, helper resolution, honest limitations. |
@@ -53,6 +53,14 @@ Account discovery runs the offline `monario-wallet discover` gap-limit scan with
 explicit gap, start and maximum window. The GUI shows the final window, saturation,
 observed transparent indices and confirmed balances, and labels the observation as
 a lower bound. It issues no address and writes no cache.
+
+After unlock, the Receive screen runs the read-only `monario-wallet addresses`
+listing asynchronously. It shows the newest 20 already-issued receive addresses
+without reserving a new index. The normal validated balance scan supplies the
+transparent/shielded totals and up to 50 confirmed unspent incoming receipts;
+spent items are not presented as complete history and shielded entries never show
+sender identity. Small windows use explicit section tabs so the balance, incoming
+funds, address creation, issued addresses and received notes remain reachable.
 
 ## Subprocess contract
 

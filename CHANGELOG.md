@@ -1,5 +1,30 @@
 # Changelog
 
+## Validated incoming receipts and Receive view
+
+- Extend the normal wallet balance scan with up to 50 confirmed unspent incoming
+  receipts from the same validated projection. Transparent entries include the
+  output index; shielded entries never expose a sender and only render a memo
+  after bounded UTF-8/printability validation. Spent items are not complete
+  history.
+- Authenticate each shielded note's creation height and transaction id in the
+  scan cache, and add metadata to the `inputs` inventory so Receive can show
+  confirmation depth and derivation scope without another scan. Older caches
+  without this metadata rebuild once from validated blocks.
+- Add the read-only `monario-wallet addresses` listing for the newest 20
+  already-reserved private and transparent external addresses. It reserves no
+  index and scans no chain. The GUI lists them asynchronously after unlock.
+- Receive now shows transparent/shielded balances, confirmed incoming funds,
+  issued addresses and unspent shielded notes, with compact section tabs for
+  small windows.
+- Automatic Send selection now prefers the smallest single mature, unreserved
+  output covering amount plus fee, then the largest outputs, and never presents
+  a partial selection. The wallet transparent input policy is 512 inputs; the
+  optional manual selector remains under Advanced settings.
+- Clarify why mining and the normal node runtime are mutually exclusive: both
+  open the same node identity and chain storage, and `mine` is the explicit
+  node-plus-CPU-miner mode.
+
 ## Exact 21-million main emission and 0.2 MONAR tail
 
 - Replace the linear 0.25 MONAR tail schedule with a deterministic, mildly

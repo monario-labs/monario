@@ -131,6 +131,7 @@ pub struct BalanceView {
     pub profile: String,
     pub full_chain_replay: bool,
     pub pending: usize,
+    pub receipts: Vec<ReceivedView>,
 }
 
 impl BalanceView {
@@ -159,6 +160,13 @@ impl BalanceView {
                 .get("pending_reservations")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize,
+            receipts: value
+                .get("receipts")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(ReceivedView::parse)
+                .collect(),
         })
     }
 
@@ -207,6 +215,73 @@ pub struct AddressView {
     pub index: String,
 }
 
+impl AddressView {
+    fn list(value: &serde_json::Value) -> Option<Vec<Self>> {
+        let entries = value.get("addresses")?.as_array()?;
+        entries
+            .iter()
+            .take(40)
+            .map(|entry| {
+                let kind = match backend::field_str(entry, "address_type")?.as_str() {
+                    "private" => "private",
+                    "transparent" => "transparent",
+                    _ => return None,
+                };
+                Some(Self {
+                    address: backend::field_str(entry, "address")?,
+                    kind,
+                    index: backend::field_str(entry, "index")?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct ReceivedView {
+    pub kind: &'static str,
+    pub atoms: u64,
+    pub transaction: String,
+    pub height: u64,
+    pub confirmations: u64,
+    pub memo: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for ReceivedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceivedView")
+            .field("kind", &self.kind)
+            .field("atoms", &self.atoms)
+            .field("transaction", &self.transaction)
+            .field("height", &self.height)
+            .field("confirmations", &self.confirmations)
+            .field("memo", &self.memo.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl ReceivedView {
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        let transaction = value.get("transaction")?.as_str()?;
+        backend::validate_hex(transaction, 32, "transaction id").ok()?;
+        Some(Self {
+            kind: match value.get("kind")?.as_str()? {
+                "transparent" => "transparent",
+                "shielded" => "shielded",
+                _ => return None,
+            },
+            atoms: value.get("amount_atoms")?.as_str()?.parse().ok()?,
+            transaction: transaction.to_owned(),
+            height: value.get("height")?.as_str()?.parse().ok()?,
+            confirmations: value.get("confirmations")?.as_str()?.parse().ok()?,
+            memo: value
+                .get("memo")
+                .and_then(serde_json::Value::as_str)
+                .map(|memo| Zeroizing::new(memo.to_owned())),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -233,6 +308,7 @@ impl Banner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum JobTag {
     Unlock(WalletRef),
+    Addresses(WalletRef, u32),
     Create {
         directory: String,
         name: String,
@@ -886,10 +962,35 @@ impl GuiApp {
         let Some(required) = amount.checked_add(fee) else {
             return;
         };
+        if required == 0 {
+            return;
+        }
         match self.send_mode {
             backend::FundingPool::Transparent => {
-                let mut candidates: Vec<_> =
-                    self.coins.iter().filter(|coin| coin.selectable()).collect();
+                let mut seen = BTreeSet::new();
+                let mut candidates: Vec<_> = self
+                    .coins
+                    .iter()
+                    .filter(|coin| coin.selectable())
+                    .filter(|coin| seen.insert((coin.transaction.as_str(), coin.index)))
+                    .collect();
+                // Prefer the smallest single output that covers amount plus fee,
+                // then the largest outputs. This is deterministic and never
+                // guesses a balance from a total.
+                if let Some(single) = candidates
+                    .iter()
+                    .filter(|coin| coin.atoms >= required)
+                    .min_by(|left, right| {
+                        left.atoms
+                            .cmp(&right.atoms)
+                            .then_with(|| left.transaction.cmp(&right.transaction))
+                            .then_with(|| left.index.cmp(&right.index))
+                    })
+                {
+                    self.send_coins
+                        .insert((single.transaction.clone(), single.index));
+                    return;
+                }
                 candidates.sort_by(|left, right| {
                     right
                         .atoms
@@ -897,45 +998,60 @@ impl GuiApp {
                         .then_with(|| left.transaction.cmp(&right.transaction))
                         .then_with(|| left.index.cmp(&right.index))
                 });
+                let mut chosen = Vec::new();
                 let mut total = 0u64;
                 for coin in candidates
                     .into_iter()
                     .take(monario_wallet::MAX_TRANSPARENT_INPUTS)
                 {
                     let Some(next) = total.checked_add(coin.atoms) else {
-                        self.send_coins.clear();
                         return;
                     };
-                    self.send_coins
-                        .insert((coin.transaction.clone(), coin.index));
+                    chosen.push((coin.transaction.clone(), coin.index));
                     total = next;
                     if total >= required {
-                        break;
+                        self.send_coins.extend(chosen);
+                        return;
                     }
                 }
             }
             backend::FundingPool::Shielded => {
+                let mut seen = BTreeSet::new();
                 let mut candidates: Vec<_> = self
                     .private_notes
                     .iter()
                     .filter(|note| note.selectable())
+                    .filter(|note| seen.insert(note.nullifier.as_str()))
                     .collect();
+                if let Some(single) = candidates
+                    .iter()
+                    .filter(|note| note.atoms >= required)
+                    .min_by(|left, right| {
+                        left.atoms
+                            .cmp(&right.atoms)
+                            .then_with(|| left.nullifier.cmp(&right.nullifier))
+                    })
+                {
+                    self.send_notes.insert(single.nullifier.clone());
+                    return;
+                }
                 candidates.sort_by(|left, right| {
                     right
                         .atoms
                         .cmp(&left.atoms)
                         .then_with(|| left.nullifier.cmp(&right.nullifier))
                 });
+                let mut chosen = Vec::new();
                 let mut total = 0u64;
                 for note in candidates.into_iter().take(backend::MAX_PRIVATE_INPUTS) {
                     let Some(next) = total.checked_add(note.atoms) else {
-                        self.send_notes.clear();
                         return;
                     };
-                    self.send_notes.insert(note.nullifier.clone());
+                    chosen.push(note.nullifier.clone());
                     total = next;
                     if total >= required {
-                        break;
+                        self.send_notes.extend(chosen);
+                        return;
                     }
                 }
             }
@@ -2186,6 +2302,11 @@ impl GuiApp {
                 self.page = Page::Overview;
                 self.success("Wallet unlocked.");
                 self.persist();
+                if let (Ok(wallet), Ok(secret)) = (self.wallet(), self.secret()) {
+                    let account = self.state.source.account;
+                    let spec = backend::wallet_addresses(&wallet, account, &secret);
+                    self.spawn(JobTag::Addresses(wallet, account), spec);
+                }
                 self.auto_start_node_after_unlock();
                 if self.node.is_none()
                     && self.state.source.validate().is_ok()
@@ -2287,6 +2408,23 @@ impl GuiApp {
                 }
                 self.success("Fresh address derived.");
             }
+            JobTag::Addresses(wallet, account) => {
+                if !self.unlocked
+                    || self.state.source.account != account
+                    || self
+                        .state
+                        .wallet
+                        .as_ref()
+                        .is_none_or(|current| current.wallet_id != wallet.wallet_id)
+                {
+                    return;
+                }
+                if let Some(addresses) = AddressView::list(&value) {
+                    self.addresses = addresses;
+                } else {
+                    self.error("the issued receive-address list was not understood");
+                }
+            }
             balance_tag @ (JobTag::Balance | JobTag::AutoBalance) => {
                 if balance_tag == JobTag::AutoBalance && !self.unlocked {
                     self.queued_address = None;
@@ -2338,6 +2476,13 @@ impl GuiApp {
                 self.inputs_tip = tip.to_owned();
                 self.inputs_height = Some(height);
                 self.inputs_scope = Some(scope);
+                if let Some(balance) = self.balance.as_mut()
+                    && balance.tip == tip
+                    && balance.height == height
+                    && let Some(receipts) = value.get("receipts").and_then(|v| v.as_array())
+                {
+                    balance.receipts = receipts.iter().filter_map(ReceivedView::parse).collect();
+                }
                 let valid: BTreeSet<_> = self
                     .coins
                     .iter()
@@ -3463,8 +3608,11 @@ mod tests {
             (
                 Page::Receive,
                 &[
+                    "CONFIRMED WALLET BALANCE",
+                    "RECEIVED FUNDS (UNSPENT)",
                     "NEW RECEIVE ADDRESS",
-                    "No address derived in this session yet.",
+                    "ISSUED RECEIVE ADDRESSES",
+                    "RECEIVED NOTES (UNSPENT)",
                 ][..],
             ),
             (
@@ -3553,6 +3701,45 @@ mod tests {
                 );
                 assert!(app.node.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn receive_at_a_typical_window_shows_balance_receipts_addresses_and_notes() {
+        let mut app = GuiApp::from_state(PersistedState {
+            wallet: Some(test_wallet()),
+            ..Default::default()
+        });
+        app.unlocked = true;
+        app.page = Page::Receive;
+        app.balance = Some(scanned_balance(&"ab".repeat(32), 2372));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1280.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.render_ui(ctx),
+        );
+        for expected in [
+            "CONFIRMED WALLET BALANCE",
+            "RECEIVED FUNDS (UNSPENT)",
+            "NEW RECEIVE ADDRESS",
+            "ISSUED RECEIVE ADDRESSES",
+        ] {
+            assert!(
+                output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == expected => {
+                        shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    }
+                    _ => false,
+                }),
+                "Receive: {expected} must be visible at a typical window size"
+            );
         }
     }
 
@@ -3771,6 +3958,7 @@ mod tests {
             profile: profile.to_owned(),
             full_chain_replay: false,
             pending: 0,
+            receipts: Vec::new(),
         }
     }
 
@@ -3785,6 +3973,7 @@ mod tests {
             profile: "cd".repeat(32),
             full_chain_replay: false,
             pending: 0,
+            receipts: Vec::new(),
         };
 
         assert_eq!(balance.total(), 382_672_969_852);
@@ -3964,6 +4153,10 @@ mod tests {
             nullifier: "ab".repeat(32),
             atoms: 5,
             reserved: false,
+            transaction: "12".repeat(32),
+            created_height: 1,
+            address_index: "0".into(),
+            scope: "external",
         }];
         app.send_notes.insert("ab".repeat(32));
         app
@@ -4033,6 +4226,10 @@ mod tests {
             nullifier: "cd".repeat(32),
             atoms: 7,
             reserved: true,
+            transaction: "34".repeat(32),
+            created_height: 2,
+            address_index: "1".into(),
+            scope: "internal",
         });
         app.set_send_mode(backend::FundingPool::Shielded);
         app.set_send_mode(backend::FundingPool::Transparent);
@@ -4065,7 +4262,36 @@ mod tests {
             },
         ];
         app.select_send_inputs_for_amount();
-        assert_eq!(app.send_coins, BTreeSet::from([("22".repeat(32), 0)]));
+        assert_eq!(app.send_coins, BTreeSet::from([("11".repeat(32), 0)]));
+    }
+
+    #[test]
+    fn automatic_coin_selection_prefers_the_smallest_covering_output_and_never_partially_selects() {
+        let mut app = GuiApp::from_state(PersistedState::default());
+        app.coins = vec![
+            Coin {
+                transaction: "11".repeat(32),
+                index: 0,
+                atoms: 100,
+                mature_next_block: true,
+                reserved: false,
+            },
+            Coin {
+                transaction: "22".repeat(32),
+                index: 0,
+                atoms: 200,
+                mature_next_block: true,
+                reserved: false,
+            },
+        ];
+        app.send_amount = "0.00000050".into();
+        app.send_fee = "0.00000001".into();
+        app.select_send_inputs_for_amount();
+        assert_eq!(app.send_coins, BTreeSet::from([("11".repeat(32), 0)]));
+
+        app.send_amount = "0.00000400".into();
+        app.select_send_inputs_for_amount();
+        assert!(app.send_coins.is_empty());
     }
 
     #[test]
@@ -4082,11 +4308,19 @@ mod tests {
                 nullifier: "aa".repeat(32),
                 atoms: 200_000_000,
                 reserved: false,
+                transaction: "56".repeat(32),
+                created_height: 1,
+                address_index: "0".into(),
+                scope: "external",
             },
             backend::PrivateNote {
                 nullifier: "bb".repeat(32),
                 atoms: 300_000_000,
                 reserved: true,
+                transaction: "78".repeat(32),
+                created_height: 2,
+                address_index: "1".into(),
+                scope: "external",
             },
         ];
         app.send_notes.clear();
@@ -4113,6 +4347,64 @@ mod tests {
         app.send_fee = "0.00000001".into();
         app.send_max_fee = "0.00000010".into();
         assert!(app.shielded_draft().is_ok());
+    }
+
+    #[test]
+    fn issued_receive_address_list_is_bounded_and_typed() {
+        let value = serde_json::json!({
+            "addresses": [
+                {"index": "4", "address_type": "private", "address": "rmont1private"},
+                {"index": "2", "address_type": "transparent", "address": "rmont1public"}
+            ]
+        });
+        let addresses = AddressView::list(&value).unwrap();
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(addresses[0].kind, "private");
+        assert_eq!(addresses[0].index, "4");
+        assert_eq!(addresses[1].kind, "transparent");
+        assert_eq!(addresses[1].address, "rmont1public");
+
+        let malformed = serde_json::json!({
+            "addresses": [{"index": "1", "address_type": "unknown", "address": "ignored"}]
+        });
+        assert!(AddressView::list(&malformed).is_none());
+    }
+
+    #[test]
+    fn balance_receipt_shows_validated_shielded_income_without_sender() {
+        let transaction = "ab".repeat(32);
+        let value = serde_json::json!({
+            "confirmed_transparent_atoms": "0",
+            "confirmed_private_atoms": "10000000000",
+            "immature_coinbase_atoms": "0",
+            "height": "2372",
+            "validated_tip": "cd".repeat(32),
+            "validation_profile": "ef".repeat(32),
+            "full_chain_replay": true,
+            "pending_reservations": 0,
+            "receipts": [{
+                "kind": "shielded",
+                "amount_atoms": "10000000000",
+                "transaction": transaction,
+                "height": "2371",
+                "confirmations": "2",
+                "memo": "thanks"
+            }]
+        });
+
+        let balance = BalanceView::parse(&value).unwrap();
+        assert_eq!(balance.private, 10_000_000_000);
+        assert_eq!(balance.receipts.len(), 1);
+        assert_eq!(balance.receipts[0].kind, "shielded");
+        assert_eq!(balance.receipts[0].atoms, 10_000_000_000);
+        assert_eq!(balance.receipts[0].height, 2371);
+        assert_eq!(balance.receipts[0].confirmations, 2);
+        assert_eq!(
+            balance.receipts[0].memo.as_ref().map(|memo| memo.as_str()),
+            Some("thanks")
+        );
+        assert!(!format!("{:?}", balance.receipts[0]).contains("thanks"));
+        assert!(!format!("{:?}", balance.receipts[0]).contains("sender"));
     }
 
     fn configure_scan_source(app: &mut GuiApp) {

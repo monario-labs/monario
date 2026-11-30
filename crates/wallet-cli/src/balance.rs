@@ -244,6 +244,9 @@ pub(super) struct BalanceOutput {
     excludes_pending: bool,
     chain_checkpoint: Option<String>,
     full_chain_replay: bool,
+    receipt_limit: usize,
+    receipt_count: usize,
+    receipts: Vec<serde_json::Value>,
 }
 fn scan(
     store: &WalletStore,
@@ -254,6 +257,7 @@ fn scan(
     let scanner = prepare(store, account, options, source)?;
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let balance = scanner.balance(source, account).map_err(|_| Error::Scan)?;
+    let receipts = receipt_entries(&scanner, source, account, chain.height())?;
     Ok(BalanceOutput {
         checkpoint: receipt(
             store.checkpoint().map_err(storage)?,
@@ -279,8 +283,154 @@ fn scan(
         excludes_pending: true,
         chain_checkpoint: options.checkpoint.map(|c| hex(&c)),
         full_chain_replay: options.checkpoint.is_none(),
+        receipt_limit: RECEIPT_LIMIT,
+        receipt_count: receipts.len(),
+        receipts,
     })
 }
+
+/// Confirmed incoming outputs from the same validated projection used for
+/// balance and spend selection. This is a current view, not complete history:
+/// spent outputs leave the projection. Shielded entries never expose a sender.
+pub(super) const RECEIPT_LIMIT: usize = 50;
+
+pub(super) fn receipt_entries(
+    scanner: &Scanner,
+    source: &DurableChain<V6Verifier>,
+    account: u32,
+    height: u64,
+) -> Result<Vec<serde_json::Value>, Error> {
+    let mut receipts = Vec::new();
+    for (outpoint, (owner, coin)) in scanner.unspent_coins(source).map_err(|_| Error::Scan)? {
+        if *owner != account || coin.value.atoms() == 0 {
+            continue;
+        }
+        receipts.push(serde_json::json!({
+            "kind": "transparent",
+            "amount_atoms": coin.value.atoms().to_string(),
+            "transaction": hex(&outpoint.transaction),
+            "output_index": outpoint.index,
+            "height": coin.created_height.to_string(),
+            "confirmations": height
+                .saturating_sub(coin.created_height)
+                .saturating_add(1)
+                .to_string(),
+        }));
+    }
+    for note in scanner
+        .unspent_notes(source)
+        .map_err(|_| Error::Scan)?
+        .values()
+        .filter(|note| note.account() == account)
+    {
+        let amount = note.expose_note().value().inner();
+        if amount == 0 {
+            continue;
+        }
+        let mut value = serde_json::json!({
+            "kind": "shielded",
+            "amount_atoms": amount.to_string(),
+            "transaction": hex(&note.transaction()),
+            "height": note.created_height().to_string(),
+            "confirmations": height
+                .saturating_sub(note.created_height())
+                .saturating_add(1)
+                .to_string(),
+        });
+        if let Some(memo) = note.memo()
+            && let Some(text) = memo_text(memo)
+        {
+            value["memo"] = serde_json::json!(text.as_str());
+        }
+        receipts.push(value);
+    }
+    receipts.sort_by(|left, right| {
+        let height = |value: &serde_json::Value| {
+            value["height"]
+                .as_str()
+                .and_then(|height| height.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let transaction = |value: &serde_json::Value| {
+            value["transaction"].as_str().unwrap_or_default().to_owned()
+        };
+        height(right)
+            .cmp(&height(left))
+            .then_with(|| transaction(right).cmp(&transaction(left)))
+            .then_with(|| {
+                right["output_index"]
+                    .as_u64()
+                    .cmp(&left["output_index"].as_u64())
+            })
+            .then_with(|| right["kind"].as_str().cmp(&left["kind"].as_str()))
+    });
+    receipts.truncate(RECEIPT_LIMIT);
+    Ok(receipts)
+}
+
+/// Render a memo only when it is bounded, printable and valid UTF-8. Shielded
+/// sender identity is never inferred. The temporary decoded buffer is zeroized
+/// on drop and the text is never logged.
+fn memo_text(memo: &[u8; 512]) -> Option<Zeroizing<String>> {
+    const MAX: usize = 256;
+    let mut body = memo.as_slice();
+    if body.first() == Some(&0xf6) {
+        let length = usize::from(*body.get(1)?);
+        if length <= 510 {
+            body = body.get(2..2 + length)?;
+        }
+    }
+    let end = body
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |index| index + 1);
+    let text = std::str::from_utf8(body.get(..end)?).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    let mut sanitized = Zeroizing::new(String::new());
+    let mut characters = 0usize;
+    for character in text.chars() {
+        if characters >= MAX {
+            break;
+        }
+        characters += 1;
+        sanitized.push(if character.is_control() {
+            ' '
+        } else {
+            character
+        });
+    }
+    let trimmed = sanitized.trim();
+    (!trimmed.is_empty()).then(|| Zeroizing::new(trimmed.to_owned()))
+}
+#[cfg(test)]
+mod memo_tests {
+    use super::memo_text;
+
+    #[test]
+    fn memos_are_bounded_printable_and_utf8_only() {
+        let mut raw = [0; 512];
+        raw[..5].copy_from_slice(b"hello");
+        assert_eq!(memo_text(&raw).unwrap().as_str(), "hello");
+
+        let mut zcash = [0; 512];
+        zcash[0] = 0xf6;
+        zcash[1] = 5;
+        zcash[2..7].copy_from_slice(b"hello");
+        assert_eq!(memo_text(&zcash).unwrap().as_str(), "hello");
+
+        let mut escaped = [0; 512];
+        escaped[..7].copy_from_slice(b"a\x1b[2Jb\x00");
+        assert_eq!(memo_text(&escaped).unwrap().as_str(), "a [2Jb");
+
+        let mut invalid = [0; 512];
+        invalid[..2].copy_from_slice(&[0xff, 0xfe]);
+        assert!(memo_text(&invalid).is_none());
+        assert!(memo_text(&[0; 512]).is_none());
+    }
+}
+
 pub(super) fn prepare(
     store: &WalletStore,
     account: u32,

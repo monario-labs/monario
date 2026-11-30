@@ -56,7 +56,7 @@ fn spans(s: &State, encoded: &[u8]) -> Result<Vec<(Key, Range<usize>)>, Error> {
     ranges.push((Key::Notes, start..r.position() as usize));
     for key in s.notes.keys() {
         start = r.position() as usize;
-        r.set_position(r.position() + 681);
+        r.set_position(r.position() + 721);
         blob(&mut r, 8192)?;
         ranges.push((Key::Note(*key), start..r.position() as usize));
     }

@@ -53,7 +53,7 @@ impl Scanner {
         self.cache_migrated
     }
     fn binding(&self) -> Vec<u8> {
-        let mut b = b"Monario/wallet-scan/v2\0".to_vec();
+        let mut b = b"Monario/wallet-scan/v3\0".to_vec();
         b.extend(self.profile);
         b.extend(self.root);
         for n in [
@@ -113,6 +113,8 @@ impl Scanner {
                 orchard::note::NoteVersion::V2 => 2,
                 orchard::note::NoteVersion::V3 => 3,
             });
+            b.extend(n.created_height.to_le_bytes());
+            b.extend(n.transaction);
             b.extend_from_slice(n.memo.as_slice());
             let mut witness = Vec::new();
             write_incremental_witness(&n.witness, &mut witness).map_err(invalid)?;
@@ -378,9 +380,8 @@ impl Scanner {
         let start = r.position() as usize;
         let stored_binding = blob(r, MAX)?;
         let binding = Zeroizing::new(self.binding());
-        if stored_binding != binding.as_slice()
-            && !self.legacy_binding_is_compatible(stored_binding)?
-        {
+        let legacy = stored_binding != binding.as_slice();
+        if legacy && !self.legacy_binding_is_compatible(stored_binding)? {
             return Ok(None);
         }
         let stored_binding = Zeroizing::new(stored_binding.to_vec());
@@ -435,9 +436,19 @@ impl Scanner {
                 return Err(Error::InvalidBody);
             }
         }
-        for _ in 0..count(r, self.limits.unspent_notes)? {
+        let note_count = count(r, self.limits.unspent_notes)?;
+        // Legacy v1 caches predate authenticated note creation metadata. They
+        // remain usable only when they contain no notes; otherwise rebuild from
+        // validated blocks instead of presenting receipts without provenance.
+        if legacy && note_count != 0 {
+            return Ok(None);
+        }
+        for _ in 0..note_count {
             let (nf, note) =
                 checks.read_note(r, self.profile, &self.accounts, info.shielded_root)?;
+            if note.created_height > height {
+                return Err(Error::InvalidBody);
+            }
             #[cfg(test)]
             crate::restore_metrics::COUNTERS.with(|c| c.borrow_mut().witnesses += 1);
             if s.notes.insert(nf, note).is_some() {

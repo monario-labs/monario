@@ -169,6 +169,8 @@ pub struct ReceivedNote {
     index: u128,
     note: orchard::Note,
     memo: Zeroizing<[u8; 512]>,
+    created_height: u64,
+    transaction: Hash,
     witness: IncrementalWitness<MerkleHashOrchard, 32>,
 }
 impl ReceivedNote {
@@ -180,6 +182,22 @@ impl ReceivedNote {
     }
     pub fn address_index(&self) -> u128 {
         self.index
+    }
+    /// Validated best-chain height that first committed this note.
+    pub fn created_height(&self) -> u64 {
+        self.created_height
+    }
+    /// Transaction that created this note. Public chain data, not a sender.
+    pub fn transaction(&self) -> Hash {
+        self.transaction
+    }
+    /// A memo is present only when at least one byte is nonzero. The buffer
+    /// remains zeroized when dropped and is never rendered without validation.
+    pub fn memo(&self) -> Option<&[u8; 512]> {
+        self.memo
+            .iter()
+            .any(|byte| *byte != 0)
+            .then_some(&*self.memo)
     }
     /// Explicit sensitive note export for transaction construction.
     pub fn expose_note(&self) -> &orchard::Note {
@@ -604,6 +622,8 @@ impl Scanner {
                                             index,
                                             note,
                                             memo: Zeroizing::new(memo),
+                                            created_height: info.height,
+                                            transaction: txid,
                                             witness,
                                         },
                                     )

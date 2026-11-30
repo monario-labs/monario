@@ -113,6 +113,26 @@ fn fixture() -> (tempfile::TempDir, WalletCheckpoint) {
     (root, checkpoint)
 }
 #[test]
+fn addresses_lists_reserved_receive_addresses_without_reserving_more() {
+    let (root, initial) = fixture();
+    let mut issued = initial;
+    for _ in 0..3 {
+        let value = run("address", root.path(), initial, &[OLD]).unwrap();
+        issued = checkpoint(&value);
+    }
+    let value = run("addresses", root.path(), issued, &[OLD]).unwrap();
+    assert_eq!(value["source"], "issued");
+    assert_eq!(value["address_limit"], 20);
+    assert_eq!(checkpoint(&value), issued);
+    let entries = value["addresses"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["index"], "2");
+    assert_eq!(entries[0]["address_type"], "private");
+    assert_eq!(entries[2]["index"], "0");
+    assert!(entries.iter().all(|entry| entry.get("address").is_some()));
+}
+
+#[test]
 fn argument_policy_rejects_untrusted_names_secrets_and_network_actions() {
     let root = tempdir();
     for command in [
@@ -978,6 +998,21 @@ fn every_wallet_action_parses_its_documented_flags() {
             |c| c.kind.is_some(),
         ),
         (
+            "addresses",
+            Action::Addresses,
+            flags(&["--account", "0"]),
+            |c| c.account == 0,
+        ),
+        (
+            "sign-message",
+            Action::SignMessage,
+            flags(&["--address-index", "0"]),
+            |c| c.signing.is_some(),
+        ),
+        ("verify-message", Action::VerifyMessage, vec![], |c| {
+            c.signing.is_none()
+        }),
+        (
             "service-key",
             Action::ServiceKey,
             flags(&["--account", "0"]),
@@ -1089,7 +1124,9 @@ fn every_wallet_action_parses_its_documented_flags() {
     assert_eq!(listed, documented);
     for (action, expected, extra, check) in rows {
         let mut args: Vec<OsString> = vec![action.into()];
-        if action != "pull-remote" {
+        if action == "verify-message" {
+            args.extend(["--network", "main"].into_iter().map(OsString::from));
+        } else if action != "pull-remote" {
             args.extend(
                 [
                     "--directory",

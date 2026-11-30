@@ -1264,6 +1264,18 @@ pub fn wallet_info(
     Ok(CommandSpec::new(Program::Wallet, wallet_base("info", wallet)?).with_secrets(one(password)))
 }
 
+/// Read-only listing of already-reserved receive addresses. Reserves no index
+/// and never opens the chain.
+pub fn wallet_addresses(
+    wallet: &WalletRef,
+    account: u32,
+    password: &Zeroizing<String>,
+) -> Result<CommandSpec, BackendError> {
+    let mut args = wallet_base("addresses", wallet)?;
+    args.extend(["--account".into(), account.to_string()]);
+    Ok(CommandSpec::new(Program::Wallet, args).with_secrets(one(password)))
+}
+
 pub fn wallet_address(
     wallet: &WalletRef,
     kind: AddressKind,
@@ -2286,12 +2298,18 @@ impl FundingPool {
 pub const MAX_PRIVATE_INPUTS: usize = 32;
 
 /// A shielded note from the `private` array of an `inputs` receipt. The
-/// nullifier is only a selection key; the GUI never displays it.
+/// nullifier is only a selection key; the GUI never displays it. Creation
+/// metadata comes from the same validated scan projection and is never guessed
+/// from a balance or a reservation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateNote {
     pub nullifier: String,
     pub atoms: u64,
     pub reserved: bool,
+    pub transaction: String,
+    pub created_height: u64,
+    pub address_index: String,
+    pub scope: &'static str,
 }
 
 impl PrivateNote {
@@ -2300,15 +2318,47 @@ impl PrivateNote {
         validate_hex(nullifier, 32, "nullifier").ok()?;
         let atoms = parse_u64(value.get("amount_atoms")?.as_str()?, "amount").ok()?;
         let reserved = value.get("reserved")?.as_bool()?;
+        let transaction = value.get("transaction")?.as_str()?;
+        validate_hex(transaction, 32, "note transaction").ok()?;
+        let created_height = parse_u64(
+            value.get("created_height")?.as_str()?,
+            "note creation height",
+        )
+        .ok()?;
+        if created_height == 0 {
+            return None;
+        }
+        let address_index = value.get("address_index")?.as_str()?;
+        if address_index.parse::<u128>().ok()?.to_string() != address_index {
+            return None;
+        }
+        let scope = match value.get("scope")?.as_str()? {
+            "external" => "external",
+            "internal" => "internal",
+            _ => return None,
+        };
         Some(Self {
             nullifier: nullifier.to_owned(),
             atoms,
             reserved,
+            transaction: transaction.to_owned(),
+            created_height,
+            address_index: address_index.to_owned(),
+            scope,
         })
     }
 
     pub fn selectable(&self) -> bool {
         !self.reserved
+    }
+
+    /// Confirmations from a validated tip height, counting the inclusion block
+    /// as one. A note above the current tip is impossible in a valid scan and
+    /// yields no display value.
+    pub fn confirmations(&self, tip_height: u64) -> Option<u64> {
+        tip_height
+            .checked_sub(self.created_height)
+            .and_then(|depth| depth.checked_add(1))
     }
 }
 

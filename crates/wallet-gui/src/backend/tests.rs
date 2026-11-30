@@ -128,6 +128,7 @@ fn passwords_never_reach_arguments() {
     for spec in [
         wallet_create("C:/Monario", "primary", Network::Main, &secret).unwrap(),
         wallet_info(&wallet(), &secret).unwrap(),
+        wallet_addresses(&wallet(), 0, &secret).unwrap(),
         wallet_address(&wallet(), AddressKind::Transparent, 0, &secret).unwrap(),
         wallet_service_key(&wallet(), 0, &secret).unwrap(),
         node_identity_create("C:/Monario/node", &"11".repeat(32), "peers.json", &secret).unwrap(),
@@ -864,6 +865,10 @@ fn note(byte: u8, atoms: u64, reserved: bool) -> PrivateNote {
         nullifier: nullifier(byte),
         atoms,
         reserved,
+        transaction: "12".repeat(32),
+        created_height: 1,
+        address_index: "0".into(),
+        scope: "external",
     }
 }
 
@@ -998,10 +1003,23 @@ fn private_funding_can_withdraw_to_a_transparent_address_on_its_network() {
 
 #[test]
 fn private_inventory_is_parsed_fail_closed() {
+    let entry = |nullifier: String,
+                 amount_atoms: serde_json::Value,
+                 reserved: serde_json::Value| {
+        serde_json::json!({
+            "nullifier": nullifier,
+            "amount_atoms": amount_atoms,
+            "reserved": reserved,
+            "transaction": "12".repeat(32),
+            "created_height": "1",
+            "address_index": "0",
+            "scope": "external",
+        })
+    };
     let value = serde_json::json!({
         "private": [
-            {"nullifier": nullifier(1), "amount_atoms": "700", "reserved": false},
-            {"nullifier": nullifier(2), "amount_atoms": "5", "reserved": true},
+            entry(nullifier(1), serde_json::json!("700"), serde_json::json!(false)),
+            entry(nullifier(2), serde_json::json!("5"), serde_json::json!(true)),
         ]
     });
     let notes = parse_private_notes(&value).unwrap();
@@ -1009,23 +1027,50 @@ fn private_inventory_is_parsed_fail_closed() {
     assert!(notes[0].selectable());
     assert!(!notes[1].selectable());
 
-    let malformed = [
-        serde_json::json!({"nullifier": nullifier(0xab).to_uppercase(), "amount_atoms": "1", "reserved": false}),
-        serde_json::json!({"nullifier": "ab".repeat(31), "amount_atoms": "1", "reserved": false}),
-        serde_json::json!({"nullifier": nullifier(4), "amount_atoms": 1, "reserved": false}),
-        serde_json::json!({"nullifier": nullifier(4), "amount_atoms": "+1", "reserved": false}),
-        serde_json::json!({"nullifier": nullifier(4), "amount_atoms": "18446744073709551616", "reserved": false}),
-        serde_json::json!({"nullifier": nullifier(4), "amount_atoms": "1", "reserved": "no"}),
-        serde_json::json!({"nullifier": nullifier(4), "reserved": false}),
-    ];
+    let mut malformed = Vec::new();
+    let mut bad = entry(nullifier(0xab), serde_json::json!("1"), serde_json::json!(false));
+    bad["nullifier"] = serde_json::json!(nullifier(0xab).to_uppercase());
+    malformed.push(bad);
+    malformed.push(entry(
+        "ab".repeat(31),
+        serde_json::json!("1"),
+        serde_json::json!(false),
+    ));
+    malformed.push(entry(
+        nullifier(4),
+        serde_json::json!(1),
+        serde_json::json!(false),
+    ));
+    malformed.push(entry(
+        nullifier(4),
+        serde_json::json!("+1"),
+        serde_json::json!(false),
+    ));
+    malformed.push(entry(
+        nullifier(4),
+        serde_json::json!("18446744073709551616"),
+        serde_json::json!(false),
+    ));
+    malformed.push(entry(
+        nullifier(4),
+        serde_json::json!("1"),
+        serde_json::json!("no"),
+    ));
+    let mut missing_amount = entry(
+        nullifier(4),
+        serde_json::json!("1"),
+        serde_json::json!(false),
+    );
+    missing_amount.as_object_mut().unwrap().remove("amount_atoms");
+    malformed.push(missing_amount);
     for bad in malformed {
         let value = serde_json::json!({"private": [bad]});
         assert!(parse_private_notes(&value).is_err(), "{value}");
     }
 
     let duplicate = serde_json::json!({"private": [
-        {"nullifier": nullifier(1), "amount_atoms": "1", "reserved": false},
-        {"nullifier": nullifier(1), "amount_atoms": "2", "reserved": true},
+        entry(nullifier(1), serde_json::json!("1"), serde_json::json!(false)),
+        entry(nullifier(1), serde_json::json!("2"), serde_json::json!(true)),
     ]});
     assert!(parse_private_notes(&duplicate).is_err());
     assert!(parse_private_notes(&serde_json::json!({"transparent": []})).is_err());

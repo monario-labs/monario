@@ -156,7 +156,7 @@ impl PrivateChecks {
         accounts: &[WatchAccount],
         root: Hash,
     ) -> Result<(Hash, ReceivedNote), Error> {
-        let raw = Zeroizing::new(bytes::<169>(r)?);
+        let raw = Zeroizing::new(bytes::<209>(r)?);
         let mut fields = Cursor::new(raw.as_slice());
         let nf = bytes(&mut fields)?;
         let account = u32::from_le_bytes(bytes(&mut fields)?);
@@ -171,7 +171,15 @@ impl PrivateChecks {
             .find(|a| a.id == account)
             .ok_or(Error::InvalidBody)?;
         let fvk = Zeroizing::new(a.viewing.to_bytes());
-        let mut key = Zeroizing::new(Vec::with_capacity(297));
+        // Creation metadata is authenticated with the note record. It is never
+        // inferred from the current balance or a reservation.
+        let created_height =
+            u64::from_le_bytes(raw[169..177].try_into().map_err(|_| Error::InvalidBody)?);
+        let transaction: Hash = raw[177..209].try_into().map_err(|_| Error::InvalidBody)?;
+        if created_height == 0 || transaction == [0; 32] {
+            return Err(Error::InvalidBody);
+        }
+        let mut key = Zeroizing::new(Vec::with_capacity(337));
         key.extend(profile);
         key.extend_from_slice(fvk.as_slice());
         key.extend_from_slice(raw.as_slice());
@@ -309,6 +317,8 @@ impl PrivateChecks {
                 index,
                 note: identity.note,
                 memo,
+                created_height,
+                transaction,
                 witness,
             },
         ))

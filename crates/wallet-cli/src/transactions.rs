@@ -276,9 +276,21 @@ pub(super) fn inputs(
         .iter()
         .filter(|(_, n)| n.account() == account)
         .map(|(nf, n)| {
+            // Confirmation depth counts the inclusion block as one. The scan
+            // projection is current to this validated tip, so both values come
+            // from the same authenticated chain state.
+            let confirmations = height.saturating_sub(n.created_height()).saturating_add(1);
             serde_json::json!({
                 "nullifier":hex(nf), "amount_atoms":n.expose_note().value().inner().to_string(),
                 "reserved":claims.contains(&Input::Private { nullifier:*nf }),
+                "transaction":hex(&n.transaction()),
+                "created_height":n.created_height().to_string(),
+                "confirmations":confirmations.to_string(),
+                "address_index":n.address_index().to_string(),
+                "scope":match n.scope() {
+                    monario_wallet::Scope::External => "external",
+                    monario_wallet::Scope::Internal => "internal",
+                },
             })
         })
         .collect();
@@ -290,9 +302,11 @@ pub(super) fn inputs(
             })
         })
         .collect();
+    let receipts = balance::receipt_entries(&scanner, source, account, height)?;
     Ok(
         serde_json::json!({ "checkpoint":receipt(store.checkpoint().map_err(storage)?,store.recovery_required().map_err(storage)?),
         "account":account, "validation_profile":hex(&profile), "validated_tip":hex(&chain.tip()), "height":height.to_string(),
+        "receipts":receipts,
         "transparent":transparent, "private":private, "reservations":reservations }),
     )
 }
