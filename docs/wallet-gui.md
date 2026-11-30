@@ -38,7 +38,7 @@ No shell is used. A missing helper is a visible error; the GUI does not guess.
 | Screen | Purpose |
 | --- | --- |
 | Overview | Confirmed transparent/private balance, validated tip, latest receive address, node status, recent activity. |
-| Send | Select mature unreserved transparent coins, estimate a fee from validated active-branch samples, build a `version:1` request, sign it, submit it to a pinned inbox, inspect state, export signed bytes. |
+| Send | Select mature unreserved transparent coins, estimate a fee from validated active-branch samples, build a `version:1` request, sign it and hand the exact bytes to the pinned inbox in one Send action, inspect delivery/chain state, and export signed bytes. A failed hand-off retries the same signed transaction; it never signs a second one. |
 | Receive | Review validated transparent/shielded balances and confirmed unspent incoming receipts, derive fresh transparent/private addresses, and list already-issued addresses. No seed or private key is exported. |
 | Mining | RandomX mining over a validated chain, with a hardware-bounded worker count, shared 256 MiB cache, solo and custom-pool modes, and live status. |
 | Node | Create/verify a local node identity, validate and write an explicit pinned peers manifest, create a pinned submission inbox, start the runtime, stop it cleanly, inspect the live snapshot, review untrusted discovery candidates, pull validated pages from an explicitly configured remote scan endpoint and inspect the stderr tail. |

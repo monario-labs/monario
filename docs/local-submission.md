@@ -19,7 +19,7 @@ device names fail. Failed/interrupted creation never authorizes automatic overwr
 or repair; inspect it and explicitly provision another name if necessary.
 
 An operator who is independently authorized to run the node may add
-`--submission-inbox NAME` to its normal `run` command. This opens only an existing
+`--submission-inbox NAME` to its normal `run` or `mine` command. This opens only an existing
 inbox pinned to the authenticated identity's public key and validation profile.
 An inbox is opt-in, not a default side effect of node startup. A pre-stopped run
 never activates a transport or processes submissions. Tests exercise this path

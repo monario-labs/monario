@@ -1,5 +1,21 @@
 # Changelog
 
+## One-action wallet send and faster node stop
+
+- The wallet GUI now has one primary **Send payment** action. It builds and signs
+  the transaction, then immediately hands the exact stored bytes to the local
+  node inbox. A failed hand-off shows **Retry send** and reuses the same signed
+  transaction instead of signing another one. The separate sign/queue buttons
+  and the "Signed" step are gone; delivery and chain state remain separate,
+  honest observations.
+- The local miner can now attach the existing submission inbox (`mine
+  --submission-inbox`), so sending does not require stopping mining to free the
+  chain runtime. The GUI passes the configured inbox to both run and mine.
+- The node stop file is checked every 50 ms instead of 250 ms. The GUI shows the
+  elapsed clean-shutdown time, bounds a pre-activation startup stop to one second,
+  and otherwise forces after five seconds; the chain database keeps its crash-safe
+  WAL semantics.
+
 ## Validated incoming receipts and Receive view
 
 - Extend the normal wallet balance scan with up to 50 confirmed unspent incoming

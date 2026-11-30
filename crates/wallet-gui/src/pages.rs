@@ -620,7 +620,8 @@ impl GuiApp {
         let mut refresh_inputs = false;
         let mut amount_changed = false;
         let mut fee_changed = false;
-        let mut sign = false;
+        let mut submit_send = false;
+        let node_can_send = self.node.is_some() && self.target().is_ok();
 
         let mut funding = |app: &mut Self, ui: &mut egui::Ui| {
             section_card(ui, "Funds", |ui| {
@@ -865,19 +866,36 @@ impl GuiApp {
                 };
                 ui.add_space(8.0);
                 ui.add_space(6.0);
+                let send_ready = if app.send_submitted {
+                    false
+                } else if app.construct.is_some() {
+                    !busy && node_can_send
+                } else {
+                    !busy && node_can_send && scan_configured && inputs_height.is_some() && ready
+                };
                 if ui
-                .add_enabled(
-                    !busy
-                        && scan_configured
-                        && inputs_height.is_some()
-                        && ready,
-                    theme::button_primary("Sign transaction"),
-                )
-                .on_disabled_hover_text("Wait for the scan, enter a valid payment, and select enough spendable funds.")
-                .clicked()
-            {
-                sign = true;
-            }
+                    .add_enabled(send_ready, theme::button_primary(app.send_label()))
+                    .on_disabled_hover_text(if app.send_submitted {
+                        "This payment was already submitted. Start a new payment to send again."
+                    } else if app.construct.is_some() {
+                        "The node or inbox is not ready. Fix the node connection, then retry the same signed transaction."
+                    } else {
+                        "Wait for the scan, start the local node, enter a valid payment, and select enough spendable funds."
+                    })
+                    .clicked()
+                {
+                    submit_send = true;
+                }
+                ui.add_space(4.0);
+                ui.label(theme::caption(if app.send_submitted {
+                    "Submitted to the local node. Network relay and chain confirmation are not proven yet."
+                } else if app.construct.is_some() {
+                    "Signed and waiting for hand-off. Retry send submits the exact same bytes; it never signs a second transaction."
+                } else if !node_can_send {
+                    "Start the local node with a submission inbox before sending."
+                } else {
+                    "Send signs the exact transaction and hands it to the local node in one step."
+                }));
             });
         };
         if !compact::is_active(ui) && ui.available_width() >= 780.0 {
@@ -976,19 +994,22 @@ impl GuiApp {
             egui::CollapsingHeader::new("Fee estimator").show(ui, estimator);
         }
 
-        if compact::is_active(ui) && compact::includes(ui, "Signed") && construct.is_none() {
-            ui.label(theme::caption(
-                "No transaction has been signed in this session.",
-            ));
+        if compact::is_active(ui) && compact::includes(ui, "Delivery") && construct.is_none() {
+            ui.label(theme::caption("No payment has been sent in this session."));
         }
         if compact::is_active(ui) && compact::includes(ui, "Status") && self.last_status.is_none() {
             ui.label(theme::caption(
-                "Check a signed transaction to see its status here.",
+                "Check a payment to see its delivery state here.",
             ));
         }
         if let Some(construct) = &construct {
-            section_card(ui, "Signed", |ui| {
-                ui.label(theme::section("SIGNED TRANSACTION"));
+            let sent = self.send_submitted;
+            section_card(ui, "Delivery", |ui| {
+                ui.label(theme::section(if sent {
+                    "PAYMENT SUBMITTED"
+                } else {
+                    "PAYMENT SIGNED, NOT SUBMITTED"
+                }));
                 ui.add_space(4.0);
                 theme::key_value(ui, "Funding", construct.funding.label());
                 theme::key_value(ui, "Reservation", &GuiApp::short(&construct.reservation));
@@ -1001,9 +1022,16 @@ impl GuiApp {
                 theme::key_value(ui, "Change", &atom_text(construct.change_atoms));
                 theme::key_value(ui, "Expiry height", &construct.expiry_height.to_string());
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!busy, theme::button_primary("Submit to pinned inbox"))
+                ui.horizontal_wrapped(|ui| {
+                    if sent {
+                        if ui
+                            .add_enabled(!busy, theme::button_primary("New payment"))
+                            .clicked()
+                        {
+                            self.new_payment();
+                        }
+                    } else if ui
+                        .add_enabled(!busy, theme::button_primary("Retry send"))
                         .clicked()
                     {
                         self.submit_payment();
@@ -1021,6 +1049,12 @@ impl GuiApp {
                         self.export_payment();
                     }
                 });
+                ui.add_space(4.0);
+                ui.label(theme::caption(if sent {
+                    "The exact signed bytes were handed to the local node inbox. This is not a network-delivery or chain-confirmation proof."
+                } else {
+                    "Signed but not submitted. Retry send hands the exact bytes to the local node; inputs remain reserved."
+                }));
                 if !self.exported_hex.is_empty() {
                     ui.add_space(8.0);
                     ui.label(theme::caption(
@@ -1049,8 +1083,8 @@ impl GuiApp {
             self.auto_inputs_selection = true;
             self.select_send_inputs_for_amount();
         }
-        if sign {
-            self.construct_payment();
+        if submit_send {
+            self.primary_send();
         }
     }
 

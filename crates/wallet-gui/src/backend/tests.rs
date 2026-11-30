@@ -301,6 +301,25 @@ fn node_activation_is_always_explicit() {
     assert!(spec.args.iter().any(|arg| arg == "--stop-file"));
     assert!(spec.args.iter().any(|arg| arg == "gui.stop"));
 
+    let with_inbox = node_mine_with_inbox(
+        &node(),
+        "chain.json",
+        "",
+        "gui-status.json",
+        "gui.stop",
+        Some("wallet"),
+        &mining,
+        false,
+        &pw("aaaaaaaaaaaa"),
+    )
+    .unwrap();
+    assert!(
+        with_inbox
+            .args
+            .windows(2)
+            .any(|w| w == ["--submission-inbox", "wallet"])
+    );
+
     let mut workers = mining.clone();
     workers.workers = MAX_WORKERS + 1;
     assert!(

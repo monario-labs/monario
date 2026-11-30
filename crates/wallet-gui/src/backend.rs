@@ -993,7 +993,7 @@ impl ManagedNode {
             if Instant::now() >= deadline {
                 break;
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(25));
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -2001,6 +2001,34 @@ pub fn node_mine(
     network: bool,
     password: &Zeroizing<String>,
 ) -> Result<CommandSpec, BackendError> {
+    node_mine_with_inbox(
+        node,
+        manifest,
+        checkpoint,
+        status_file,
+        stop_file,
+        None,
+        mining,
+        network,
+        password,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the miner helper needs the identity, manifest, checkpoint, inbox, files and bounded mining policy"
+)]
+pub fn node_mine_with_inbox(
+    node: &NodeRef,
+    manifest: &str,
+    checkpoint: &str,
+    status_file: &str,
+    stop_file: &str,
+    inbox: Option<&str>,
+    mining: &MiningConfig<'_>,
+    network: bool,
+    password: &Zeroizing<String>,
+) -> Result<CommandSpec, BackendError> {
     mining.validate()?;
     let (mut args, mut secrets) = launch_spec(
         "mine",
@@ -2009,7 +2037,7 @@ pub fn node_mine(
         checkpoint,
         status_file,
         stop_file,
-        None,
+        inbox,
         password,
     )?;
     args.extend([

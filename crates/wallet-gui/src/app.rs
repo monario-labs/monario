@@ -596,6 +596,11 @@ pub struct GuiApp {
     pub(crate) auto_inputs_selection: bool,
     pub(crate) inputs_scope: Option<SendScope>,
     pub(crate) construct: Option<ConstructView>,
+    /// A send request signs and then immediately hands the exact bytes to the
+    /// local node inbox. The flag survives the gap between those two jobs so a
+    /// signed transaction is never left waiting for a second user click.
+    pub(crate) send_auto_submit: bool,
+    pub(crate) send_submitted: bool,
     pub(crate) exported_hex: String,
     pub(crate) last_status: Option<serde_json::Value>,
     pub(crate) remote_result: Option<serde_json::Value>,
@@ -609,6 +614,7 @@ pub struct GuiApp {
     pub(crate) live_profile: String,
     pub(crate) last_poll: Instant,
     pub(crate) stop_rx: Option<Receiver<StopOutcome>>,
+    pub(crate) stop_started: Option<Instant>,
     pub(crate) node_started: Instant,
     auto_node_setup_pending: bool,
 
@@ -711,6 +717,8 @@ impl GuiApp {
             auto_inputs_selection: true,
             inputs_scope: None,
             construct: None,
+            send_auto_submit: false,
+            send_submitted: false,
             exported_hex: String::new(),
             last_status: None,
             remote_result: None,
@@ -720,6 +728,7 @@ impl GuiApp {
             live_profile: String::new(),
             last_poll: Instant::now(),
             stop_rx: None,
+            stop_started: None,
             node_started: Instant::now(),
             auto_node_setup_pending: false,
             node_dir: String::new(),
@@ -846,7 +855,7 @@ impl GuiApp {
             .map_err(|error| error.to_string())
     }
 
-    fn target(&self) -> Result<SubmitTarget, String> {
+    pub(crate) fn target(&self) -> Result<SubmitTarget, String> {
         let node = self
             .state
             .node
@@ -898,6 +907,8 @@ impl GuiApp {
         self.unlocked = false;
         self.queued_address = None;
         self.construct = None;
+        self.send_auto_submit = false;
+        self.send_submitted = false;
         self.clear_send_inventory();
         self.tools_generation = self.tools_generation.wrapping_add(1);
         self.tools.clear_sensitive();
@@ -1431,9 +1442,65 @@ impl GuiApp {
         request.to_json().map_err(|error| error.to_string())
     }
 
+    /// The primary Send action. A fresh payment is built and signed first; if a
+    /// signed transaction already exists, the same action retries only the
+    /// hand-off instead of signing a second transaction.
+    pub(crate) fn primary_send(&mut self) {
+        if self.send_submitted {
+            self.info("This payment was already submitted. Start a new payment to send again.");
+            return;
+        }
+        if self.construct.is_some() {
+            self.submit_payment();
+        } else {
+            self.construct_payment();
+        }
+    }
+
+    pub(crate) fn send_label(&self) -> &'static str {
+        if self.send_submitted {
+            "Payment submitted"
+        } else if self.construct.is_some() {
+            "Retry send"
+        } else {
+            "Send payment"
+        }
+    }
+
+    pub(crate) fn new_payment(&mut self) {
+        if self.is_busy() {
+            self.info("Wait for the running wallet operation to finish.");
+            return;
+        }
+        self.construct = None;
+        self.send_auto_submit = false;
+        self.send_submitted = false;
+        self.exported_hex.clear();
+        self.last_status = None;
+        self.send_coins.clear();
+        self.send_notes.clear();
+        self.auto_inputs_selection = true;
+        self.send_amount.clear();
+        self.refresh_spendable_outputs();
+    }
+
     pub(crate) fn construct_payment(&mut self) {
         if self.is_busy() {
             self.info("Wait for the running wallet operation to finish.");
+            return;
+        }
+        if self.construct.is_some() {
+            self.submit_payment();
+            return;
+        }
+        if self.node.is_none() {
+            self.error("Start the local node before sending.");
+            return;
+        }
+        if let Err(error) = self.target() {
+            self.error(format!(
+                "Set up a local node and submission inbox first: {error}"
+            ));
             return;
         }
         self.reconcile_send_scope();
@@ -1512,7 +1579,11 @@ impl GuiApp {
             }
         };
         self.pending_request = Some(path);
-        self.last_action = "Building and signing the transaction".into();
+        self.send_auto_submit = true;
+        self.send_submitted = false;
+        self.exported_hex.clear();
+        self.last_status = None;
+        self.last_action = "Signing and submitting the transaction".into();
         self.spawn(JobTag::Construct(mode), Ok(spec));
     }
 
@@ -1535,7 +1606,7 @@ impl GuiApp {
             &construct.reservation,
             &secret,
         );
-        self.last_action = "Queueing the signed transaction".into();
+        self.last_action = "Submitting the signed transaction to the local node".into();
         self.spawn(JobTag::Submit, spec);
     }
 
@@ -1841,7 +1912,7 @@ impl GuiApp {
         let inbox = if self.state.inbox.trim().is_empty() {
             None
         } else {
-            Some(self.state.inbox.trim())
+            Some(self.state.inbox.trim().to_owned())
         };
         let spec = match kind {
             NodeKind::Run => backend::node_run(
@@ -1850,7 +1921,7 @@ impl GuiApp {
                 &checkpoint,
                 &status_file,
                 &stop_file,
-                inbox,
+                inbox.as_deref(),
                 &node_password,
             ),
             NodeKind::Mine => {
@@ -1888,12 +1959,13 @@ impl GuiApp {
                     pool_mode: self.state.mining_pool_mode,
                     pool,
                 };
-                backend::node_mine(
+                backend::node_mine_with_inbox(
                     &node,
                     &manifest,
                     &checkpoint,
                     &status_file,
                     &stop_file,
+                    inbox.as_deref(),
                     &mining,
                     self.state.mining_network_enabled,
                     &node_password,
@@ -1992,19 +2064,38 @@ impl GuiApp {
     }
 
     pub(crate) fn stop_node(&mut self) {
+        // A runtime that has not emitted a live status is still replaying or
+        // activating its local chain and cannot consume the stop file during
+        // that work. Bound that startup wait to one second; once live, allow a
+        // normal clean checkpoint and worker join before the force fallback.
+        let live = self.node.as_ref().is_some_and(|node| {
+            node.status()
+                .ok()
+                .is_some_and(|status| !status.stopped && status.pid == Some(node.pid))
+        });
         let Some(mut node) = self.node.take() else {
             self.info("The node is not running.");
             return;
         };
         self.node_kind = None;
         self.node_status = None;
+        let timeout = if live {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let outcome = node.stop(Duration::from_secs(8));
+            let outcome = node.stop(timeout);
             let _ = sender.send(outcome);
         });
         self.stop_rx = Some(receiver);
-        self.last_action = "Requesting clean shutdown".into();
+        self.stop_started = Some(Instant::now());
+        self.last_action = if live {
+            "Stopping the local node cleanly".into()
+        } else {
+            "Cancelling node startup".into()
+        };
     }
 
     pub(crate) fn change_password(&mut self) {
@@ -2214,6 +2305,12 @@ impl GuiApp {
             }
             match result {
                 Err(error) if tag.is_tool() => self.finish_tool(tag, Err(error)),
+                Err(error) if tag == JobTag::Submit => {
+                    self.send_submitted = false;
+                    self.error(format!(
+                        "Transaction signed but not submitted: {error}. Use Retry send or export the exact bytes."
+                    ));
+                }
                 Err(error) => self.error(error.to_string()),
                 Ok(value) if tag.is_tool() => self.finish_tool(tag, Ok(value)),
                 Ok(value) => self.handle(tag, value),
@@ -2266,6 +2363,8 @@ impl GuiApp {
             self.clear_send_inventory();
             self.addresses.clear();
             self.construct = None;
+            self.send_auto_submit = false;
+            self.send_submitted = false;
             self.exported_hex.clear();
             self.last_status = None;
         }
@@ -2549,7 +2648,14 @@ impl GuiApp {
                     }
                 }
                 self.construct = Some(construct);
-                self.success("Transaction signed. Inputs are reserved; review before submitting.");
+                if self.send_auto_submit {
+                    self.info(
+                        "Transaction signed. Submitting the exact bytes to the local node inbox.",
+                    );
+                    self.submit_payment();
+                } else {
+                    self.success("Transaction signed. Inputs are reserved.");
+                }
             }
             JobTag::Export => {
                 self.exported_hex = value
@@ -2564,8 +2670,36 @@ impl GuiApp {
                 self.success("Transaction state refreshed.");
             }
             JobTag::Submit => {
+                let published = value
+                    .get("published")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let observation = value
+                    .get("last_observation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let submitted = published && observation != "not-admitted-at-tip";
+                self.send_submitted = submitted;
+                self.send_auto_submit = false;
                 self.last_status = Some(value);
-                self.success("Signed transaction queued in the pinned inbox.");
+                if !published {
+                    self.error(
+                        "The signed transaction was not accepted into the local node inbox.",
+                    );
+                } else if observation == "not-admitted-at-tip" {
+                    self.error(
+                        "The local node did not admit the transaction at the validated tip. Check its state before retrying.",
+                    );
+                } else if observation == "admitted-at-tip" {
+                    self.success(
+                        "Payment submitted. The local node admitted it at the validated tip; network relay and chain confirmation are not proven yet.",
+                    );
+                } else {
+                    self.success(
+                        "Payment submitted to the local node inbox. The node will validate and relay it; this is not chain confirmation yet.",
+                    );
+                }
             }
             JobTag::NodeCreate => {
                 let profile = value
@@ -2748,25 +2882,41 @@ impl GuiApp {
             match receiver.try_recv() {
                 Ok(StopOutcome::Stopped) => {
                     self.stop_rx = None;
+                    self.stop_started = None;
                     self.node_status = None;
                     self.success("Node stopped cleanly.");
                 }
                 Ok(StopOutcome::AlreadyStopped) => {
                     self.stop_rx = None;
+                    self.stop_started = None;
                     self.node_status = None;
                     self.info("Node was already stopped.");
                 }
                 Ok(StopOutcome::Forced) => {
                     self.stop_rx = None;
+                    self.stop_started = None;
                     self.node_status = None;
-                    self.error("Node did not honor the stop file and was killed. Inspect storage.");
+                    self.error(
+                        "Node did not stop cleanly before the shutdown deadline and was terminated. The chain database uses a crash-safe WAL; restart it and check the chain.",
+                    );
                 }
                 Ok(StopOutcome::Timeout) => {
                     self.stop_rx = None;
+                    self.stop_started = None;
+                    self.node_status = None;
                     self.error("Node shutdown timed out. Inspect the process and storage.");
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.stop_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(started) = self.stop_started {
+                        let seconds = started.elapsed().as_secs_f32();
+                        self.last_action =
+                            format!("Stopping the local node cleanly ({seconds:.1}s)");
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.stop_rx = None;
+                    self.stop_started = None;
+                }
             }
         }
         if let Some(node) = self.node.as_mut() {
@@ -3290,10 +3440,10 @@ impl eframe::App for GuiApp {
     /// stop request, then request a clean stop from any process still owned here.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(receiver) = self.stop_rx.take() {
-            let _ = receiver.recv_timeout(Duration::from_secs(9));
+            let _ = receiver.recv_timeout(Duration::from_secs(6));
         }
         if let Some(mut node) = self.node.take() {
-            let _ = node.stop(Duration::from_secs(3));
+            let _ = node.stop(Duration::from_secs(2));
         }
         let _ = self.state.save();
     }
@@ -3601,8 +3751,8 @@ mod tests {
                     "Funding pool",
                     "Payment details",
                     "Estimate fee",
-                    "No transaction has been signed in this session.",
-                    "Check a signed transaction to see its status here.",
+                    "No payment has been sent in this session.",
+                    "Check a payment to see its delivery state here.",
                 ][..],
             ),
             (
@@ -3946,6 +4096,26 @@ mod tests {
                 .iter()
                 .any(|label| label == "Scan for spendable outputs")
         );
+    }
+
+    #[test]
+    fn send_action_retries_the_handoff_without_signing_again() {
+        let mut app = GuiApp::from_state(PersistedState::default());
+        assert_eq!(app.send_label(), "Send payment");
+        app.construct = Some(ConstructView {
+            reservation: "11".repeat(16),
+            transaction_id: "22".repeat(32),
+            transaction_hex: "33".repeat(4),
+            profile: "44".repeat(32),
+            validated_tip: "55".repeat(32),
+            fee_atoms: 1,
+            change_atoms: 0,
+            expiry_height: 20,
+            funding: backend::FundingPool::Transparent,
+        });
+        assert_eq!(app.send_label(), "Retry send");
+        app.send_submitted = true;
+        assert_eq!(app.send_label(), "Payment submitted");
     }
 
     fn scanned_balance(profile: &str, height: u64) -> BalanceView {

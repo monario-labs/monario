@@ -15,8 +15,9 @@ provides an explicitly activated local CPU miner over an existing validated chai
 ## Commands and trust inputs
 
 `submission-create` authenticates the existing identity and explicitly provisions
-`--submission-inbox NAME` for local signed-byte delivery. `run` can opt in to that
-existing inbox with the same flag. Nothing opens or creates an inbox by default.
+`--submission-inbox NAME` for local signed-byte delivery. `run` and `mine` can opt
+in to that existing inbox with the same flag, so a wallet can submit while the local
+miner owns the chain runtime. Nothing opens or creates an inbox by default.
 See [local submission](local-submission.md) for wallet publication, node-key/profile
 pins, bounded mempool admission and crash/reorg behavior. Provisioning starts no
 chain or transport; actual node execution retains the existing activation rules.
