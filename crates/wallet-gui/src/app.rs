@@ -1374,6 +1374,9 @@ impl GuiApp {
             || self.busy > 0
             || self.queued_address.is_some()
             || (self.page == Page::Receive && self.balance.is_some())
+            // Send already has spendable outputs from the last scan. A wallet-wide
+            // refresh here would disable the form while the user composes.
+            || (self.page == Page::Send && self.inputs_height.is_some())
             || self.state.source.validate().is_err()
             || self.send_worker.is_some()
         {
