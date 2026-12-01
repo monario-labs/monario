@@ -670,6 +670,7 @@ pub struct GuiApp {
     pub(crate) inputs_tip: String,
     pub(crate) inputs_height: Option<u64>,
     pub(crate) addresses: Vec<AddressView>,
+    pub(crate) last_generated_address: Option<AddressView>,
     pub(crate) receive_filter: ReceiveFilter,
     pub(crate) receive_search: String,
     pub(crate) pending_request: Option<PathBuf>,
@@ -793,6 +794,7 @@ impl GuiApp {
             inputs_tip: String::new(),
             inputs_height: None,
             addresses: Vec::new(),
+            last_generated_address: None,
             receive_filter: ReceiveFilter::All,
             receive_search: String::new(),
             pending_request: None,
@@ -996,6 +998,7 @@ impl GuiApp {
         self.confirm.clear();
         self.unlocked = false;
         self.queued_address = None;
+        self.last_generated_address = None;
         self.construct = None;
         self.send_auto_submit = false;
         self.send_submitted = false;
@@ -2583,6 +2586,7 @@ impl GuiApp {
             self.queued_address = None;
             self.clear_send_inventory();
             self.addresses.clear();
+            self.last_generated_address = None;
             self.receive_search.clear();
             self.construct = None;
             self.send_auto_submit = false;
@@ -2701,6 +2705,7 @@ impl GuiApp {
                 self.persist();
             }
             JobTag::Address => {
+                self.queued_address = None;
                 let kind = value
                     .get("address_type")
                     .and_then(|v| v.as_str())
@@ -2714,18 +2719,17 @@ impl GuiApp {
                     .and_then(|v| v.as_str())
                     .unwrap_or("0")
                     .to_owned();
-                self.addresses.insert(
-                    0,
-                    AddressView {
-                        address: address.to_owned(),
-                        kind: if kind == "private" {
-                            "private"
-                        } else {
-                            "transparent"
-                        },
-                        index,
+                let view = AddressView {
+                    address: address.to_owned(),
+                    kind: if kind == "private" {
+                        "private"
+                    } else {
+                        "transparent"
                     },
-                );
+                    index,
+                };
+                self.last_generated_address = Some(view.clone());
+                self.addresses.insert(0, view);
                 if self.addresses.len() > 20 {
                     self.addresses.truncate(20);
                 }
@@ -4063,7 +4067,6 @@ mod tests {
                 Page::Receive,
                 &[
                     "GENERATE RECEIVE ADDRESS",
-                    "CONFIRMED WALLET BALANCE",
                     "INCOMING TRANSACTIONS",
                     "ISSUED RECEIVE ADDRESSES",
                 ][..],
@@ -4179,11 +4182,7 @@ mod tests {
             },
             |ctx| app.render_ui(ctx),
         );
-        for expected in [
-            "GENERATE RECEIVE ADDRESS",
-            "CONFIRMED WALLET BALANCE",
-            "INCOMING TRANSACTIONS",
-        ] {
+        for expected in ["GENERATE RECEIVE ADDRESS", "INCOMING TRANSACTIONS"] {
             assert!(
                 output.shapes.iter().any(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.job.text == expected => {
@@ -4488,11 +4487,11 @@ mod tests {
             .iter()
             .position(|label| label == "GENERATE RECEIVE ADDRESS")
             .expect("the generation card is present");
-        let balance = all
+        let incoming = all
             .iter()
-            .position(|label| label == "CONFIRMED WALLET BALANCE")
-            .expect("the balance card is present");
-        assert!(generation < balance);
+            .position(|label| label == "INCOMING TRANSACTIONS")
+            .expect("the incoming card is present");
+        assert!(generation < incoming);
         assert!(all.iter().any(|label| label == "All (2)"));
         assert!(all.iter().any(|label| label == "Transparent (1)"));
         assert!(all.iter().any(|label| label == "Private (1)"));
@@ -4584,6 +4583,39 @@ mod tests {
         app.schedule_balance_scan("ab".repeat(32));
         assert_eq!(app.busy, 0);
         assert!(app.queued_address.is_some());
+    }
+
+    #[test]
+    fn newly_generated_address_appears_under_the_generation_buttons() {
+        let receive = labels(|app, ui| {
+            app.unlocked = true;
+            app.last_generated_address = Some(AddressView {
+                address: "testmont1fresh".into(),
+                kind: "transparent",
+                index: "7".into(),
+            });
+            app.receive(ui);
+        });
+        let generation = receive
+            .iter()
+            .position(|label| label == "GENERATE RECEIVE ADDRESS")
+            .expect("generation card");
+        let fresh = receive
+            .iter()
+            .position(|label| label == "testmont1fresh")
+            .expect("fresh address");
+        let incoming = receive
+            .iter()
+            .position(|label| label == "INCOMING TRANSACTIONS")
+            .expect("incoming card");
+        assert!(generation < fresh);
+        assert!(fresh < incoming);
+        assert!(receive.iter().any(|label| label == "Copy address"));
+        assert!(
+            receive
+                .iter()
+                .any(|label| label == "New transparent address")
+        );
     }
 
     #[test]

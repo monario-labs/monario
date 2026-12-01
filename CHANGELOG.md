@@ -4,6 +4,10 @@
 
 - Removed the reservation counter from Overview entirely. The one-action Send
   flow no longer exposes reservation or inbox concepts in the normal screen.
+- Removed the duplicate balance card from Receive. The newly generated address
+  appears directly under the generation buttons with a copy action and index;
+  queued buttons now identify the queued address type instead of both saying
+  "Address request queued".
 - Automatic balance scans are now capped at one per minute instead of one per
   block. They are skipped while an address request is queued and on the Receive
   page, so generating an address no longer waits behind a constant scan loop.

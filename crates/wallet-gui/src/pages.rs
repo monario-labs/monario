@@ -1188,6 +1188,7 @@ impl GuiApp {
         let busy = self.is_busy();
         let balance_scanning = self.balance_scan_inflight;
         let address_queued = self.queued_address.is_some();
+        let queued_kind = self.queued_address;
         let mut transparent = false;
         let mut private = false;
         let mut copy: Option<String> = None;
@@ -1203,11 +1204,13 @@ impl GuiApp {
                     if ui
                         .add_enabled(
                             !busy || (balance_scanning && !address_queued),
-                            theme::button_primary(if address_queued {
-                                "Address request queued…"
-                            } else {
-                                "Generate transparent address"
-                            }),
+                            theme::button_primary(
+                                if queued_kind == Some(AddressKind::Transparent) {
+                                    "Transparent queued…"
+                                } else {
+                                    "Generate transparent address"
+                                },
+                            ),
                         )
                         .clicked()
                     {
@@ -1216,8 +1219,8 @@ impl GuiApp {
                     if ui
                         .add_enabled(
                             !busy || (balance_scanning && !address_queued),
-                            theme::button_primary(if address_queued {
-                                "Address request queued…"
+                            theme::button_primary(if queued_kind == Some(AddressKind::Private) {
+                                "Private queued…"
                             } else {
                                 "Generate private address"
                             }),
@@ -1227,33 +1230,23 @@ impl GuiApp {
                         private = true;
                     }
                 });
-            });
-        }
-
-        if compact::includes(ui, "Balance") {
-            section_card(ui, "Balance", |ui| {
-                ui.label(theme::section("CONFIRMED WALLET BALANCE"));
-                if let Some(balance) = &balance {
-                    theme::key_value(
-                        ui,
-                        "Transparent",
-                        &format!("{} MONAR", backend::format_monar(balance.transparent)),
-                    );
-                    theme::key_value(
-                        ui,
-                        "Private",
-                        &format!("{} MONAR", backend::format_monar(balance.private)),
-                    );
-                    ui.label(theme::caption(&format!(
-                        "Block {} · last validated",
-                        balance.height
-                    )));
-                } else {
-                    ui.label(theme::caption(if balance_scanning {
-                        "Scanning the validated chain for confirmed funds."
-                    } else {
-                        "Confirmed balances appear here after the wallet's validated scan."
-                    }));
+                if let Some(address) = &self.last_generated_address {
+                    ui.add_space(8.0);
+                    theme::inset(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(theme::caption(if address.kind == "private" {
+                            "New private address"
+                        } else {
+                            "New transparent address"
+                        }));
+                        ui.add(egui::Label::new(theme::mono(&address.address)).wrap());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(theme::button_secondary("Copy address")).clicked() {
+                                copy = Some(address.address.clone());
+                            }
+                            ui.label(theme::caption(&format!("Index {}", address.index)));
+                        });
+                    });
                 }
             });
         }
