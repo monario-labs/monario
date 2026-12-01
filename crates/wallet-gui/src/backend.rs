@@ -2431,8 +2431,8 @@ pub enum FundingPool {
 impl FundingPool {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Transparent => "Transparent funds",
-            Self::Shielded => "Shielded funds",
+            Self::Transparent => "Transparent",
+            Self::Shielded => "Private",
         }
     }
 }

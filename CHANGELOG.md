@@ -1,5 +1,23 @@
 # Changelog
 
+## Send balances, simpler controls, and mining polish
+
+- Send now shows the confirmed balance for both funding pools next to the pool
+  selector. The separate spendable-funds status card and its manual refresh
+  button are gone; the node's automatic scans keep the view current.
+- Input selection remains automatic. The complete input list is now an optional
+  **Choose inputs manually** disclosure with a one-click return to automatic
+  selection.
+- Removed the Send fee-estimator panel and its compact-window tab. The CLI
+  `fee-estimate` command remains available for explicit use.
+- Send no longer carries the generic "move funds between..." explanation;
+  recipient privacy cues remain where they matter.
+- Mining can fill the payout address from the wallet's transparent address,
+  shows the wallet's transparent balance and maturing rewards, removes duplicated
+  height/peer rows, and offers a **Stop node** action when the ordinary node is
+  blocking mining.
+- User-facing pool labels are now consistently **Transparent** and **Private**.
+
 ## Warm Send-page worker
 
 - Opening Send starts a short-lived helper that opens the chain, restores the

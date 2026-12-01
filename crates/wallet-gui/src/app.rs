@@ -324,7 +324,6 @@ enum JobTag {
     AutoBalance,
     Inputs(SendScope),
     Discover,
-    FeeEstimate,
     Construct(backend::FundingPool),
     Export,
     TransactionStatus,
@@ -661,11 +660,6 @@ pub struct GuiApp {
     pub(crate) discovery_start: String,
     pub(crate) discovery_max: String,
     pub(crate) discovery_result: Option<serde_json::Value>,
-    pub(crate) fee_blocks: String,
-    pub(crate) fee_samples: String,
-    pub(crate) fee_tx_bytes: String,
-    pub(crate) fee_floor: String,
-    pub(crate) fee_result: Option<serde_json::Value>,
     pub(crate) show_limitations: bool,
     pub(crate) request_seq: u64,
 
@@ -773,11 +767,6 @@ impl GuiApp {
             discovery_start: "64".into(),
             discovery_max: "10000".into(),
             discovery_result: None,
-            fee_blocks: "20".into(),
-            fee_samples: "200".into(),
-            fee_tx_bytes: "250".into(),
-            fee_floor: "0".into(),
-            fee_result: None,
             show_limitations: false,
             request_seq: 1,
             tools: ToolsState::default(),
@@ -1874,63 +1863,6 @@ impl GuiApp {
         self.spawn(JobTag::Discover, spec);
     }
 
-    pub(crate) fn estimate_fee(&mut self) {
-        let (wallet, source, secret) = match (self.wallet(), self.source(), self.secret()) {
-            (Ok(wallet), Ok(source), Ok(secret)) => (wallet, source, secret),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
-                self.error(error);
-                return;
-            }
-        };
-        let blocks = match backend::parse_u64(self.fee_blocks.trim(), "blocks") {
-            Ok(value) => u32::try_from(value).unwrap_or(u32::MAX),
-            Err(error) => {
-                self.error(error.to_string());
-                return;
-            }
-        };
-        let samples = match backend::parse_u64(self.fee_samples.trim(), "samples") {
-            Ok(value) => u32::try_from(value).unwrap_or(u32::MAX),
-            Err(error) => {
-                self.error(error.to_string());
-                return;
-            }
-        };
-        let fallback_bytes = match backend::parse_u64(self.fee_tx_bytes.trim(), "transaction bytes")
-        {
-            Ok(value) => u32::try_from(value).unwrap_or(u32::MAX),
-            Err(error) => {
-                self.error(error.to_string());
-                return;
-            }
-        };
-        let floor_atoms = match backend::parse_monar(self.fee_floor.trim()) {
-            Ok(value) => value,
-            Err(error) => {
-                self.error(error.to_string());
-                return;
-            }
-        };
-        let tx_bytes = self
-            .construct
-            .as_ref()
-            .map(|construct| construct.transaction_hex.len() / 2)
-            .filter(|bytes| *bytes > 0)
-            .and_then(|bytes| u32::try_from(bytes).ok())
-            .unwrap_or(fallback_bytes);
-        let spec = backend::wallet_fee_estimate(
-            &wallet,
-            &source,
-            blocks,
-            samples,
-            tx_bytes,
-            floor_atoms,
-            &secret,
-        );
-        self.last_action = "Estimating a fee from validated blocks".into();
-        self.spawn(JobTag::FeeEstimate, spec);
-    }
-
     pub(crate) fn create_node_identity(&mut self) {
         let directory = self.node_dir.trim().to_owned();
         let profile = self.node_profile.trim().to_owned();
@@ -2809,28 +2741,6 @@ impl GuiApp {
             JobTag::Discover => {
                 self.discovery_result = Some(value);
                 self.success("Bounded account discovery completed.");
-            }
-            JobTag::FeeEstimate => {
-                let enough = value
-                    .get("enough_data")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let suggested = value
-                    .get("suggested_fee_atoms")
-                    .and_then(|v| v.as_str())
-                    .and_then(|v| v.parse::<u64>().ok());
-                self.fee_result = Some(value);
-                if enough && let Some(atoms) = suggested {
-                    self.send_fee = backend::format_monar(atoms);
-                    self.success(format!(
-                        "Fee estimate applied: {} MONAR. Review it before signing.",
-                        self.send_fee
-                    ));
-                } else {
-                    self.info(
-                        "Not enough validated fee samples; your current fee was left unchanged.",
-                    );
-                }
             }
             JobTag::Construct(mode) => {
                 let Some(mut construct) = ConstructView::parse(&value) else {
@@ -3977,9 +3887,8 @@ mod tests {
             (
                 Page::Send,
                 &[
-                    "Funding pool",
+                    "Balance",
                     "Payment details",
-                    "Estimate fee",
                     "No payment has been sent in this session.",
                     "Check a payment to see its delivery state here.",
                 ][..],
@@ -4318,12 +4227,46 @@ mod tests {
         });
         assert!(
             send.iter()
-                .any(|label| label.contains("automatically when you open Send"))
+                .any(|label| label.contains("Spendable funds update automatically"))
         );
         assert!(
             !send
                 .iter()
                 .any(|label| label == "Scan for spendable outputs")
+        );
+    }
+
+    #[test]
+    fn send_shows_both_pool_balances_and_keeps_manual_inputs_optional() {
+        let send = labels(|app, ui| {
+            configure_scan_source(app);
+            app.balance = Some(BalanceView {
+                transparent: 1_250_000_000,
+                private: 300_000_000,
+                immature: 50_000_000,
+                height: 240,
+                tip: "ab".repeat(32),
+                profile: "cd".repeat(32),
+                full_chain_replay: false,
+                pending: 0,
+                receipts: Vec::new(),
+            });
+            app.send(ui);
+        });
+        assert!(
+            send.iter()
+                .any(|label| label == "Transparent · 12.5 MONAR")
+        );
+        assert!(send.iter().any(|label| label == "Private · 3 MONAR"));
+        assert!(
+            send.iter()
+                .any(|label| label == "0.5 MONAR from mining is still maturing.")
+        );
+        assert!(send.iter().any(|label| label == "Choose inputs manually"));
+        assert!(
+            !send
+                .iter()
+                .any(|label| label == "Update spendable funds" || label == "Fee estimator")
         );
     }
 

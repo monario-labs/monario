@@ -575,49 +575,19 @@ impl GuiApp {
         page_header(
             ui,
             "Send MONAR",
-            "Move funds between transparent and private addresses. Transparent to private shields value; private to transparent withdraws value. Each send uses only its selected funding pool.",
+            "Send to any transparent or private address.",
         );
 
         let busy = self.is_busy();
         let mut chosen = self.send_mode;
-        section_card(ui, "Funds", |ui| {
-            ui.label(theme::section("Funding pool"));
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for option in [
-                    backend::FundingPool::Transparent,
-                    backend::FundingPool::Shielded,
-                ] {
-                    if ui
-                        .add_enabled_ui(!busy, |ui| {
-                            ui.selectable_label(chosen == option, option.label())
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        chosen = option;
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(theme::caption(match chosen {
-                backend::FundingPool::Transparent => {
-                    "Spends public transparent outputs. The recipient and amount are public. Change follows the Change setting under Advanced settings."
-                }
-                backend::FundingPool::Shielded => {
-                    "Spends only private notes. Send to a private address to keep the payment shielded, or to a transparent address to withdraw publicly. Change always returns privately."
-                }
-            }));
-        });
-        self.set_send_mode(chosen);
+        let balance = self.balance.clone();
+        let scan_configured = self.state.source.validate().is_ok();
 
         let mode = self.send_mode;
         let coins = self.coins.clone();
         let notes = self.private_notes.clone();
-        let scan_configured = self.state.source.validate().is_ok();
         let inputs_height = self.inputs_height;
         let construct = self.construct.clone();
-        let mut refresh_inputs = false;
         let mut amount_changed = false;
         let mut fee_changed = false;
         let mut submit_send = false;
@@ -625,117 +595,179 @@ impl GuiApp {
 
         let mut funding = |app: &mut Self, ui: &mut egui::Ui| {
             section_card(ui, "Funds", |ui| {
-                ui.label(theme::section("Spendable funds"));
+                ui.label(theme::section("Balance"));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for option in [
+                        backend::FundingPool::Transparent,
+                        backend::FundingPool::Shielded,
+                    ] {
+                        let atoms = balance.as_ref().map(|balance| match option {
+                            backend::FundingPool::Transparent => balance.transparent,
+                            backend::FundingPool::Shielded => balance.private,
+                        });
+                        let label = atoms.map_or_else(
+                            || option.label().to_owned(),
+                            |atoms| {
+                                format!(
+                                    "{} · {} MONAR",
+                                    option.label(),
+                                    backend::format_monar(atoms)
+                                )
+                            },
+                        );
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                ui.selectable_label(
+                                    chosen == option,
+                                    egui::RichText::new(label).size(16.0),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            chosen = option;
+                        }
+                    }
+                });
+                if let Some(balance) = &balance {
+                    if balance.immature > 0 {
+                        ui.add_space(4.0);
+                        ui.label(theme::caption(&format!(
+                            "{} MONAR from mining is still maturing.",
+                            backend::format_monar(balance.immature)
+                        )));
+                    }
+                } else if !scan_configured {
+                    ui.add_space(4.0);
+                    ui.label(theme::caption(
+                        "Set up a validated chain source to load your balances.",
+                    ));
+                } else if app.inputs_scan_inflight || app.balance_scan_inflight {
+                    ui.add_space(4.0);
+                    ui.label(theme::caption(
+                        "Scanning the validated chain for your balances…",
+                    ));
+                }
+                ui.add_space(6.0);
+                theme::divider(ui);
+                ui.add_space(4.0);
                 if !scan_configured {
+                    ui.label(theme::caption(
+                        "Connect a validated chain source before sending.",
+                    ));
                     if ui
                         .add(theme::button_secondary("Set up chain source"))
                         .clicked()
                     {
                         app.page = Page::Node;
                     }
-                }
-                if let Some(height) = inputs_height {
-                    theme::key_value(ui, "Validated tip", &GuiApp::short(&app.inputs_tip));
-                    theme::key_value(ui, "Height", &height.to_string());
-                    refresh_inputs = ui
-                        .add_enabled(!busy, theme::button_secondary("Update spendable funds"))
-                        .clicked();
-                } else {
+                } else if inputs_height.is_none() {
                     ui.label(theme::caption(
                         if app.inputs_scan_inflight || app.balance_scan_inflight {
-                            "Checking your spendable funds against the validated chain…"
-                        } else if scan_configured {
-                            "Spendable funds are checked automatically when you open Send."
+                            "Updating spendable funds from the validated chain…"
                         } else {
-                            "Set up a chain source in Node before sending."
+                            "Spendable funds update automatically while the node runs."
                         },
                     ));
+                    ui.add_space(4.0);
                 }
+                egui::CollapsingHeader::new("Choose inputs manually")
+                    .default_open(!app.auto_inputs_selection)
+                    .show(ui, |ui| {
+                        if mode == backend::FundingPool::Shielded {
+                            ui.label(theme::caption(
+                                "Only mature, unreserved private notes are listed. Reserved notes belong to a signed transaction.",
+                            ));
+                            ui.add_space(4.0);
+                            if notes.is_empty() {
+                                ui.label(theme::caption(if inputs_height.is_some() {
+                                    "No unspent shielded notes found."
+                                } else {
+                                    "Notes appear here after scanning."
+                                }));
+                            } else {
+                                spendable_rows(ui, "shielded-notes", notes.len(), |ui, range| {
+                                    for index in range {
+                                        let note = &notes[index];
+                                        let mut selected = app.send_notes.contains(&note.nullifier);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add_enabled_ui(!busy && note.selectable(), |ui| {
+                                                if ui.checkbox(&mut selected, "").changed() {
+                                                    if selected {
+                                                        app.send_notes.insert(note.nullifier.clone());
+                                                    } else {
+                                                        app.send_notes.remove(&note.nullifier);
+                                                    }
+                                                    app.auto_inputs_selection = false;
+                                                }
+                                            });
+                                            ui.label(theme::caption(&format!("Note {}", index + 1)));
+                                            ui.label(theme::caption(if note.selectable() {
+                                                "spendable"
+                                            } else {
+                                                "reserved"
+                                            }));
+                                            ui.label(theme::mono(&atom_text(note.atoms)));
+                                        });
+                                    }
+                                });
+                            }
+                        } else {
+                            ui.label(theme::caption(
+                                "Only mature, unreserved outputs are listed. Automatic selection covers the amount and fee with a small set.",
+                            ));
+                            ui.add_space(4.0);
+                            if coins.is_empty() {
+                                ui.label(theme::caption(if inputs_height.is_some() {
+                                    "No unspent transparent outputs found."
+                                } else {
+                                    "Outputs appear here after scanning."
+                                }));
+                            } else {
+                                spendable_rows(ui, "transparent-outputs", coins.len(), |ui, range| {
+                                    for coin in &coins[range] {
+                                        let key = (coin.transaction.clone(), coin.index);
+                                        let mut selected = app.send_coins.contains(&key);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add_enabled_ui(!busy && coin.selectable(), |ui| {
+                                                if ui.checkbox(&mut selected, "").changed() {
+                                                    if selected {
+                                                        app.send_coins.insert(key.clone());
+                                                    } else {
+                                                        app.send_coins.remove(&key);
+                                                    }
+                                                    app.auto_inputs_selection = false;
+                                                }
+                                            });
+                                            ui.label(theme::mono(&GuiApp::short(&coin.transaction)));
+                                            ui.label(theme::caption(&format!("#{}", coin.index)));
+                                            let note = if !coin.mature_next_block {
+                                                "immature"
+                                            } else if coin.reserved {
+                                                "reserved"
+                                            } else {
+                                                "spendable"
+                                            };
+                                            ui.label(theme::caption(note));
+                                            ui.label(theme::mono(&atom_text(coin.atoms)));
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                        if !app.auto_inputs_selection {
+                            ui.add_space(4.0);
+                            if ui
+                                .add(theme::button_secondary("Use automatic selection"))
+                                .clicked()
+                            {
+                                app.auto_inputs_selection = true;
+                                app.select_send_inputs_for_amount();
+                            }
+                        }
+                    });
             });
-
-            if mode == backend::FundingPool::Shielded {
-                section_card(ui, "Funds", |ui| {
-                    ui.label(theme::section("Select private notes"));
-                    ui.label(theme::caption("Select private notes to send. Reserved notes belong to a signed transaction."));
-                    ui.add_space(4.0);
-                    if notes.is_empty() {
-                        ui.label(theme::caption(if inputs_height.is_some() {
-                            "No unspent shielded notes found."
-                        } else {
-                            "Notes appear here after scanning."
-                        }));
-                    } else {
-                        spendable_rows(ui, "shielded-notes", notes.len(), |ui, range| {
-                            for index in range {
-                                let note = &notes[index];
-                                let mut selected = app.send_notes.contains(&note.nullifier);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add_enabled_ui(!busy && note.selectable(), |ui| {
-                                        if ui.checkbox(&mut selected, "").changed() {
-                                            if selected {
-                                                app.send_notes.insert(note.nullifier.clone());
-                                            } else {
-                                                app.send_notes.remove(&note.nullifier);
-                                            }
-                                            app.auto_inputs_selection = false;
-                                        }
-                                    });
-                                    ui.label(theme::caption(&format!("Note {}", index + 1)));
-                                    ui.label(theme::caption(if note.selectable() {
-                                        "spendable"
-                                    } else {
-                                        "reserved"
-                                    }));
-                                    ui.label(theme::mono(&atom_text(note.atoms)));
-                                });
-                            }
-                        });
-                    }
-                });
-            } else {
-                section_card(ui, "Funds", |ui| {
-                    ui.label(theme::section("Select transparent outputs"));
-                    ui.label(theme::caption("A small set of mature, unreserved outputs is selected to cover the amount and fee. You can adjust it."));
-                    ui.add_space(4.0);
-                    if coins.is_empty() {
-                        ui.label(theme::caption(if inputs_height.is_some() {
-                            "No unspent transparent outputs found."
-                        } else {
-                            "Outputs appear here after scanning."
-                        }));
-                    } else {
-                        spendable_rows(ui, "transparent-outputs", coins.len(), |ui, range| {
-                            for coin in &coins[range] {
-                                let key = (coin.transaction.clone(), coin.index);
-                                let mut selected = app.send_coins.contains(&key);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add_enabled_ui(!busy && coin.selectable(), |ui| {
-                                        if ui.checkbox(&mut selected, "").changed() {
-                                            if selected {
-                                                app.send_coins.insert(key.clone());
-                                            } else {
-                                                app.send_coins.remove(&key);
-                                            }
-                                            app.auto_inputs_selection = false;
-                                        }
-                                    });
-                                    ui.label(theme::mono(&GuiApp::short(&coin.transaction)));
-                                    ui.label(theme::caption(&format!("#{}", coin.index)));
-                                    let note = if !coin.mature_next_block {
-                                        "immature"
-                                    } else if coin.reserved {
-                                        "reserved"
-                                    } else {
-                                        "spendable"
-                                    };
-                                    ui.label(theme::caption(note));
-                                    ui.label(theme::mono(&atom_text(coin.atoms)));
-                                });
-                            }
-                        });
-                    }
-                });
-            }
         };
         let mut payment = |app: &mut Self, ui: &mut egui::Ui| {
             let balance_atoms: u64 = match mode {
@@ -766,12 +798,10 @@ impl GuiApp {
                         );
                         let recipient = app.send_address.trim();
                         if recipient.starts_with(transparent) {
-                            ui.label(theme::caption(
-                                "The recipient address and amount are public.",
-                            ));
+                            ui.label(theme::caption("Public recipient and amount."));
                         } else if recipient.starts_with(private) {
                             ui.label(theme::caption(
-                                "Shielding: recipient and amount become private; transparent inputs remain publicly visible.",
+                                "Private recipient: amount and address are shielded; transparent inputs stay public.",
                             ));
                         }
                     }
@@ -782,20 +812,12 @@ impl GuiApp {
                             &format!("{private}… or {transparent}…"),
                         );
                         let recipient = app.send_address.trim();
-                        if recipient.is_empty() {
-                            ui.label(theme::caption(
-                                "A private address keeps the output shielded. A transparent address withdraws funds publicly.",
-                            ));
-                        } else {
+                        if !recipient.is_empty() {
                             match backend::validate_payment_recipient(recipient, app.form_network) {
                                 Ok(()) if recipient.starts_with(private) => {
-                                    ui.label(theme::caption(
-                                        "Private recipient: payment amount is shielded.",
-                                    ))
+                                    ui.label(theme::caption("Shielded recipient."))
                                 }
-                                Ok(()) => ui.label(theme::caption(
-                                    "Transparent recipient: this withdrawal is public.",
-                                )),
+                                Ok(()) => ui.label(theme::caption("Public withdrawal.")),
                                 Err(error) => ui.label(theme::caption(&error.to_string())),
                             };
                         }
@@ -806,7 +828,7 @@ impl GuiApp {
                     columns[0].label(theme::caption("Amount (MONAR)"));
                     amount_changed =
                         theme::field(&mut columns[0], &mut app.send_amount, "0.0").changed();
-                    columns[1].label(theme::caption("Fee (MONAR)"));
+                    columns[1].label(theme::caption("Network fee (MONAR)"));
                     fee_changed =
                         theme::field(&mut columns[1], &mut app.send_fee, "0.001").changed();
                 });
@@ -830,7 +852,7 @@ impl GuiApp {
                 ui.add_space(6.0);
                 theme::key_value(
                     ui,
-                    "Selected value",
+                    "Selected inputs",
                     &format!("{} MONAR", backend::format_monar(balance_atoms)),
                 );
                 let ready = match mode {
@@ -907,91 +929,8 @@ impl GuiApp {
             funding(self, ui);
             payment(self, ui);
         }
-
-        let mut estimator = |ui: &mut egui::Ui| {
-            card(ui, |ui| {
-                ui.label(theme::caption(
-                "Historical fee samples from the active validated branch. This is a heuristic, not mempool policy or an inclusion guarantee.",
-            ));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let quarter =
-                        (ui.available_width() - 3.0 * (ui.spacing().item_spacing.x + 10.0)) / 4.0;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(quarter, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            ui.label(theme::caption("Blocks"));
-                            theme::field(ui, &mut self.fee_blocks, "20");
-                        },
-                    );
-                    ui.add_space(10.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(quarter, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            ui.label(theme::caption("Samples"));
-                            theme::field(ui, &mut self.fee_samples, "200");
-                        },
-                    );
-                    ui.add_space(10.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(quarter, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            ui.label(theme::caption("Tx bytes"));
-                            theme::field(ui, &mut self.fee_tx_bytes, "250");
-                        },
-                    );
-                    ui.add_space(10.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(quarter, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            ui.label(theme::caption("Floor (MONAR)"));
-                            theme::field(ui, &mut self.fee_floor, "0");
-                        },
-                    );
-                });
-                ui.add_space(6.0);
-                if ui
-                    .add_enabled(
-                        !busy && scan_configured,
-                        theme::button_secondary("Estimate fee"),
-                    )
-                    .clicked()
-                {
-                    self.estimate_fee();
-                }
-                if let Some(result) = &self.fee_result {
-                    let text = |key: &str| {
-                        result
-                            .get(key)
-                            .map(|value| {
-                                value
-                                    .as_u64()
-                                    .map(|n| n.to_string())
-                                    .or_else(|| value.as_str().map(str::to_owned))
-                                    .or_else(|| value.as_bool().map(|b| b.to_string()))
-                                    .unwrap_or_else(|| value.to_string())
-                            })
-                            .unwrap_or_else(|| "—".into())
-                    };
-                    ui.add_space(6.0);
-                    theme::key_value(ui, "Rate samples", &text("rate_sample_count"));
-                    theme::key_value(ui, "Enough data", &text("enough_data"));
-                    theme::key_value(ui, "Median atoms/KB", &text("median_atoms_per_kb"));
-                    theme::key_value(ui, "P75 atoms/KB", &text("p75_atoms_per_kb"));
-                    theme::key_value(ui, "Suggested atoms", &text("suggested_fee_atoms"));
-                }
-            });
-        };
-        if compact::is_active(ui) {
-            if compact::includes(ui, "Fees") {
-                estimator(ui);
-            }
-        } else {
-            egui::CollapsingHeader::new("Fee estimator").show(ui, estimator);
+        if chosen != self.send_mode {
+            self.set_send_mode(chosen);
         }
 
         if compact::is_active(ui) && compact::includes(ui, "Delivery") && construct.is_none() {
@@ -1076,9 +1015,6 @@ impl GuiApp {
             });
         }
 
-        if refresh_inputs {
-            self.refresh_spendable_outputs();
-        }
         if amount_changed || fee_changed {
             self.auto_inputs_selection = true;
             self.select_send_inputs_for_amount();
@@ -1116,7 +1052,7 @@ impl GuiApp {
                     );
                     theme::key_value(
                         ui,
-                        "Shielded",
+                        "Private",
                         &format!("{} MONAR", backend::format_monar(balance.private)),
                     );
                     ui.label(theme::caption(&format!(
@@ -1365,6 +1301,11 @@ impl GuiApp {
         let busy = self.is_busy();
         let running = self.node_kind == Some(NodeKind::Mine);
         let node_ready = self.state.node.is_some() && !self.node_manifest.trim().is_empty();
+        let wallet_payout = self
+            .addresses
+            .iter()
+            .find(|address| address.kind == "transparent")
+            .map(|address| address.address.clone());
         let mut start = false;
         let mut stop = false;
 
@@ -1454,6 +1395,16 @@ impl GuiApp {
                             Network::Regtest => "rmont1…",
                         };
                         theme::field(ui, &mut self.state.mining_address, prefix);
+                        if let Some(address) = &wallet_payout
+                            && ui
+                                .add_enabled(
+                                    !running,
+                                    theme::button_secondary("Use wallet address"),
+                                )
+                                .clicked()
+                        {
+                            self.state.mining_address = address.clone();
+                        }
                         ui.label(theme::caption("Mining rewards use a transparent address."));
                         ui.add_space(8.0);
                     }
@@ -1551,8 +1502,14 @@ impl GuiApp {
                         ));
                     } else if self.node.is_some() && !running {
                         ui.label(theme::caption(
-                            "Mining runs the node with CPU mining and shares the same chain database, so stop the normal node first.",
+                            "Mining shares the same chain database as the normal node. Stop the node first.",
                         ));
+                        if ui
+                            .add_enabled(!busy, theme::button_danger(ui, "Stop node"))
+                            .clicked()
+                        {
+                            stop = true;
+                        }
                     }
                 })
             };
@@ -1614,6 +1571,20 @@ impl GuiApp {
             let (height, peers) = GuiApp::chain_readout(running, live.as_ref());
             theme::key_value(ui, "Local height", &height);
             theme::key_value(ui, "Connected peers", &peers);
+            if let Some(balance) = &self.balance {
+                ui.add_space(6.0);
+                theme::divider(ui);
+                theme::key_value(
+                    ui,
+                    "Transparent balance",
+                    &format!("{} MONAR", backend::format_monar(balance.transparent)),
+                );
+                theme::key_value(
+                    ui,
+                    "Maturing mining rewards",
+                    &format!("{} MONAR", backend::format_monar(balance.immature)),
+                );
+            }
             if let Some(status) = &self.node_status {
                 ui.add_space(6.0);
                 theme::divider(ui);
@@ -1691,8 +1662,6 @@ impl GuiApp {
                             "Finality warning: a warn-mode pinned block was left behind by a heavier branch. The node is following chainwork; this is local policy, not guaranteed finality.",
                         );
                 }
-                theme::key_value(ui, "Height", &status.height);
-                theme::key_value(ui, "Peers", &status.peers.to_string());
                 if status.pool.is_some() {
                     ui.label(theme::caption("Shares do not represent wallet payouts. Pools must use the Monario pool protocol."));
                 }
@@ -2065,7 +2034,7 @@ impl GuiApp {
                     theme::key_value(
                         ui,
                         "Peer-reported height (unverified)",
-                        &status.peer_height.as_deref().unwrap_or("waiting"),
+                        status.peer_height.as_deref().unwrap_or("waiting"),
                     );
                     theme::key_value(
                         ui,
@@ -2444,8 +2413,8 @@ impl GuiApp {
             });
             if self.show_limitations {
                 for line in [
-                    "Send selects transparent funds and supports transparent or private recipients.",
-                    "Balances reflect the last validated scan of the configured chain.",
+                    "Send selects mature, unreserved funds automatically; manual input selection is optional.",
+                    "Balances reflect the last validated scan and update automatically while the node runs.",
                     "Pool shares are tracked by the pool. Confirm payouts with the pool operator.",
                 ] {
                     ui.label(theme::caption(&format!("• {line}")));

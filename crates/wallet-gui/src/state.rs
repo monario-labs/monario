@@ -633,7 +633,7 @@ fn has_embedded_testnet_bootstrap(profile: &str) -> bool {
     let Some(signing_key) = bundle
         .get("signing_key")
         .and_then(serde_json::Value::as_str)
-        .and_then(|value| decode_hex::<32>(value))
+        .and_then(decode_hex::<32>)
         .and_then(|bytes| ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok())
     else {
         return false;
@@ -649,7 +649,7 @@ fn has_embedded_testnet_bootstrap(profile: &str) -> bool {
         .get("fallback")
         .and_then(|fallback| fallback.get("signature"))
         .and_then(serde_json::Value::as_str)
-        .and_then(|value| decode_hex::<64>(value))
+        .and_then(decode_hex::<64>)
         .map(|bytes| ed25519_dalek::Signature::from_bytes(&bytes))
     else {
         return false;

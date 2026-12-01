@@ -5,7 +5,7 @@ use eframe::egui::{self, Id, Ui};
 pub(crate) fn tabs(page: Page) -> &'static [&'static str] {
     match page {
         Page::Overview => &["Balance", "Receive", "Local node", "Activity"],
-        Page::Send => &["Funds", "Payment", "Fees", "Delivery", "Status"],
+        Page::Send => &["Funds", "Payment", "Delivery", "Status"],
         Page::Receive => &["Balance", "Incoming", "New address", "Addresses", "Notes"],
         Page::Mining => &["Setup", "Start", "Status"],
         Page::Node => &[
