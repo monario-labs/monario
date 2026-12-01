@@ -671,6 +671,7 @@ pub struct GuiApp {
     pub(crate) inputs_height: Option<u64>,
     pub(crate) addresses: Vec<AddressView>,
     pub(crate) receive_filter: ReceiveFilter,
+    pub(crate) receive_search: String,
     pub(crate) pending_request: Option<PathBuf>,
     pub(crate) send_coins: BTreeSet<(String, u32)>,
     pub(crate) send_address: String,
@@ -682,6 +683,7 @@ pub struct GuiApp {
     pub(crate) private_notes: Vec<backend::PrivateNote>,
     pub(crate) send_notes: BTreeSet<String>,
     pub(crate) auto_inputs_selection: bool,
+    pub(crate) send_manual_open: bool,
     pub(crate) inputs_scope: Option<SendScope>,
     pub(crate) construct: Option<ConstructView>,
     /// A send request signs and then immediately hands the exact bytes to the
@@ -792,6 +794,7 @@ impl GuiApp {
             inputs_height: None,
             addresses: Vec::new(),
             receive_filter: ReceiveFilter::All,
+            receive_search: String::new(),
             pending_request: None,
             send_coins: BTreeSet::new(),
             send_address: String::new(),
@@ -803,6 +806,7 @@ impl GuiApp {
             private_notes: Vec::new(),
             send_notes: BTreeSet::new(),
             auto_inputs_selection: true,
+            send_manual_open: false,
             inputs_scope: None,
             construct: None,
             send_auto_submit: false,
@@ -850,6 +854,7 @@ impl GuiApp {
             app.form_network = wallet.network;
             app.form_wallet_id = wallet.wallet_id.clone();
             app.form_revision = wallet.revision.to_string();
+            app.remember_wallet(&wallet);
         } else if !app.state.source.directory.is_empty() {
             app.form_dir = app.state.source.directory.clone();
         }
@@ -1041,6 +1046,7 @@ impl GuiApp {
             self.send_coins.clear();
             self.send_notes.clear();
             self.auto_inputs_selection = true;
+            self.send_manual_open = false;
             self.select_send_inputs_for_amount();
         }
     }
@@ -1682,6 +1688,7 @@ impl GuiApp {
         self.send_coins.clear();
         self.send_notes.clear();
         self.auto_inputs_selection = true;
+        self.send_manual_open = false;
         self.send_amount.clear();
         self.refresh_spendable_outputs();
     }
@@ -2555,6 +2562,16 @@ impl GuiApp {
         }
     }
 
+    fn remember_wallet(&mut self, wallet: &WalletRef) {
+        self.state.recent_wallets.retain(|saved| {
+            saved.wallet_id != wallet.wallet_id
+                || saved.directory != wallet.directory
+                || saved.name != wallet.name
+        });
+        self.state.recent_wallets.insert(0, wallet.clone());
+        self.state.recent_wallets.truncate(12);
+    }
+
     fn select_wallet(&mut self, wallet: WalletRef) {
         if !self.state.wallet.as_ref().is_some_and(|current| {
             current.wallet_id == wallet.wallet_id
@@ -2566,6 +2583,7 @@ impl GuiApp {
             self.queued_address = None;
             self.clear_send_inventory();
             self.addresses.clear();
+            self.receive_search.clear();
             self.construct = None;
             self.send_auto_submit = false;
             self.send_submitted = false;
@@ -2579,7 +2597,8 @@ impl GuiApp {
         self.form_revision = wallet.revision.to_string();
         self.open_mode = OpenMode::Open;
         self.choosing_wallet = false;
-        self.state.wallet = Some(wallet);
+        self.state.wallet = Some(wallet.clone());
+        self.remember_wallet(&wallet);
     }
 
     fn handle(&mut self, tag: JobTag, value: serde_json::Value) {
@@ -3178,6 +3197,31 @@ impl GuiApp {
         let active = self.form_network;
         let mut selected = active;
         let can_switch = !self.is_busy() && self.node.is_none() && self.stop_rx.is_none();
+        enum WalletMenuAction {
+            Select(WalletRef),
+            Open,
+            Create,
+        }
+        let mut wallet_action = None;
+        let current_wallet = self.state.wallet.clone();
+        let mut wallet_choices = self.state.recent_wallets.clone();
+        if let Some(current) = &current_wallet
+            && !wallet_choices.iter().any(|saved| {
+                saved.wallet_id == current.wallet_id
+                    && saved.directory == current.directory
+                    && saved.name == current.name
+            })
+        {
+            wallet_choices.insert(0, current.clone());
+        }
+        wallet_choices.truncate(12);
+        let current_name = current_wallet.as_ref().map(|wallet| {
+            if compact && wallet.name.chars().count() > 14 {
+                format!("{}…", wallet.name.chars().take(14).collect::<String>())
+            } else {
+                wallet.name.clone()
+            }
+        });
         egui::TopBottomPanel::top("top-bar")
             .show_separator_line(false)
             .frame(
@@ -3238,6 +3282,34 @@ impl GuiApp {
                         };
                         theme::active_pill(ui, label);
                     }
+                    if let Some(name) = &current_name {
+                        ui.menu_button(name, |ui| {
+                            ui.label(theme::caption("Wallets on this device"));
+                            for wallet in &wallet_choices {
+                                let selected = current_wallet.as_ref().is_some_and(|current| {
+                                    current.wallet_id == wallet.wallet_id
+                                        && current.directory == wallet.directory
+                                        && current.name == wallet.name
+                                });
+                                let label = format!("{} · {}", wallet.name, wallet.network.label());
+                                if ui.selectable_label(selected, label).clicked() {
+                                    wallet_action = Some(WalletMenuAction::Select(wallet.clone()));
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Open another wallet…").clicked() {
+                                wallet_action = Some(WalletMenuAction::Open);
+                                ui.close_menu();
+                            }
+                            if ui.button("Create a new wallet…").clicked() {
+                                wallet_action = Some(WalletMenuAction::Create);
+                                ui.close_menu();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Switch, open or create wallets");
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.unlocked && ui.add(theme::button_secondary("Lock")).clicked() {
                             self.lock();
@@ -3245,6 +3317,35 @@ impl GuiApp {
                     });
                 });
             });
+        if let Some(action) = wallet_action {
+            match action {
+                WalletMenuAction::Select(wallet) => {
+                    let same = self.state.wallet.as_ref().is_some_and(|current| {
+                        current.wallet_id == wallet.wallet_id
+                            && current.directory == wallet.directory
+                            && current.name == wallet.name
+                    });
+                    if !same {
+                        self.select_wallet(wallet);
+                        self.lock();
+                        self.persist();
+                        self.info("Wallet selected. Unlock it to continue.");
+                    }
+                }
+                WalletMenuAction::Open => {
+                    self.set_onboarding_mode(OpenMode::Open);
+                    self.choosing_wallet = true;
+                    self.unlocked = false;
+                    self.page = Page::Overview;
+                }
+                WalletMenuAction::Create => {
+                    self.set_onboarding_mode(OpenMode::Create);
+                    self.choosing_wallet = true;
+                    self.unlocked = false;
+                    self.page = Page::Overview;
+                }
+            }
+        }
         if can_switch && selected != active {
             match self.state.switch_network(selected) {
                 Ok(next) => *self = Self::from_state(next),
@@ -4448,6 +4549,54 @@ mod tests {
     }
 
     #[test]
+    fn receive_address_labels_are_searchable() {
+        let receive = labels(|app, ui| {
+            app.unlocked = true;
+            app.addresses = vec![
+                AddressView {
+                    address: "testmont1labeled".into(),
+                    kind: "transparent",
+                    index: "4".into(),
+                },
+                AddressView {
+                    address: "testmont1other".into(),
+                    kind: "transparent",
+                    index: "3".into(),
+                },
+            ];
+            app.state
+                .address_labels
+                .insert("testmont1labeled".into(), "Savings".into());
+            app.receive_search = "savings".into();
+            app.receive(ui);
+        });
+        assert!(receive.iter().any(|label| label == "Savings"));
+        assert!(!receive.iter().any(|label| label == "testmont1other"));
+        assert!(
+            receive
+                .iter()
+                .any(|label| label == "Address derivation and recovery")
+        );
+    }
+
+    #[test]
+    fn switching_wallets_keeps_a_recent_non_secret_selector_list() {
+        let mut app = GuiApp::from_state(PersistedState::default());
+        let first = test_wallet();
+        let mut second = first.clone();
+        second.name = "savings".into();
+        second.wallet_id = "cd".repeat(16);
+        app.select_wallet(first.clone());
+        app.select_wallet(second.clone());
+        assert_eq!(app.state.recent_wallets.len(), 2);
+        assert_eq!(app.state.recent_wallets[0].name, "savings");
+        assert_eq!(app.state.recent_wallets[1].name, "primary");
+        app.select_wallet(first);
+        assert_eq!(app.state.recent_wallets.len(), 2);
+        assert_eq!(app.state.recent_wallets[0].name, "primary");
+    }
+
+    #[test]
     fn send_action_retries_the_handoff_without_signing_again() {
         let mut app = GuiApp::from_state(PersistedState::default());
         assert_eq!(app.send_label(), "Send payment");
@@ -4782,6 +4931,30 @@ mod tests {
         ];
         app.select_send_inputs_for_amount();
         assert_eq!(app.send_coins, BTreeSet::from([("11".repeat(32), 0)]));
+    }
+
+    #[test]
+    fn automatic_selection_can_cover_large_payments_across_more_than_512_outputs() {
+        let mut app = GuiApp::from_state(PersistedState::default());
+        app.send_amount = "7000".into();
+        app.send_fee = "0.001".into();
+        app.coins = (0..1024)
+            .map(|index| Coin {
+                transaction: format!("{index:064x}"),
+                index: 0,
+                atoms: 800_000_000,
+                mature_next_block: true,
+                reserved: false,
+            })
+            .collect();
+        app.select_send_inputs_for_amount();
+        let selected: u64 = app
+            .selected_coins(&app.coins, &app.send_coins)
+            .iter()
+            .map(|coin| coin.atoms)
+            .sum();
+        assert!(selected >= 700_000_000_000 + 100_000);
+        assert!(app.send_coins.len() > 512);
     }
 
     #[test]

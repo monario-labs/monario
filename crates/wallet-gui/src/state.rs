@@ -5,6 +5,7 @@
 //! private regular files under directories the CLI already trusts.
 use crate::backend::{ChainSource, Network, NodeRef, PoolMode, WalletRef};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -46,6 +47,12 @@ pub struct PersistedState {
     pub version: u32,
     pub appearance: Appearance,
     pub wallet: Option<WalletRef>,
+    /// Non-secret selectors for wallets opened on this machine.
+    #[serde(default)]
+    pub recent_wallets: Vec<WalletRef>,
+    /// User labels for issued receive addresses, keyed by full address.
+    #[serde(default)]
+    pub address_labels: BTreeMap<String, String>,
     pub node: Option<NodeRef>,
     /// Start the ordinary node runtime after wallet unlock when configuration is ready.
     pub node_auto_start: bool,
@@ -80,6 +87,8 @@ impl Default for PersistedState {
             version: CONFIG_VERSION,
             appearance: Appearance::default(),
             wallet: None,
+            recent_wallets: Vec::new(),
+            address_labels: BTreeMap::new(),
             node: None,
             node_auto_start: true,
             source: ChainSource::default(),
@@ -243,6 +252,22 @@ fn sanitize(state: &mut PersistedState) {
     }
     if state.stop_file.len() > 64 {
         state.stop_file = "gui.stop".into();
+    }
+    state.recent_wallets.retain(|wallet| {
+        !wallet.directory.is_empty()
+            && wallet.directory.len() <= 4096
+            && wallet.name.len() <= 64
+            && crate::backend::validate_hex(&wallet.wallet_id, 16, "wallet id").is_ok()
+    });
+    state.recent_wallets.truncate(12);
+    state
+        .address_labels
+        .retain(|address, label| !address.is_empty() && address.len() <= 160 && label.len() <= 64);
+    while state.address_labels.len() > 200 {
+        let Some(oldest) = state.address_labels.keys().next().cloned() else {
+            break;
+        };
+        state.address_labels.remove(&oldest);
     }
 }
 

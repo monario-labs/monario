@@ -38,8 +38,8 @@ No shell is used. A missing helper is a visible error; the GUI does not guess.
 | Screen | Purpose |
 | --- | --- |
 | Overview | Confirmed transparent/private balance, validated tip, latest receive address, node status, recent activity. |
-| Send | Show the confirmed transparent and private pool balances, automatically select mature unreserved inputs (manual override is optional), build a `version:1` request, sign it and hand the exact bytes to the pinned inbox in one Send action, inspect delivery/chain state, and export signed bytes. A failed hand-off retries the same signed transaction; it never signs a second one. |
-| Receive | Generate transparent/private addresses at the top, review validated transparent/private balances, filter confirmed unspent incoming receipts by type with newest-first paging, and list already-issued addresses. No seed or private key is exported. |
+| Send | Show the confirmed transparent and private pool balances, automatically select mature unreserved inputs up to 2048 transparent inputs (manual override is optional), build a `version:1` request, sign it and hand the exact bytes to the pinned inbox in one Send action, inspect delivery/chain state, and export signed bytes. A failed hand-off retries the same signed transaction; it never signs a second one. |
+| Receive | Generate transparent/private addresses at the top, review validated transparent/private balances, filter confirmed unspent incoming receipts by type with newest-first paging, label and search issued addresses, export/import labels, and read the derivation/recovery explanation. No seed or private key is exported. |
 | Mining | RandomX mining over a validated chain, with a hardware-bounded worker count, shared 256 MiB cache, solo and custom-pool modes, and live status. |
 | Node | Create/verify a local node identity, validate and write an explicit pinned peers manifest, create a pinned submission inbox, start the runtime, stop it cleanly, inspect the live snapshot, review untrusted discovery candidates, pull validated pages from an explicitly configured remote scan endpoint and inspect the stderr tail. |
 | Settings | Appearance (System/Light/Dark), active wallet selector, password rotation, encrypted backup, bounded account discovery, helper resolution, honest limitations. |
@@ -53,7 +53,15 @@ verification.
 Account discovery runs the offline `monario-wallet discover` gap-limit scan with an
 explicit gap, start and maximum window. The GUI shows the final window, saturation,
 observed transparent indices and confirmed balances, and labels the observation as
-a lower bound. It issues no address and writes no cache.
+a lower bound.
+
+The top-bar wallet menu keeps up to 12 recent public wallet selectors on this
+machine. It can switch to a saved wallet, open another wallet file, or start a new
+wallet; switching always returns to the lock screen so the password is required
+again. Receive labels are keyed by the full receiving address and stored in the
+app profile, not in the wallet file. Export labels before moving to another
+computer and import them there. The encrypted wallet backup and recovery receipt
+restore the wallet store's issued addresses, derivation indices and balances. It issues no address and writes no cache.
 
 After unlock, the Receive screen runs the read-only `monario-wallet addresses`
 listing asynchronously. It shows the newest 20 already-issued receive addresses

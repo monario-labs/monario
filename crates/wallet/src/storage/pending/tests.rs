@@ -31,8 +31,9 @@ fn reservations_conflict_bind_backup_recovery_and_cancellation() {
             100,
             vec![
                 input(),
-                Input::Private {
-                    nullifier: [32; 32],
+                Input::Transparent {
+                    transaction: [33; 32],
+                    index: 8,
                 },
             ],
         )

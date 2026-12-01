@@ -1,5 +1,22 @@
 # Changelog
 
+## Wallet switching, address labels, and large sends
+
+- The top bar now shows the active wallet name again with a menu of recently
+  opened wallets plus **Open another wallet…** and **Create a new wallet…**.
+  Only public selectors are saved; passwords are never stored there.
+- Address labels can be edited, searched by label/address/type/index, and
+  exported or imported as a small JSON file so they survive a move to another
+  computer. Receive explains derivation indices and what the encrypted wallet
+  backup restores.
+- Raised the transparent-input policy from 512 to 2048. Payments above 512
+  inputs, including a 7,000 MONAR send from 817 rewards, now select successfully
+  instead of reporting insufficient selected funds.
+- Manual input selection is now a full-width list below the payment form with a
+  360 px scroll area and selected-input count.
+- Overview now calls the reservation counter **Signed transaction records** and
+  explains that it is retry/status metadata, not a second locked balance.
+
 ## Receive, tools, and appearance cleanup
 
 - The top bar no longer shows the wallet name or an appearance picker. Appearance

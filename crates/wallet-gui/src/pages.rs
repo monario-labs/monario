@@ -278,6 +278,121 @@ fn save_receipt(ui: &mut egui::Ui, receipt: &str, file_name: &str) -> Option<Res
         .map(|path| crate::onboarding_files::save_receipt(&path, receipt))
 }
 
+const MAX_LABEL_FILE_BYTES: u64 = 256 * 1024;
+
+fn encode_labels(labels: &std::collections::BTreeMap<String, String>) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1,
+        "labels": labels,
+    }))
+    .map_err(|_| "cannot encode address labels".to_string())
+}
+
+fn decode_labels(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    if bytes.len() as u64 > MAX_LABEL_FILE_BYTES {
+        return Err("address labels file is too large".into());
+    }
+    let document: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "address labels file is not valid JSON")?;
+    if document.get("version").and_then(|v| v.as_u64()) != Some(1) {
+        return Err("address labels file has an unsupported version".into());
+    }
+    let entries = document
+        .get("labels")
+        .and_then(|v| v.as_object())
+        .ok_or("address labels file has no labels object")?;
+    let mut labels = std::collections::BTreeMap::new();
+    for (address, label) in entries {
+        let Some(label) = label.as_str() else {
+            return Err("address labels must be strings".into());
+        };
+        if address.is_empty() || address.len() > 160 || label.len() > 64 {
+            return Err("address labels exceed the supported bounds".into());
+        }
+        labels.insert(address.clone(), label.to_owned());
+        if labels.len() > 200 {
+            return Err("address labels file has too many entries".into());
+        }
+    }
+    Ok(labels)
+}
+
+fn export_labels(app: &mut GuiApp) {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export Monario address labels")
+        .set_file_name("monario-address-labels.json")
+        .add_filter("JSON", &["json"])
+        .save_file()
+    else {
+        return;
+    };
+    let bytes = match encode_labels(&app.state.address_labels) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            app.error(error);
+            return;
+        }
+    };
+    match std::fs::write(&path, bytes) {
+        Ok(()) => app.success("Address labels exported."),
+        Err(error) => app.error(format!("cannot write address labels: {error}")),
+    }
+}
+
+fn import_labels(app: &mut GuiApp) {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Import Monario address labels")
+        .add_filter("JSON", &["json"])
+        .pick_file()
+    else {
+        return;
+    };
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            app.error(format!("cannot inspect address labels: {error}"));
+            return;
+        }
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        app.error("address labels must be a regular file");
+        return;
+    }
+    if metadata.len() > MAX_LABEL_FILE_BYTES {
+        app.error("address labels file is too large");
+        return;
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            app.error(format!("cannot read address labels: {error}"));
+            return;
+        }
+    };
+    let imported = match decode_labels(&bytes) {
+        Ok(labels) => labels,
+        Err(error) => {
+            app.error(error);
+            return;
+        }
+    };
+    for (address, label) in imported {
+        if label.trim().is_empty() {
+            app.state.address_labels.remove(&address);
+        } else {
+            app.state.address_labels.insert(address, label);
+        }
+    }
+    while app.state.address_labels.len() > 200 {
+        let Some(oldest) = app.state.address_labels.keys().next().cloned() else {
+            break;
+        };
+        app.state.address_labels.remove(&oldest);
+    }
+    app.persist();
+    app.success("Address labels imported.");
+}
+
 fn password_entry(app: &mut GuiApp, ui: &mut egui::Ui, hint: &str) {
     if app.reveal {
         theme::field(ui, &mut app.password, hint);
@@ -328,9 +443,13 @@ fn spendable_rows(
         let range = compact::list(ui, id, len, 3);
         render(ui, range);
     } else {
-        egui::ScrollArea::vertical()
-            .max_height(190.0)
-            .show(ui, |ui| render(ui, 0..len));
+        let row_height = (ui.spacing().interact_size.y + ui.spacing().item_spacing.y).max(24.0);
+        egui::ScrollArea::vertical().max_height(360.0).show_rows(
+            ui,
+            row_height,
+            len,
+            |ui, range| render(ui, range),
+        );
     }
 }
 
@@ -388,7 +507,14 @@ impl GuiApp {
                     ));
                 }
                 if balance.pending > 0 {
-                    theme::key_value(ui, "Pending reservations", &balance.pending.to_string());
+                    theme::key_value(
+                        ui,
+                        "Signed transaction records",
+                        &balance.pending.to_string(),
+                    );
+                    ui.label(theme::caption(
+                        "Retained signed-transaction records for retry and status. They do not lock spendable funds; unconfirmed inputs are already excluded from the balance.",
+                    ));
                 }
                 ui.label(theme::caption(&format!(
                     "Validated at block {} · {}",
@@ -666,103 +792,123 @@ impl GuiApp {
                     ));
                     ui.add_space(4.0);
                 }
-                egui::CollapsingHeader::new("Choose inputs manually")
-                    .default_open(!app.auto_inputs_selection)
-                    .show(ui, |ui| {
-                        if mode == backend::FundingPool::Shielded {
-                            ui.label(theme::caption(
-                                "Only mature, unreserved private notes are listed. Reserved notes belong to a signed transaction.",
-                            ));
-                            ui.add_space(4.0);
-                            if notes.is_empty() {
-                                ui.label(theme::caption(if inputs_height.is_some() {
-                                    "No unspent shielded notes found."
-                                } else {
-                                    "Notes appear here after scanning."
-                                }));
-                            } else {
-                                spendable_rows(ui, "shielded-notes", notes.len(), |ui, range| {
-                                    for index in range {
-                                        let note = &notes[index];
-                                        let mut selected = app.send_notes.contains(&note.nullifier);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.add_enabled_ui(!busy && note.selectable(), |ui| {
-                                                if ui.checkbox(&mut selected, "").changed() {
-                                                    if selected {
-                                                        app.send_notes.insert(note.nullifier.clone());
-                                                    } else {
-                                                        app.send_notes.remove(&note.nullifier);
-                                                    }
-                                                    app.auto_inputs_selection = false;
-                                                }
-                                            });
-                                            ui.label(theme::caption(&format!("Note {}", index + 1)));
-                                            ui.label(theme::caption(if note.selectable() {
-                                                "spendable"
-                                            } else {
-                                                "reserved"
-                                            }));
-                                            ui.label(theme::mono(&atom_text(note.atoms)));
-                                        });
-                                    }
-                                });
-                            }
-                        } else {
-                            ui.label(theme::caption(
-                                "Only mature, unreserved outputs are listed. Automatic selection covers the amount and fee with a small set.",
-                            ));
-                            ui.add_space(4.0);
-                            if coins.is_empty() {
-                                ui.label(theme::caption(if inputs_height.is_some() {
-                                    "No unspent transparent outputs found."
-                                } else {
-                                    "Outputs appear here after scanning."
-                                }));
-                            } else {
-                                spendable_rows(ui, "transparent-outputs", coins.len(), |ui, range| {
-                                    for coin in &coins[range] {
-                                        let key = (coin.transaction.clone(), coin.index);
-                                        let mut selected = app.send_coins.contains(&key);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.add_enabled_ui(!busy && coin.selectable(), |ui| {
-                                                if ui.checkbox(&mut selected, "").changed() {
-                                                    if selected {
-                                                        app.send_coins.insert(key.clone());
-                                                    } else {
-                                                        app.send_coins.remove(&key);
-                                                    }
-                                                    app.auto_inputs_selection = false;
-                                                }
-                                            });
-                                            ui.label(theme::mono(&GuiApp::short(&coin.transaction)));
-                                            ui.label(theme::caption(&format!("#{}", coin.index)));
-                                            let note = if !coin.mature_next_block {
-                                                "immature"
-                                            } else if coin.reserved {
-                                                "reserved"
-                                            } else {
-                                                "spendable"
-                                            };
-                                            ui.label(theme::caption(note));
-                                            ui.label(theme::mono(&atom_text(coin.atoms)));
-                                        });
-                                    }
-                                });
-                            }
-                        }
-                        if !app.auto_inputs_selection {
-                            ui.add_space(4.0);
-                            if ui
-                                .add(theme::button_secondary("Use automatic selection"))
-                                .clicked()
-                            {
-                                app.auto_inputs_selection = true;
-                                app.select_send_inputs_for_amount();
-                            }
-                        }
-                    });
+                ui.add(egui::Checkbox::new(
+                    &mut app.send_manual_open,
+                    "Choose inputs manually",
+                ));
+                ui.label(theme::caption(if app.send_manual_open {
+                    "The full input list is shown below the payment form."
+                } else {
+                    "Automatic selection uses the smallest set that covers the amount and fee."
+                }));
+                if !app.send_manual_open && !app.auto_inputs_selection {
+                    app.auto_inputs_selection = true;
+                    app.select_send_inputs_for_amount();
+                }
             });
         };
+        let manual = |app: &mut Self, ui: &mut egui::Ui| {
+            if !app.send_manual_open {
+                return;
+            }
+            section_card(ui, "Funds", |ui| {
+                ui.label(theme::section("MANUAL INPUT SELECTION"));
+                let selected_count = match mode {
+                    backend::FundingPool::Transparent => app.send_coins.len(),
+                    backend::FundingPool::Shielded => app.send_notes.len(),
+                };
+                ui.label(theme::caption(&format!(
+                    "Selected {selected_count} input{}. Mature, unreserved inputs only.",
+                    if selected_count == 1 { "" } else { "s" }
+                )));
+                ui.add_space(4.0);
+                if mode == backend::FundingPool::Shielded {
+                    if notes.is_empty() {
+                        ui.label(theme::caption(if inputs_height.is_some() {
+                            "No unspent shielded notes found."
+                        } else {
+                            "Notes appear here after scanning."
+                        }));
+                    } else {
+                        spendable_rows(ui, "shielded-notes", notes.len(), |ui, range| {
+                            for index in range {
+                                let note = &notes[index];
+                                let mut selected = app.send_notes.contains(&note.nullifier);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_enabled_ui(!busy && note.selectable(), |ui| {
+                                        if ui.checkbox(&mut selected, "").changed() {
+                                            if selected {
+                                                app.send_notes.insert(note.nullifier.clone());
+                                            } else {
+                                                app.send_notes.remove(&note.nullifier);
+                                            }
+                                            app.auto_inputs_selection = false;
+                                        }
+                                    });
+                                    ui.label(theme::caption(&format!("Note {}", index + 1)));
+                                    ui.label(theme::caption(if note.selectable() {
+                                        "spendable"
+                                    } else {
+                                        "reserved"
+                                    }));
+                                    ui.label(theme::mono(&atom_text(note.atoms)));
+                                });
+                            }
+                        });
+                    }
+                } else if coins.is_empty() {
+                    ui.label(theme::caption(if inputs_height.is_some() {
+                        "No unspent transparent outputs found."
+                    } else {
+                        "Outputs appear here after scanning."
+                    }));
+                } else {
+                    ui.label(theme::caption(&format!(
+                        "{} spendable outputs. Scroll the list or use the amount fields to auto-select.",
+                        coins.len()
+                    )));
+                    spendable_rows(ui, "transparent-outputs", coins.len(), |ui, range| {
+                        for coin in &coins[range] {
+                            let key = (coin.transaction.clone(), coin.index);
+                            let mut selected = app.send_coins.contains(&key);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(!busy && coin.selectable(), |ui| {
+                                    if ui.checkbox(&mut selected, "").changed() {
+                                        if selected {
+                                            app.send_coins.insert(key.clone());
+                                        } else {
+                                            app.send_coins.remove(&key);
+                                        }
+                                        app.auto_inputs_selection = false;
+                                    }
+                                });
+                                ui.label(theme::mono(&GuiApp::short(&coin.transaction)));
+                                ui.label(theme::caption(&format!("#{}", coin.index)));
+                                let note = if !coin.mature_next_block {
+                                    "immature"
+                                } else if coin.reserved {
+                                    "reserved"
+                                } else {
+                                    "spendable"
+                                };
+                                ui.label(theme::caption(note));
+                                ui.label(theme::mono(&atom_text(coin.atoms)));
+                            });
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                if !app.auto_inputs_selection
+                    && ui
+                        .add(theme::button_secondary("Use automatic selection"))
+                        .clicked()
+                {
+                    app.auto_inputs_selection = true;
+                    app.select_send_inputs_for_amount();
+                }
+            });
+        };
+
         let mut payment = |app: &mut Self, ui: &mut egui::Ui| {
             let balance_atoms: u64 = match mode {
                 backend::FundingPool::Transparent => app
@@ -851,6 +997,16 @@ impl GuiApp {
                 );
                 let ready = match mode {
                     backend::FundingPool::Transparent => {
+                        let spendable_total: u64 = coins
+                            .iter()
+                            .filter(|coin| coin.selectable())
+                            .map(|coin| coin.atoms)
+                            .sum();
+                        theme::key_value(
+                            ui,
+                            "Mature transparent",
+                            &format!("{} MONAR", backend::format_monar(spendable_total)),
+                        );
                         let required =
                             backend::parse_monar(&app.send_amount)
                                 .ok()
@@ -861,9 +1017,24 @@ impl GuiApp {
                                 });
                         let enough = required.is_some_and(|required| balance_atoms >= required);
                         if !enough && !app.send_amount.trim().is_empty() {
-                            ui.label(theme::caption(
-                                "The selected funds do not cover the amount and fee.",
-                            ));
+                            if required.is_some_and(|required| required > spendable_total) {
+                                let maturing = balance.as_ref().map_or(0, |b| b.immature);
+                                ui.label(theme::caption(&format!(
+                                    "Not enough mature transparent funds. {} MONAR is spendable and {} MONAR is still maturing.",
+                                    backend::format_monar(spendable_total),
+                                    backend::format_monar(maturing)
+                                )));
+                            } else if app.send_coins.len() >= monario_wallet::MAX_TRANSPARENT_INPUTS
+                            {
+                                ui.label(theme::caption(&format!(
+                                    "This payment needs more than {} inputs. Consolidate outputs or lower the amount.",
+                                    monario_wallet::MAX_TRANSPARENT_INPUTS
+                                )));
+                            } else {
+                                ui.label(theme::caption(
+                                    "The selected funds do not cover the amount and fee.",
+                                ));
+                            }
                         }
                         enough
                     }
@@ -923,6 +1094,7 @@ impl GuiApp {
             funding(self, ui);
             payment(self, ui);
         }
+        manual(self, ui);
         if chosen != self.send_mode {
             self.set_send_mode(chosen);
         }
@@ -1220,34 +1392,108 @@ impl GuiApp {
                 });
             } else {
                 ui.label(theme::caption(
-                    "Newest issued addresses recorded by this wallet (up to 20 per address type). Older issued addresses are not listed.",
+                    "Search by label, address, type or index. Labels are stored in this wallet app profile.",
                 ));
-                let range = compact::list(
-                    ui,
-                    "receive-addresses",
-                    addresses.len(),
-                    if compact::is_active(ui) { 1 } else { 6 },
-                );
-                for address in &addresses[range] {
-                    card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(theme::section(address.kind.to_uppercase().as_str()));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.add(theme::button_secondary("Copy address")).clicked() {
-                                        copy = Some(address.address.clone());
-                                    }
-                                },
-                            );
+                theme::field(ui, &mut self.receive_search, "Search addresses");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(theme::button_secondary("Export labels")).clicked() {
+                        export_labels(self);
+                    }
+                    if ui.add(theme::button_secondary("Import labels")).clicked() {
+                        import_labels(self);
+                    }
+                });
+                ui.add_space(4.0);
+                let query = self.receive_search.trim().to_lowercase();
+                let filtered: Vec<_> = addresses
+                    .iter()
+                    .filter(|address| {
+                        if query.is_empty() {
+                            return true;
+                        }
+                        let label = self
+                            .state
+                            .address_labels
+                            .get(&address.address)
+                            .map_or("", String::as_str)
+                            .to_lowercase();
+                        address.address.to_lowercase().contains(&query)
+                            || address.kind.contains(&query)
+                            || address.index == query
+                            || label.contains(&query)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    ui.label(theme::caption("No address matches this search."));
+                } else {
+                    let range = compact::list(
+                        ui,
+                        "receive-addresses",
+                        filtered.len(),
+                        if compact::is_active(ui) { 1 } else { 6 },
+                    );
+                    for address in &filtered[range] {
+                        card(ui, |ui| {
+                            let label = self
+                                .state
+                                .address_labels
+                                .get(&address.address)
+                                .cloned()
+                                .unwrap_or_default();
+                            let title = if label.trim().is_empty() {
+                                address.kind.to_uppercase()
+                            } else {
+                                label.clone()
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(theme::section(title.as_str()));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(theme::button_secondary("Copy address")).clicked()
+                                        {
+                                            copy = Some(address.address.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.label(theme::caption(if address.kind == "private" {
+                                "Private address"
+                            } else {
+                                "Transparent address"
+                            }));
+                            ui.add(egui::Label::new(theme::mono(&address.address)).wrap());
+                            ui.label(theme::caption(&format!(
+                                "Address index {} · same wallet, fresh receiving key",
+                                address.index
+                            )));
+                            ui.add_space(4.0);
+                            let mut edited = label;
+                            if theme::field(ui, &mut edited, "Label (optional)").changed() {
+                                if edited.trim().is_empty() {
+                                    self.state.address_labels.remove(&address.address);
+                                } else {
+                                    self.state
+                                        .address_labels
+                                        .insert(address.address.clone(), edited);
+                                }
+                                self.persist();
+                            }
                         });
-                        ui.add(egui::Label::new(theme::mono(&address.address)).wrap());
-                        ui.label(theme::caption(&format!(
-                            "Derivation index {}",
-                            address.index
-                        )));
-                    });
+                    }
                 }
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new("Address derivation and recovery").show(ui, |ui| {
+                    ui.label(theme::caption(
+                        "Each new address advances this wallet's derivation index. Several indices are normal: they are different receiving keys for the same wallet and account, not separate wallets.",
+                    ));
+                    ui.label(theme::caption(
+                        "The encrypted wallet backup and recovery receipt restore the wallet store, including issued addresses, indices and balances. If that metadata is lost, only addresses that received funds can be rediscovered from chain data; unused issued addresses leave no trace.",
+                    ));
+                    ui.label(theme::caption(
+                        "Labels are local app metadata, not on-chain data. Use Export labels to carry them to another computer.",
+                    ));
+                });
             }
         }
 
@@ -2530,5 +2776,30 @@ fn render_json_summary(ui: &mut egui::Ui, value: &serde_json::Value) {
                 .desired_rows(5)
                 .desired_width(f32::INFINITY),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_labels_roundtrip_through_export_json() {
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("testmont1example".to_owned(), "Savings".to_owned());
+        labels.insert("testmonz1example".to_owned(), "Cold storage".to_owned());
+        let bytes = encode_labels(&labels).unwrap();
+        assert_eq!(decode_labels(&bytes).unwrap(), labels);
+    }
+
+    #[test]
+    fn label_import_is_bounded_and_rejects_wrong_shapes() {
+        assert!(decode_labels(br#"{"version":1,"labels":[]}"#).is_err());
+        let too_long = "x".repeat(65);
+        let document = serde_json::json!({
+            "version": 1,
+            "labels": { "testmont1example": too_long },
+        });
+        assert!(decode_labels(&serde_json::to_vec(&document).unwrap()).is_err());
     }
 }

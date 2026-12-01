@@ -73,7 +73,7 @@ impl Payment {
 pub struct Policy {
     pub max_fee: Amount,
 }
-/// Spending intent. Transparent inputs are bounded to 250, private inputs to 32,
+/// Spending intent. Transparent inputs are bounded to 2048, private inputs to 32,
 /// and transaction outputs to the consensus limit.
 pub struct Request {
     /// Optional canonical zero-valued Monario service output (registration/proof).
