@@ -663,6 +663,9 @@ pub struct GuiApp {
     pub(crate) balance: Option<BalanceView>,
     pub(crate) balance_scan_inflight: bool,
     balance_scan_attempt: Option<(String, Instant)>,
+    /// Wallet and chain source the running balance scan belongs to, so its
+    /// embedded spendable outputs are never applied after a wallet switch.
+    balance_scope: Option<SendScope>,
     pub(crate) inputs_scan_inflight: bool,
     inputs_scan_attempt: Option<(SendScope, Instant)>,
     pub(crate) queued_address: Option<backend::AddressKind>,
@@ -787,6 +790,7 @@ impl GuiApp {
             balance: None,
             balance_scan_inflight: false,
             balance_scan_attempt: None,
+            balance_scope: None,
             inputs_scan_inflight: false,
             inputs_scan_attempt: None,
             queued_address: None,
@@ -1359,6 +1363,7 @@ impl GuiApp {
             }
         };
         let spec = backend::wallet_balance(&wallet, &source, &secret);
+        self.balance_scope = self.send_scope();
         self.last_action = "Scanning validated balance".into();
         self.spawn(tag, spec);
     }
@@ -2496,6 +2501,11 @@ impl GuiApp {
             if balance_job {
                 self.balance_scan_inflight = false;
             }
+            let balance_scope = if balance_job {
+                self.balance_scope.take()
+            } else {
+                None
+            };
             if inputs_job {
                 self.inputs_scan_inflight = false;
                 if result.is_err() {
@@ -2527,7 +2537,7 @@ impl GuiApp {
                 }
                 Err(error) => self.error(error.to_string()),
                 Ok(value) if tag.is_tool() => self.finish_tool(tag, Ok(value)),
-                Ok(value) => self.handle(tag, value),
+                Ok(value) => self.handle(tag, value, balance_scope),
             }
             if cleanup_failed {
                 const NOTE: &str = "A temporary transaction request file could not be removed from the wallet folder. Delete it manually.";
@@ -2605,7 +2615,7 @@ impl GuiApp {
         self.remember_wallet(&wallet);
     }
 
-    fn handle(&mut self, tag: JobTag, value: serde_json::Value) {
+    fn handle(&mut self, tag: JobTag, value: serde_json::Value, balance_scope: Option<SendScope>) {
         if value.get("checkpoint").is_some() || tag == JobTag::PasswordChange {
             self.apply_wallet_checkpoint(&value);
         }
@@ -2757,9 +2767,35 @@ impl GuiApp {
                     self.queued_address = None;
                     return;
                 }
+                let embedded_scope =
+                    balance_scope.filter(|scope| self.send_scope().as_ref() == Some(scope));
                 match BalanceView::parse(&value) {
                     Some(balance) => {
                         self.balance = Some(balance);
+                        if let Some(inputs) = value.get("inputs")
+                            && let Some(scope) = embedded_scope
+                            && let (Some(tip), Some(height)) = (
+                                inputs.get("validated_tip").and_then(|v| v.as_str()).filter(
+                                    |tip| backend::validate_hex(tip, 32, "validated tip").is_ok(),
+                                ),
+                                backend::field_u64(inputs, "height"),
+                            )
+                            && inputs["validation_profile"].as_str()
+                                == Some(self.state.source.profile.trim())
+                            && inputs["account"].as_u64()
+                                == Some(u64::from(self.state.source.account))
+                        {
+                            self.coins = backend::parse_coins(inputs);
+                            if let Ok(notes) = backend::parse_private_notes(inputs) {
+                                self.private_notes = notes;
+                            }
+                            self.inputs_tip = tip.to_owned();
+                            self.inputs_height = Some(height);
+                            self.inputs_scope = Some(scope);
+                            if self.auto_inputs_selection {
+                                self.select_send_inputs_for_amount();
+                            }
+                        }
                         if balance_tag == JobTag::Balance {
                             self.success("Balance updated from the validated chain.");
                         }

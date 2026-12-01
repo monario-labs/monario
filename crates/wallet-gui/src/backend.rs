@@ -1426,7 +1426,9 @@ pub fn wallet_balance(
     source: &ChainSource,
     password: &Zeroizing<String>,
 ) -> Result<CommandSpec, BackendError> {
-    scan_spec("balance", wallet, source, password)
+    let mut spec = scan_spec("balance", wallet, source, password)?;
+    spec.args.push("--with-inputs".into());
+    Ok(spec)
 }
 
 /// Passwordless remote page bootstrap. It fills a local validated chain and does

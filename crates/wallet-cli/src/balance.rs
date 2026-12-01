@@ -30,6 +30,7 @@ pub(super) struct Options {
     blocks: usize,
     pub(super) checkpoint: Option<[u8; 32]>,
     rescan: bool,
+    with_inputs: bool,
 }
 impl Options {
     /// Validated public service status needs a chain, not a wallet scan window.
@@ -54,6 +55,7 @@ impl Options {
             internal: 0,
             blocks: 1,
             rescan: false,
+            with_inputs: false,
         })
     }
     pub(super) fn parse(options: &mut BTreeMap<String, OsString>) -> Result<Self, Error> {
@@ -72,6 +74,7 @@ impl Options {
             .map(|s| hash(&text(Some(s))?))
             .transpose()?;
         let rescan = options.remove("--rescan").is_some();
+        let with_inputs = options.remove("--with-inputs").is_some();
         let external = number(&text(options.remove("--external"))?)?;
         let internal = number(&text(options.remove("--internal"))?)?;
         let blocks = options
@@ -95,6 +98,7 @@ impl Options {
             blocks: blocks as usize,
             checkpoint,
             rescan,
+            with_inputs,
         })
     }
 }
@@ -247,6 +251,8 @@ pub(super) struct BalanceOutput {
     receipt_limit: usize,
     receipt_count: usize,
     receipts: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs: Option<serde_json::Value>,
 }
 fn scan(
     store: &WalletStore,
@@ -258,6 +264,13 @@ fn scan(
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let balance = scanner.balance(source, account).map_err(|_| Error::Scan)?;
     let receipts = receipt_entries(&scanner, source, account, chain.height())?;
+    let inputs = if options.with_inputs {
+        Some(crate::transactions::inputs(
+            store, source, &scanner, account,
+        )?)
+    } else {
+        None
+    };
     Ok(BalanceOutput {
         checkpoint: receipt(
             store.checkpoint().map_err(storage)?,
@@ -286,6 +299,7 @@ fn scan(
         receipt_limit: RECEIPT_LIMIT,
         receipt_count: receipts.len(),
         receipts,
+        inputs,
     })
 }
 

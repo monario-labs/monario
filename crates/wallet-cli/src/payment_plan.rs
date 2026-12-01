@@ -45,7 +45,7 @@ pub(crate) fn prepare(
     bytes: &[u8],
     max_fee: Amount,
 ) -> Result<serde_json::Value, Error> {
-    if bytes.len() > 65_536 {
+    if bytes.len() > MAX_REQUEST_BYTES {
         return Err(Error::Transaction);
     }
     let doc: Document = serde_json::from_slice(bytes).map_err(|_| Error::Transaction)?;

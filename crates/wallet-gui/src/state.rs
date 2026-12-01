@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub const CONFIG_VERSION: u32 = 1;
 const MAX_CONFIG: u64 = 64 * 1024;
-const MAX_REQUEST: usize = 64 * 1024;
+const MAX_REQUEST: usize = 1024 * 1024;
 const MAX_MANIFEST: usize = 6 * 1024;
 const MAX_NODE_MANIFEST: usize = 16 * 1024;
 const TESTNET_BOOTSTRAP: &str = include_str!("../../../launch/bootstrap/testnet.json");

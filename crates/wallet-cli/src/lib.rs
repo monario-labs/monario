@@ -236,10 +236,14 @@ impl Command {
                     | "--health-file"
                     | "--address-index"
                     | "--worker"
+                    | "--with-inputs"
             ) {
                 return Err(Error::Arguments);
             }
-            let value = if matches!(flag, "--password-stdin" | "--rescan" | "--worker") {
+            let value = if matches!(
+                flag,
+                "--password-stdin" | "--rescan" | "--worker" | "--with-inputs"
+            ) {
                 OsString::new()
             } else {
                 i += 1;

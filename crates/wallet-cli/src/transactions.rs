@@ -1,5 +1,6 @@
 //! Explicit offline spending intent and durable signed-transaction export.
 use super::*;
+pub(super) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 #[path = "payment_plan.rs"]
 pub(super) mod plan;
 use monario_chain::{ledger::OutPoint, storage::DurableChain};
@@ -114,7 +115,7 @@ fn request(
     account: u32,
     tip: [u8; 32],
 ) -> Result<(Request, Option<service::Intent>), Error> {
-    if bytes.len() > 65_536 {
+    if bytes.len() > MAX_REQUEST_BYTES {
         return Err(Error::Transaction);
     }
     let doc: Document = serde_json::from_slice(bytes).map_err(|_| Error::Transaction)?;
@@ -363,10 +364,10 @@ pub(super) fn read_request(root: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>
     let mut bytes = Zeroizing::new(Vec::new());
     File::open(path)
         .map_err(|_| Error::Transaction)?
-        .take(65_537)
+        .take(MAX_REQUEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Transaction)?;
-    if bytes.len() > 65_536 {
+    if bytes.len() > MAX_REQUEST_BYTES {
         return Err(Error::Transaction);
     }
     Ok(bytes)

@@ -77,6 +77,7 @@ fn options(source: &DurableChain<V6Verifier>) -> Options {
         blocks: 100,
         checkpoint: None,
         rescan: false,
+        with_inputs: false,
     }
 }
 fn value(store: &WalletStore, source: &DurableChain<V6Verifier>) -> serde_json::Value {

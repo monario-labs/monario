@@ -241,6 +241,32 @@ fn wallet_commands_carry_the_exact_public_selector() {
         assert!(balance.args.iter().any(|arg| arg == expected), "{expected}");
     }
     assert!(!balance.args.iter().any(|arg| arg == "--rescan"));
+    assert!(balance.args.iter().any(|arg| arg == "--with-inputs"));
+}
+
+#[test]
+fn a_full_transparent_spend_fits_the_gui_request_limit() {
+    let funding = (0..MAX_TRANSPARENT_INPUTS)
+        .map(|index| OutPoint {
+            transaction: format!("{index:064x}"),
+            index: u32::try_from(index).unwrap(),
+        })
+        .collect();
+    let request = PaymentRequest {
+        validated_tip: "22".repeat(32),
+        funding,
+        payments: vec![Payment {
+            address: SOLO_TEST.into(),
+            atoms: 10_000 * ATOMS_PER_MONAR,
+        }],
+        fee_atoms: 1_000_000,
+        expiry_height: 1_000,
+        change: AddressKind::Transparent,
+        service: None,
+    };
+    let encoded = request.to_json().unwrap();
+    assert!(encoded.len() > 65_536);
+    assert!(encoded.len() <= 1024 * 1024);
 }
 
 #[test]
