@@ -1245,7 +1245,7 @@ impl GuiApp {
                         &format!("{} MONAR", backend::format_monar(balance.private)),
                     );
                     ui.label(theme::caption(&format!(
-                        "Block {} · updates automatically.",
+                        "Block {} · last validated",
                         balance.height
                     )));
                 } else {

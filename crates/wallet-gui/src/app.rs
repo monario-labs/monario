@@ -1364,6 +1364,8 @@ impl GuiApp {
         if !self.unlocked
             || self.balance_scan_inflight
             || self.busy > 0
+            || self.queued_address.is_some()
+            || (self.page == Page::Receive && self.balance.is_some())
             || self.state.source.validate().is_err()
             || self.send_worker.is_some()
         {
@@ -1386,9 +1388,7 @@ impl GuiApp {
         if self
             .balance_scan_attempt
             .as_ref()
-            .is_some_and(|(previous, at)| {
-                previous == &target && at.elapsed() < Duration::from_secs(30)
-            })
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(60))
         {
             return;
         }
@@ -4574,6 +4574,16 @@ mod tests {
                 .iter()
                 .any(|label| label == "Address derivation and recovery")
         );
+    }
+
+    #[test]
+    fn queued_address_blocks_new_automatic_balance_scans() {
+        let mut app = GuiApp::from_state(PersistedState::default());
+        app.unlocked = true;
+        app.queued_address = Some(backend::AddressKind::Transparent);
+        app.schedule_balance_scan("ab".repeat(32));
+        assert_eq!(app.busy, 0);
+        assert!(app.queued_address.is_some());
     }
 
     #[test]

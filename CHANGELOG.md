@@ -4,6 +4,9 @@
 
 - Removed the reservation counter from Overview entirely. The one-action Send
   flow no longer exposes reservation or inbox concepts in the normal screen.
+- Automatic balance scans are now capped at one per minute instead of one per
+  block. They are skipped while an address request is queued and on the Receive
+  page, so generating an address no longer waits behind a constant scan loop.
 - Shortened helper copy across Overview, Send and Receive; removed repeated
   scan, delivery and maturity explanations while keeping the privacy and
   recovery facts.
