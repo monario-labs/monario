@@ -23,7 +23,10 @@ pub const ATOMS_PER_MONAR: u64 = 100_000_000;
 pub use monario_randomx::MAX_WORKERS;
 pub const MAX_ARG_BYTES: usize = 4096;
 pub const MAX_ARGS: usize = 48;
-pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// A signed transaction can legitimately be a few megabytes of hex JSON when a
+/// payment spends many transparent outputs. Keep the helper bounded, but above
+/// the node's 2 MB raw-transaction ceiling and its JSON encoding.
+pub const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_STATUS_BYTES: u64 = 64 * 1024;
 pub const MAX_READ: u64 = 128 * 1024;
 const MIN_SECRET: usize = 12;
