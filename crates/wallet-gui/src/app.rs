@@ -15,7 +15,11 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, RichText
 use std::{
     collections::{BTreeSet, VecDeque},
     path::PathBuf,
-    sync::mpsc::{self, Receiver},
+    process::{Child, ChildStdin},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -511,6 +515,23 @@ struct Jobs {
     receiver: Receiver<JobResult>,
 }
 
+/// A short-lived Send-page helper. It opens the chain once and warms the
+/// prover, emits the normal inputs inventory, then accepts one construct
+/// request. It is killed on lock, wallet/network change and application exit.
+struct SendWorker {
+    child: Child,
+    stdin: ChildStdin,
+    pending_mode: Arc<Mutex<Option<backend::FundingPool>>>,
+    started: Instant,
+}
+
+impl Drop for SendWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Jobs {
     fn new() -> Self {
         let (sender, receiver) = mpsc::channel();
@@ -539,6 +560,7 @@ pub struct GuiApp {
     pub(crate) state: PersistedState,
     pub(crate) page: Page,
     jobs: Jobs,
+    send_worker: Option<SendWorker>,
     pub(crate) busy: usize,
     pub(crate) last_action: String,
     pub(crate) banner: Option<Banner>,
@@ -668,6 +690,7 @@ impl GuiApp {
         let mut app = Self {
             page: Page::Overview,
             jobs: Jobs::new(),
+            send_worker: None,
             busy: 0,
             last_action: String::new(),
             banner: None,
@@ -912,6 +935,7 @@ impl GuiApp {
         self.construct = None;
         self.send_auto_submit = false;
         self.send_submitted = false;
+        self.stop_send_worker();
         self.clear_send_inventory();
         self.tools_generation = self.tools_generation.wrapping_add(1);
         self.tools.clear_sensitive();
@@ -946,6 +970,7 @@ impl GuiApp {
     /// account it was scanned under no longer matches the form.
     pub(crate) fn reconcile_send_scope(&mut self) {
         if self.inputs_scope.is_some() && self.inputs_scope != self.send_scope() {
+            self.stop_send_worker();
             self.clear_send_inventory();
             self.info("Chain or account settings changed. Scan for spendable outputs again.");
         }
@@ -1275,6 +1300,7 @@ impl GuiApp {
             || self.balance_scan_inflight
             || self.busy > 0
             || self.state.source.validate().is_err()
+            || self.send_worker.is_some()
         {
             return;
         }
@@ -1307,6 +1333,94 @@ impl GuiApp {
         self.balance_scan_inflight = self.busy > before;
     }
 
+    fn start_send_worker(&mut self) -> bool {
+        if self.send_worker.is_some() {
+            return true;
+        }
+        let (wallet, source, secret) = match (self.wallet(), self.source(), self.secret()) {
+            (Ok(wallet), Ok(source), Ok(secret)) => (wallet, source, secret),
+            _ => return false,
+        };
+        let Some(scope) = self.send_scope() else {
+            return false;
+        };
+        let spec = match backend::wallet_inputs_worker(&wallet, &source, &secret) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.error(error.to_string());
+                return false;
+            }
+        };
+        let mut child = match backend::spawn_wallet_worker(&spec) {
+            Ok(child) => child,
+            Err(error) => {
+                self.error(error.to_string());
+                return false;
+            }
+        };
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            return false;
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            return false;
+        };
+        let sender = self.jobs.sender.clone();
+        let pending = Arc::new(Mutex::new(None));
+        let reader_pending = Arc::clone(&pending);
+        let reader_scope = scope.clone();
+        std::thread::spawn(move || {
+            match backend::read_worker_frame(&mut stdout) {
+                Ok(value) => {
+                    if sender
+                        .send((JobTag::Inputs(reader_scope.clone()), Ok(value)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send((JobTag::Inputs(reader_scope), Err(error)));
+                    return;
+                }
+            }
+            match backend::read_worker_frame(&mut stdout) {
+                Ok(value) => {
+                    let mode = reader_pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut pending| pending.take())
+                        .unwrap_or(backend::FundingPool::Transparent);
+                    let _ = sender.send((JobTag::Construct(mode), Ok(value)));
+                }
+                Err(error) => {
+                    if let Some(mode) = reader_pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut pending| pending.take())
+                    {
+                        let _ = sender.send((JobTag::Construct(mode), Err(error)));
+                    }
+                }
+            }
+        });
+        self.send_worker = Some(SendWorker {
+            child,
+            stdin,
+            pending_mode: pending,
+            started: Instant::now(),
+        });
+        self.busy = self.busy.saturating_add(1);
+        self.inputs_scan_inflight = true;
+        self.inputs_scan_attempt = Some((scope, Instant::now()));
+        true
+    }
+
+    fn stop_send_worker(&mut self) {
+        self.send_worker = None;
+    }
+
     pub(crate) fn refresh_spendable_outputs(&mut self) {
         if self.inputs_scan_inflight || self.is_busy() {
             return;
@@ -1320,6 +1434,13 @@ impl GuiApp {
             self.info(
                 "The local scan checkpoint was not reported; this scan uses full chain validation and may be slower.",
             );
+        }
+        self.clear_send_inventory();
+        self.auto_inputs_selection = true;
+        self.stop_send_worker();
+        if self.start_send_worker() {
+            self.last_action = "Opening the chain and preparing fast send".into();
+            return;
         }
         let (wallet, source, secret) = match (self.wallet(), self.source(), self.secret()) {
             (Ok(wallet), Ok(source), Ok(secret)) => (wallet, source, secret),
@@ -1606,7 +1727,38 @@ impl GuiApp {
         self.exported_hex.clear();
         self.last_status = None;
         self.last_action = "Signing and submitting the transaction".into();
-        self.spawn(JobTag::Construct(mode), Ok(spec));
+        if self
+            .send_worker
+            .as_ref()
+            .is_some_and(|worker| worker.started.elapsed() > Duration::from_secs(600))
+        {
+            self.stop_send_worker();
+        }
+        let request = serde_json::json!({
+            "request": name,
+            "max_fee_atoms": max_fee.to_string(),
+        });
+        let worker_sent = if let Some(worker) = self.send_worker.as_mut() {
+            if let Ok(mut pending) = worker.pending_mode.lock() {
+                *pending = Some(mode);
+            }
+            if backend::write_worker_frame(&mut worker.stdin, &request).is_ok() {
+                true
+            } else {
+                if let Ok(mut pending) = worker.pending_mode.lock() {
+                    *pending = None;
+                }
+                false
+            }
+        } else {
+            false
+        };
+        if worker_sent {
+            self.busy = self.busy.saturating_add(1);
+        } else {
+            self.stop_send_worker();
+            self.spawn(JobTag::Construct(mode), Ok(spec));
+        }
     }
 
     pub(crate) fn submit_payment(&mut self) {
@@ -2106,6 +2258,7 @@ impl GuiApp {
     }
 
     pub(crate) fn stop_node(&mut self) {
+        self.stop_send_worker();
         // A runtime that has not emitted a live status is still replaying or
         // activating its local chain and cannot consume the stop file during
         // that work. Bound that startup wait to one second; once live, allow a
@@ -2333,6 +2486,12 @@ impl GuiApp {
             }
             if inputs_job {
                 self.inputs_scan_inflight = false;
+                if result.is_err() {
+                    self.send_worker = None;
+                }
+            }
+            if matches!(tag, JobTag::Construct(_)) {
+                self.send_worker = None;
             }
             let mut cleanup_failed = false;
             if matches!(tag, JobTag::Construct(_))
@@ -2408,6 +2567,7 @@ impl GuiApp {
             self.construct = None;
             self.send_auto_submit = false;
             self.send_submitted = false;
+            self.stop_send_worker();
             self.exported_hex.clear();
             self.last_status = None;
         }
@@ -3598,6 +3758,9 @@ impl GuiApp {
     }
 
     fn render_ui(&mut self, ctx: &egui::Context) {
+        if self.page != Page::Send && !self.is_busy() && self.send_worker.is_some() {
+            self.stop_send_worker();
+        }
         let background = ctx.layer_painter(egui::LayerId::background());
         theme::backdrop(&background, ctx.screen_rect(), ctx.theme());
         let short = ctx.screen_rect().height() < COMPACT_HEIGHT;

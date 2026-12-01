@@ -69,6 +69,15 @@ the authenticated snapshot and read only later blocks. The first start still
 performs full chain validation, and adopting the checkpoint rebuilds the
 wallet-scan cache once because its context changes.
 
+Opening Send also starts a bounded helper process. It opens the chain, restores
+the spendable projection, warms the Orchard proving key and emits the normal
+inputs inventory, then waits for one construct request. While waiting it releases
+the exclusive wallet store, so background wallet scans remain available. Clicking
+Send reopens the store, constructs with the already-open chain and submits; it does
+not pay historical chain replay or key generation again. The helper is killed on
+lock, wallet or network change, node stop, leaving Send, and application exit. A
+helper failure falls back to the normal one-shot construct path.
+
 ## Subprocess contract
 
 Every action builds a bounded argument vector and a bounded stdin payload:

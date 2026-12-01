@@ -801,6 +801,74 @@ pub fn run_json(spec: &CommandSpec) -> Result<serde_json::Value, BackendError> {
     serde_json::from_str(text).map_err(|_| BackendError::NotJson("not a JSON receipt".into()))
 }
 
+const MAX_WORKER_FRAME: usize = 16 * 1024 * 1024;
+
+/// Spawn the bounded Send-page helper. It opens the chain and warms the prover
+/// once, emits its inputs inventory, then accepts one construct request.
+pub fn spawn_wallet_worker(spec: &CommandSpec) -> Result<Child, BackendError> {
+    spec.validate()?;
+    let program = resolve_program(spec.program, current_exe_dir().as_deref())?;
+    let mut command = Command::new(&program);
+    command
+        .args(&spec.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            BackendError::MissingProgram(spec.program)
+        } else {
+            BackendError::Spawn(error.to_string())
+        }
+    })?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin
+            .write_all(&spec.stdin()?)
+            .and_then(|_| stdin.flush())
+            .map_err(|error| BackendError::Io(error.to_string()))?;
+    }
+    Ok(child)
+}
+
+pub fn write_worker_frame(
+    stdin: &mut impl Write,
+    value: &serde_json::Value,
+) -> Result<(), BackendError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| BackendError::OutputTooLarge)?;
+    if bytes.is_empty() || bytes.len() > MAX_WORKER_FRAME {
+        return Err(BackendError::OutputTooLarge);
+    }
+    stdin
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .and_then(|_| stdin.write_all(&bytes))
+        .and_then(|_| stdin.flush())
+        .map_err(|error| BackendError::Io(error.to_string()))
+}
+
+pub fn read_worker_frame(
+    stdout: &mut impl Read,
+) -> Result<serde_json::Value, BackendError> {
+    let mut length = [0; 4];
+    stdout
+        .read_exact(&mut length)
+        .map_err(|error| BackendError::Io(error.to_string()))?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length == 0 || length > MAX_WORKER_FRAME {
+        return Err(BackendError::OutputTooLarge);
+    }
+    let mut bytes = vec![0; length];
+    stdout
+        .read_exact(&mut bytes)
+        .map_err(|error| BackendError::Io(error.to_string()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| BackendError::NotJson("invalid worker receipt".into()))
+}
+
 fn bounded_message(stderr: &str) -> String {
     let trimmed = stderr.trim();
     if trimmed.is_empty() {
@@ -1416,6 +1484,16 @@ pub fn wallet_inputs(
     password: &Zeroizing<String>,
 ) -> Result<CommandSpec, BackendError> {
     scan_spec("inputs", wallet, source, password)
+}
+
+pub fn wallet_inputs_worker(
+    wallet: &WalletRef,
+    source: &ChainSource,
+    password: &Zeroizing<String>,
+) -> Result<CommandSpec, BackendError> {
+    let mut spec = wallet_inputs(wallet, source, password)?;
+    spec.args.push("--worker".into());
+    Ok(spec)
 }
 
 #[expect(

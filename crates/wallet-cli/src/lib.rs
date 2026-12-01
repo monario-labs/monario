@@ -87,6 +87,7 @@ pub struct Command {
     rebroadcast: Option<submission::rebroadcast::Options>,
     remote: Option<pull_remote::Options>,
     signing: Option<message::Options>,
+    worker: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -234,10 +235,11 @@ impl Command {
                     | "--stop-file"
                     | "--health-file"
                     | "--address-index"
+                    | "--worker"
             ) {
                 return Err(Error::Arguments);
             }
-            let value = if matches!(flag, "--password-stdin" | "--rescan") {
+            let value = if matches!(flag, "--password-stdin" | "--rescan" | "--worker") {
                 OsString::new()
             } else {
                 i += 1;
@@ -273,6 +275,7 @@ impl Command {
             rebroadcast: None,
             remote: None,
             signing: None,
+            worker: false,
         };
         if matches!(action, Action::Help | Action::Version) {
             return if options.is_empty() {
@@ -359,6 +362,9 @@ impl Command {
                 | Action::ServiceSupervise
         ) {
             command.scan = Some(balance::Options::parse(&mut options)?);
+        }
+        if action == Action::Inputs {
+            command.worker = options.remove("--worker").is_some();
         }
         if matches!(action, Action::ServiceStatus | Action::ServiceAuthorize) {
             command.scan = Some(balance::Options::service_status(&mut options)?);
@@ -621,6 +627,35 @@ fn receipt(checkpoint: WalletCheckpoint, recovery: bool) -> Receipt {
         recovery_required: recovery,
     }
 }
+const WORKER_FRAME_MAX: usize = 16 * 1024 * 1024;
+
+fn write_worker_frame(output: &mut impl Write, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > WORKER_FRAME_MAX {
+        return Err(Error::Output);
+    }
+    output
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .and_then(|_| output.write_all(bytes))
+        .and_then(|_| output.flush())
+        .map_err(|_| Error::Output)
+}
+
+fn read_worker_frame(input: &mut impl Read) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut length = [0; 4];
+    input
+        .read_exact(&mut length)
+        .map_err(|_| Error::Credentials)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length == 0 || length > WORKER_FRAME_MAX {
+        return Err(Error::Arguments);
+    }
+    let mut bytes = Zeroizing::new(vec![0; length]);
+    input
+        .read_exact(bytes.as_mut_slice())
+        .map_err(|_| Error::Credentials)?;
+    Ok(bytes)
+}
+
 fn report(value: &impl Serialize, output: &mut impl Write) -> Result<(), Error> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::Output)?;
     output
@@ -690,9 +725,13 @@ pub fn execute(
             return Err(Error::Credentials);
         }
     }
-    let mut extra = [0; 1];
-    if input.read(&mut extra).map_err(|_| Error::Credentials)? != 0 {
-        return Err(Error::Credentials);
+    // The Send-page worker keeps stdin open for its bounded command frames; all
+    // one-shot commands still require exact EOF after the password frame.
+    if !command.worker {
+        let mut extra = [0; 1];
+        if input.read(&mut extra).map_err(|_| Error::Credentials)? != 0 {
+            return Err(Error::Credentials);
+        }
     }
     let root = command
         .directory
@@ -740,6 +779,7 @@ pub fn execute(
         )
         .map_err(|_| Error::Credentials)?
     };
+    let worker_password = command.worker.then(|| current.clone());
     drop(current);
     if command.action == Action::SignMessage {
         let index = command.signing.ok_or(Error::Arguments)?.index;
@@ -829,11 +869,50 @@ pub fn execute(
     }
     if command.action == Action::Inputs {
         let options = command.scan.ok_or(Error::Arguments)?;
+        if command.worker {
+            monario_wallet_scan::build::prewarm_proving_key();
+        }
         let source = balance::open(&options)?;
         let scanner = balance::prepare(&store, command.account, &options, &source)?;
         let mut value = transactions::inputs(&store, &source, &scanner, command.account)?;
         value["chain_checkpoint"] = serde_json::json!(options.checkpoint.map(|pin| hex(&pin)));
-        return report(&value, output);
+        if !command.worker {
+            return report(&value, output);
+        }
+        let expected = store.checkpoint().map_err(storage)?;
+        // Release the exclusive wallet lock while the Send page is being filled.
+        // The chain and proving key remain warm; only the store is reopened.
+        drop(store);
+        write_worker_frame(
+            output,
+            &serde_json::to_vec(&value).map_err(|_| Error::Output)?,
+        )?;
+        let request = serde_json::from_slice::<serde_json::Value>(&read_worker_frame(input)?)
+            .map_err(|_| Error::Arguments)?;
+        let file = request
+            .get("request")
+            .and_then(|v| v.as_str())
+            .ok_or(Error::Arguments)?;
+        let max_fee = request
+            .get("max_fee_atoms")
+            .and_then(|v| v.as_str())
+            .ok_or(Error::Arguments)?
+            .parse::<u64>()
+            .map_err(|_| Error::Arguments)?;
+        let max_fee =
+            monario_monetary::Amount::from_atoms(max_fee).map_err(|_| Error::Transaction)?;
+        let bytes = transactions::read_request(&root, file)?;
+        let secret = password(worker_password.as_deref().ok_or(Error::Credentials)?)?;
+        let mut store = WalletStore::open(&dir, &command.name, &secret, expected)
+            .map_err(|_| Error::Credentials)?;
+        let constructed =
+            transactions::construct(&mut store, command.account, &options, &source, &bytes, max_fee)
+                .map_err(|_| Error::Transaction)?;
+        write_worker_frame(
+            output,
+            &serde_json::to_vec(&constructed).map_err(|_| Error::Output)?,
+        )?;
+        return Ok(());
     }
     if command.action == Action::ServiceStep {
         let value = service_step::execute(

@@ -1,5 +1,17 @@
 # Changelog
 
+## Warm Send-page worker
+
+- Opening Send starts a short-lived helper that opens the chain, restores the
+  incremental scan cache, warms the Orchard proving key and emits the normal
+  spendable-output inventory. Clicking Send then only reopens the wallet store,
+  constructs/signs with the already-open chain and submits. It does not reopen
+  the chain or rebuild the proving key on the click path.
+- The helper releases the exclusive wallet store while waiting so background
+  balance scans and other wallet operations are not blocked. It is killed on
+  lock, wallet/network change, node stop, leaving Send and application exit. If
+  it fails, the GUI falls back to the existing one-shot construct path.
+
 ## Parallel shielded proving and overlapped key generation
 
 - Enable Orchard/Halo2 multicore proving. On the local 32-thread test machine,

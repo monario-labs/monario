@@ -344,7 +344,7 @@ pub(super) fn inputs(
     )
 }
 
-fn read_request(root: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+pub(super) fn read_request(root: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
     let path = root.join(balance::filename(file)?);
     balance::regular(&path).map_err(|_| Error::Transaction)?;
     #[cfg(unix)]

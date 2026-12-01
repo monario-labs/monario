@@ -333,6 +333,62 @@ fn transparent_to_private_and_private_withdrawal_adapters_use_real_proofs() {
     );
 }
 #[test]
+fn worker_inputs_and_construct_release_and_reopen_the_wallet_store() {
+    let dir = private_dir();
+    let cfg = production();
+    let mut source = DurableChain::open(
+        &dir.path().join("chain.sqlite"),
+        cfg.clone(),
+        root(),
+        V6Verifier,
+        u64::MAX / 2,
+    )
+    .unwrap();
+    let mut model = Model::new();
+    for height in 1..=240 {
+        model.accept(&mut source, height, &[]);
+    }
+    let store = wallet(dir.path());
+    let cp = store.checkpoint().unwrap();
+    let profile = manifest_file(dir.path(), &cfg);
+    let doc = intent(&store, &source, false, false, 8);
+    write_request(dir.path(), &doc);
+    drop(store);
+    drop(source);
+    let mut args = cli_args(dir.path(), cp, profile);
+    args[0] = "inputs".into();
+    args.push("--worker".into());
+    let request = br#"{"request":"payment.json","max_fee_atoms":"2"}"#;
+    let mut input = (PASSWORD.len() as u16).to_le_bytes().to_vec();
+    input.extend(PASSWORD);
+    input.extend((request.len() as u32).to_le_bytes());
+    input.extend(request);
+    let mut output = Vec::new();
+    crate::execute(
+        Command::parse(args).unwrap(),
+        &mut std::io::Cursor::new(input),
+        &mut output,
+    )
+    .unwrap();
+    let mut at = 0usize;
+    let mut frame = |output: &[u8]| {
+        let len = u32::from_le_bytes(output[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let value: serde_json::Value =
+            serde_json::from_slice(&output[at..at + len]).unwrap();
+        at += len;
+        value
+    };
+    let inventory = frame(&output);
+    assert_eq!(inventory["height"], "240");
+    assert!(inventory["transparent"].as_array().unwrap().iter().any(|p| p["amount_atoms"] == "100"));
+    let constructed = frame(&output);
+    assert_eq!(constructed["transaction_id"].as_str().unwrap().len(), 64);
+    assert_eq!(constructed["fee_atoms"], "1");
+    assert_eq!(at, output.len());
+}
+
+#[test]
 fn private_construction_from_pinned_checkpoint_is_self_verified_and_bound() {
     let dir = private_dir();
     let (mut full, mut model) = source(dir.path(), true);
