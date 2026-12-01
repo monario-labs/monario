@@ -6,7 +6,7 @@ pub(crate) fn tabs(page: Page) -> &'static [&'static str] {
     match page {
         Page::Overview => &["Balance", "Receive", "Local node", "Activity"],
         Page::Send => &["Funds", "Payment", "Delivery", "Status"],
-        Page::Receive => &["Balance", "Incoming", "New address", "Addresses", "Notes"],
+        Page::Receive => &["New address", "Balance", "Incoming", "Addresses"],
         Page::Mining => &["Setup", "Start", "Status"],
         Page::Node => &[
             "Overview",
@@ -19,6 +19,7 @@ pub(crate) fn tabs(page: Page) -> &'static [&'static str] {
             "Logs",
         ],
         Page::Settings => &[
+            "Appearance",
             "Wallet",
             "Password",
             "Backup",
@@ -49,6 +50,22 @@ pub(crate) fn includes(ui: &Ui, section: &str) -> bool {
         data.get_temp::<&'static str>(active_id())
             .is_none_or(|selected| selected == section)
     })
+}
+
+/// Scopes a wide-layout section to the same visibility rules the compact tabs
+/// use. Does nothing when a compact section is already active.
+pub(crate) fn with_section<T>(
+    ui: &mut Ui,
+    section: &'static str,
+    render: impl FnOnce(&mut Ui) -> T,
+) -> T {
+    if is_active(ui) {
+        return render(ui);
+    }
+    ui.data_mut(|data| data.insert_temp(active_id(), section));
+    let output = render(ui);
+    ui.data_mut(|data| data.remove::<&'static str>(active_id()));
+    output
 }
 
 pub(crate) fn show(ui: &mut Ui, page: Page, render: impl FnOnce(&mut Ui)) {

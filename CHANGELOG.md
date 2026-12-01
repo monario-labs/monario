@@ -1,5 +1,18 @@
 # Changelog
 
+## Receive, tools, and appearance cleanup
+
+- The top bar no longer shows the wallet name or an appearance picker. Appearance
+  now lives in Settings, with System, Light and Dark choices.
+- Overview no longer issues addresses. Its Receive card copies the latest address
+  and links to the Receive page.
+- Receive now starts with explicit **Generate transparent address** and
+  **Generate private address** actions. Incoming receipts have All, Transparent
+  and Private filters, newest-first ordering and paged rows. The duplicate
+  private-note list was removed.
+- Tools now uses sections: Wallet, Message, Sign, Verify, Result and Console.
+  Only the selected section is shown instead of one long page.
+
 ## Send balances, simpler controls, and mining polish
 
 - Send now shows the confirmed balance for both funding pools next to the pool

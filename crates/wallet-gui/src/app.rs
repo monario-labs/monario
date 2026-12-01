@@ -7,7 +7,8 @@ use crate::backend::{
     NodeLaunch, NodeRef, NodeStatus, Payment, PaymentRequest, PoolMode, PoolSpec, StopOutcome,
     SubmitTarget, WalletRef,
 };
-use crate::state::{self, Appearance, PersistedState};
+use crate::compact;
+use crate::state::{self, PersistedState};
 use crate::theme;
 use crate::updater::{self, CheckResult, UpdateError, UpdateStage, VerifiedUpdate};
 use crate::wallet_tools::{self, BalanceSnapshot, ConsoleSnapshot, ToolAction, ToolsState};
@@ -50,6 +51,43 @@ impl Page {
         (Self::Settings, "Settings"),
         (Self::Tools, "Tools"),
     ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolsTab {
+    #[default]
+    Wallet,
+    Message,
+    Sign,
+    Verify,
+    Result,
+    Console,
+}
+
+impl ToolsTab {
+    pub const ALL: [Self; 6] = [
+        Self::Wallet,
+        Self::Message,
+        Self::Sign,
+        Self::Verify,
+        Self::Result,
+        Self::Console,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Wallet => "Wallet",
+            Self::Message => "Message",
+            Self::Sign => "Sign",
+            Self::Verify => "Verify",
+            Self::Result => "Result",
+            Self::Console => "Console",
+        }
+    }
+
+    pub const fn section(self) -> &'static str {
+        self.label()
+    }
 }
 
 fn page_icon(painter: &egui::Painter, page: Page, center: egui::Pos2, color: Color32) {
@@ -283,6 +321,34 @@ impl ReceivedView {
                 .and_then(serde_json::Value::as_str)
                 .map(|memo| Zeroizing::new(memo.to_owned())),
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReceiveFilter {
+    #[default]
+    All,
+    Transparent,
+    Private,
+}
+
+impl ReceiveFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Transparent, Self::Private];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Transparent => "Transparent",
+            Self::Private => "Private",
+        }
+    }
+
+    pub fn matches(self, kind: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Transparent => kind == "transparent",
+            Self::Private => kind == "shielded",
+        }
     }
 }
 
@@ -604,6 +670,7 @@ pub struct GuiApp {
     pub(crate) inputs_tip: String,
     pub(crate) inputs_height: Option<u64>,
     pub(crate) addresses: Vec<AddressView>,
+    pub(crate) receive_filter: ReceiveFilter,
     pub(crate) pending_request: Option<PathBuf>,
     pub(crate) send_coins: BTreeSet<(String, u32)>,
     pub(crate) send_address: String,
@@ -666,6 +733,7 @@ pub struct GuiApp {
     // Wallet tools. Results carry the generation they were started under, so
     // anything that finishes after a lock is discarded.
     pub(crate) tools: ToolsState,
+    pub(crate) tools_tab: ToolsTab,
     pub(crate) tools_generation: u64,
 }
 
@@ -723,6 +791,7 @@ impl GuiApp {
             inputs_tip: String::new(),
             inputs_height: None,
             addresses: Vec::new(),
+            receive_filter: ReceiveFilter::All,
             pending_request: None,
             send_coins: BTreeSet::new(),
             send_address: String::new(),
@@ -770,6 +839,7 @@ impl GuiApp {
             show_limitations: false,
             request_seq: 1,
             tools: ToolsState::default(),
+            tools_tab: ToolsTab::default(),
             tools_generation: 0,
             state,
         };
@@ -3032,11 +3102,7 @@ impl GuiApp {
                 }
             }
         }
-        let checkpoint_directory = self
-            .state
-            .node
-            .as_ref()
-            .map(|node| node.directory.clone());
+        let checkpoint_directory = self.state.node.as_ref().map(|node| node.directory.clone());
         if let Some(node) = self.node.as_mut() {
             if !node.refresh() {
                 // Read the terminal structured snapshot before dropping the
@@ -3111,7 +3177,6 @@ impl GuiApp {
     fn top_bar(&mut self, ctx: &egui::Context, compact: bool) {
         let active = self.form_network;
         let mut selected = active;
-        let mut appearance = self.state.appearance;
         let can_switch = !self.is_busy() && self.node.is_none() && self.stop_rx.is_none();
         egui::TopBottomPanel::top("top-bar")
             .show_separator_line(false)
@@ -3174,38 +3239,12 @@ impl GuiApp {
                         theme::active_pill(ui, label);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.unlocked {
-                            if ui.add(theme::button_secondary("Lock")).clicked() {
-                                self.lock();
-                            }
-                            if !compact && let Some(wallet) = &self.state.wallet {
-                                ui.label(theme::caption(&wallet.name));
-                            }
-                        } else if !compact {
-                            ui.label(theme::caption("Wallet locked"));
+                        if self.unlocked && ui.add(theme::button_secondary("Lock")).clicked() {
+                            self.lock();
                         }
-                        egui::ComboBox::from_id_salt("wallet-appearance")
-                            .width(if compact { 88.0 } else { 100.0 })
-                            .selected_text(if compact {
-                                appearance.label().to_owned()
-                            } else {
-                                format!("Appearance · {}", appearance.label())
-                            })
-                            .show_ui(ui, |ui| {
-                                for option in Appearance::ALL {
-                                    ui.selectable_value(&mut appearance, option, option.label());
-                                }
-                            })
-                            .response
-                            .on_hover_text("Appearance. System follows your device's appearance.");
                     });
                 });
             });
-        if appearance != self.state.appearance {
-            self.state.appearance = appearance;
-            self.persist();
-            ctx.request_repaint();
-        }
         if can_switch && selected != active {
             match self.state.switch_network(selected) {
                 Ok(next) => *self = Self::from_state(next),
@@ -3467,8 +3506,34 @@ impl GuiApp {
                 height: balance.height,
             }),
         );
-        if let Some(action) = self.tools.show(ui, &snapshot) {
-            self.dispatch_tool(action);
+        let compact_layout = compact::is_active(ui);
+        if compact_layout {
+            if let Some(action) = self.tools.show(ui, &snapshot) {
+                self.dispatch_tool(action);
+            }
+        } else {
+            ui.label(theme::title("Wallet tools"));
+            ui.label(theme::subtitle(
+                "Offline signing and verification, plus a read-only console.",
+            ));
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                for tab in ToolsTab::ALL {
+                    if ui
+                        .selectable_label(self.tools_tab == tab, tab.label())
+                        .clicked()
+                    {
+                        self.tools_tab = tab;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            let tab = self.tools_tab;
+            if let Some(action) =
+                compact::with_section(ui, tab.section(), |ui| self.tools.show(ui, &snapshot))
+            {
+                self.dispatch_tool(action);
+            }
         }
     }
 
@@ -3896,11 +3961,10 @@ mod tests {
             (
                 Page::Receive,
                 &[
+                    "GENERATE RECEIVE ADDRESS",
                     "CONFIRMED WALLET BALANCE",
-                    "RECEIVED FUNDS (UNSPENT)",
-                    "NEW RECEIVE ADDRESS",
+                    "INCOMING TRANSACTIONS",
                     "ISSUED RECEIVE ADDRESSES",
-                    "RECEIVED NOTES (UNSPENT)",
                 ][..],
             ),
             (
@@ -3923,6 +3987,7 @@ mod tests {
             (
                 Page::Settings,
                 &[
+                    "APPEARANCE",
                     "ACTIVE WALLET",
                     "CHANGE PASSWORD",
                     "ENCRYPTED BACKUP",
@@ -3993,7 +4058,7 @@ mod tests {
     }
 
     #[test]
-    fn receive_at_a_typical_window_shows_balance_receipts_addresses_and_notes() {
+    fn receive_at_a_typical_window_shows_generation_balance_receipts_and_addresses() {
         let mut app = GuiApp::from_state(PersistedState {
             wallet: Some(test_wallet()),
             ..Default::default()
@@ -4014,10 +4079,9 @@ mod tests {
             |ctx| app.render_ui(ctx),
         );
         for expected in [
+            "GENERATE RECEIVE ADDRESS",
             "CONFIRMED WALLET BALANCE",
-            "RECEIVED FUNDS (UNSPENT)",
-            "NEW RECEIVE ADDRESS",
-            "ISSUED RECEIVE ADDRESSES",
+            "INCOMING TRANSACTIONS",
         ] {
             assert!(
                 output.shapes.iter().any(|shape| match &shape.shape {
@@ -4029,6 +4093,10 @@ mod tests {
                 "Receive: {expected} must be visible at a typical window size"
             );
         }
+        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => text.galley.job.text == "ISSUED RECEIVE ADDRESSES",
+            _ => false,
+        }));
     }
 
     #[test]
@@ -4253,10 +4321,7 @@ mod tests {
             });
             app.send(ui);
         });
-        assert!(
-            send.iter()
-                .any(|label| label == "Transparent · 12.5 MONAR")
-        );
+        assert!(send.iter().any(|label| label == "Transparent · 12.5 MONAR"));
         assert!(send.iter().any(|label| label == "Private · 3 MONAR"));
         assert!(
             send.iter()
@@ -4268,6 +4333,118 @@ mod tests {
                 .iter()
                 .any(|label| label == "Update spendable funds" || label == "Fee estimator")
         );
+    }
+
+    #[test]
+    fn overview_never_issues_a_receive_address() {
+        let overview = labels(|app, ui| {
+            app.unlocked = true;
+            app.overview(ui);
+        });
+        assert!(overview.iter().any(|label| label == "Manage addresses"));
+        assert!(
+            !overview
+                .iter()
+                .any(|label| label == "New transparent address")
+        );
+    }
+
+    #[test]
+    fn receive_generation_comes_first_and_receipts_are_filterable() {
+        let receipts = || {
+            vec![
+                ReceivedView {
+                    kind: "transparent",
+                    atoms: 100,
+                    transaction: "11".repeat(32),
+                    height: 4,
+                    confirmations: 2,
+                    memo: None,
+                },
+                ReceivedView {
+                    kind: "shielded",
+                    atoms: 200,
+                    transaction: "22".repeat(32),
+                    height: 5,
+                    confirmations: 1,
+                    memo: None,
+                },
+            ]
+        };
+        let all = labels(|app, ui| {
+            app.unlocked = true;
+            app.balance = Some(BalanceView {
+                transparent: 100,
+                private: 200,
+                immature: 0,
+                height: 5,
+                tip: "ab".repeat(32),
+                profile: "cd".repeat(32),
+                full_chain_replay: false,
+                pending: 0,
+                receipts: receipts(),
+            });
+            app.receive(ui);
+        });
+        let generation = all
+            .iter()
+            .position(|label| label == "GENERATE RECEIVE ADDRESS")
+            .expect("the generation card is present");
+        let balance = all
+            .iter()
+            .position(|label| label == "CONFIRMED WALLET BALANCE")
+            .expect("the balance card is present");
+        assert!(generation < balance);
+        assert!(all.iter().any(|label| label == "All (2)"));
+        assert!(all.iter().any(|label| label == "Transparent (1)"));
+        assert!(all.iter().any(|label| label == "Private (1)"));
+        assert!(all.iter().any(|label| label == "TRANSPARENT"));
+        assert!(all.iter().any(|label| label == "PRIVATE"));
+
+        let private = labels(|app, ui| {
+            app.unlocked = true;
+            app.receive_filter = ReceiveFilter::Private;
+            app.balance = Some(BalanceView {
+                transparent: 100,
+                private: 200,
+                immature: 0,
+                height: 5,
+                tip: "ab".repeat(32),
+                profile: "cd".repeat(32),
+                full_chain_replay: false,
+                pending: 0,
+                receipts: receipts(),
+            });
+            app.receive(ui);
+        });
+        assert!(private.iter().any(|label| label == "PRIVATE"));
+        assert!(!private.iter().any(|label| label == "TRANSPARENT"));
+    }
+
+    #[test]
+    fn tools_screen_shows_one_section_at_a_time() {
+        let tools = labels(|app, ui| {
+            app.unlocked = true;
+            app.tools_tab = ToolsTab::Console;
+            app.tools_screen(ui);
+        });
+        for tab in ToolsTab::ALL {
+            assert!(tools.iter().any(|label| label == tab.label()));
+        }
+        assert!(tools.iter().any(|label| label == "Read-only console"));
+        assert!(!tools.iter().any(|label| label == "Wallet snapshot"));
+    }
+
+    #[test]
+    fn settings_owns_appearance_and_no_longer_needs_the_top_bar() {
+        let settings = labels(|app, ui| {
+            app.unlocked = true;
+            app.settings(ui);
+        });
+        assert!(settings.iter().any(|label| label == "APPEARANCE"));
+        assert!(settings.iter().any(|label| label == "System"));
+        assert!(settings.iter().any(|label| label == "Light"));
+        assert!(settings.iter().any(|label| label == "Dark"));
     }
 
     #[test]

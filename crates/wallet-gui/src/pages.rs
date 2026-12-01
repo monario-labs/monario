@@ -1,7 +1,8 @@
 //! Screen composition. All actions go through `GuiApp` so the subprocess
 //! boundary stays in one place.
-use crate::app::{GuiApp, NodeKind, OpenMode, Page, atom_text};
+use crate::app::{GuiApp, NodeKind, OpenMode, Page, ReceiveFilter, atom_text};
 use crate::backend::{self, AddressKind, Network, PoolMode};
+use crate::state::Appearance;
 use crate::{compact, theme};
 use eframe::egui::{self, Vec2};
 use zeroize::Zeroize;
@@ -346,16 +347,14 @@ impl GuiApp {
         let balance = self.balance.clone();
         let address = self.addresses.first().cloned();
         let node_running = self.node.is_some();
-        let busy = self.is_busy();
         let balance_scanning = self.balance_scan_inflight || self.inputs_scan_inflight;
-        let address_queued = self.queued_address.is_some();
         let scan_configured = self.state.source.validate().is_ok();
         let live = self.live_chain_now();
         let scanned = self.scanned_height();
 
-        let mut derive = false;
         let mut copy: Option<String> = None;
         let mut go_node = false;
+        let mut go_receive = false;
         let mut stop = false;
         let mut payment_page = None;
 
@@ -442,16 +441,12 @@ impl GuiApp {
                         "Create a transparent address to receive MONAR.",
                     ));
                 }
-                derive = ui
-                    .add_enabled(
-                        !busy || (balance_scanning && !address_queued),
-                        theme::button_primary(if address_queued {
-                            "Address request queued…"
-                        } else {
-                            "New transparent address"
-                        }),
-                    )
-                    .clicked();
+                if ui
+                    .add(theme::button_secondary("Manage addresses"))
+                    .clicked()
+                {
+                    go_receive = true;
+                }
             });
         };
         let mut node = |ui: &mut egui::Ui, go_node: &mut bool| {
@@ -556,15 +551,14 @@ impl GuiApp {
             ui.ctx().copy_text(text);
             self.success("Address copied to the clipboard.");
         }
-        if derive {
-            self.new_address(AddressKind::Transparent);
-        }
         if stop {
             self.stop_node();
         }
 
         if go_node {
             self.page = Page::Node;
+        } else if go_receive {
+            self.page = Page::Receive;
         } else if let Some(page) = payment_page {
             self.page = page;
         }
@@ -1037,9 +1031,45 @@ impl GuiApp {
         let mut private = false;
         let mut copy: Option<String> = None;
         let balance = self.balance.clone();
-        let notes = self.private_notes.clone();
-        let note_height = self.inputs_height;
         let addresses = self.addresses.clone();
+
+        if compact::includes(ui, "New address") {
+            section_card(ui, "New address", |ui| {
+                ui.label(theme::section("GENERATE RECEIVE ADDRESS"));
+                ui.label(theme::caption(
+                    "Use a fresh address for each payment. Both address types are derived from this wallet.",
+                ));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !busy || (balance_scanning && !address_queued),
+                            theme::button_primary(if address_queued {
+                                "Address request queued…"
+                            } else {
+                                "Generate transparent address"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        transparent = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy || (balance_scanning && !address_queued),
+                            theme::button_primary(if address_queued {
+                                "Address request queued…"
+                            } else {
+                                "Generate private address"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        private = true;
+                    }
+                });
+            });
+        }
 
         if compact::includes(ui, "Balance") {
             section_card(ui, "Balance", |ui| {
@@ -1071,55 +1101,104 @@ impl GuiApp {
 
         if compact::includes(ui, "Incoming") {
             section_card(ui, "Incoming", |ui| {
-                ui.label(theme::section("RECEIVED FUNDS (UNSPENT)"));
+                ui.label(theme::section("INCOMING TRANSACTIONS"));
                 ui.label(theme::caption(
-                    "Confirmed incoming outputs from the validated chain. Spent items are not part of this current view, and shielded entries never show sender identity.",
+                    "Confirmed unspent outputs from the validated chain. Spent outputs leave this view. Private receipts never reveal a sender.",
                 ));
                 ui.add_space(6.0);
                 if let Some(balance) = &balance {
+                    let mut chosen = self.receive_filter;
+                    ui.horizontal_wrapped(|ui| {
+                        for option in ReceiveFilter::ALL {
+                            let count = balance
+                                .receipts
+                                .iter()
+                                .filter(|receipt| option.matches(receipt.kind))
+                                .count();
+                            if ui
+                                .selectable_label(
+                                    chosen == option,
+                                    format!("{} ({count})", option.label()),
+                                )
+                                .clicked()
+                            {
+                                chosen = option;
+                            }
+                        }
+                    });
+                    self.receive_filter = chosen;
+                    ui.add_space(4.0);
                     if balance.receipts.is_empty() {
                         ui.label(theme::caption(
                             "No unspent incoming receipts in the current scan.",
                         ));
                     } else {
-                        let range = if compact::is_active(ui) {
-                            compact::list(ui, "received-funds", balance.receipts.len(), 2)
-                        } else {
-                            0..balance.receipts.len()
-                        };
-                        for receipt in &balance.receipts[range] {
-                            theme::divider(ui);
-                            ui.horizontal(|ui| {
-                                ui.label(theme::section(match receipt.kind {
-                                    "shielded" => "SHIELDED",
-                                    _ => "TRANSPARENT",
-                                }));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(theme::mono(&format!(
-                                            "{} MONAR",
-                                            backend::format_monar(receipt.atoms)
-                                        )));
-                                    },
-                                );
-                            });
-                            let short_id = if receipt.transaction.len() == 64 {
-                                format!(
-                                    "{}...{}",
-                                    &receipt.transaction[..12],
-                                    &receipt.transaction[56..]
-                                )
-                            } else {
-                                receipt.transaction.clone()
-                            };
+                        let mut receipts: Vec<_> = balance
+                            .receipts
+                            .iter()
+                            .filter(|receipt| chosen.matches(receipt.kind))
+                            .collect();
+                        receipts.sort_by(|left, right| {
+                            right
+                                .height
+                                .cmp(&left.height)
+                                .then_with(|| right.transaction.cmp(&left.transaction))
+                                .then_with(|| right.atoms.cmp(&left.atoms))
+                        });
+                        if receipts.is_empty() {
                             ui.label(theme::caption(&format!(
-                                "{short_id} · block {} · {} confirmation(s)",
-                                receipt.height, receipt.confirmations
+                                "No {} receipts in the current view.",
+                                chosen.label().to_lowercase()
                             )));
-                            if let Some(memo) = &receipt.memo {
-                                ui.label(theme::caption("Memo"));
-                                ui.add(egui::Label::new(theme::mono(memo.as_str())).wrap());
+                        } else {
+                            ui.label(theme::caption(&format!(
+                                "{} of {} unspent receipts",
+                                receipts.len(),
+                                balance.receipts.len()
+                            )));
+                            let range = compact::list(
+                                ui,
+                                "received-funds",
+                                receipts.len(),
+                                if compact::is_active(ui) { 2 } else { 8 },
+                            );
+                            for receipt in &receipts[range] {
+                                theme::divider(ui);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(theme::section(match receipt.kind {
+                                        "shielded" => "PRIVATE",
+                                        _ => "TRANSPARENT",
+                                    }));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(theme::mono(&format!(
+                                                "{} MONAR",
+                                                backend::format_monar(receipt.atoms)
+                                            )));
+                                        },
+                                    );
+                                });
+                                ui.label(theme::caption(&format!(
+                                    "Block {} · {} confirmation{}",
+                                    receipt.height,
+                                    receipt.confirmations,
+                                    if receipt.confirmations == 1 { "" } else { "s" }
+                                )));
+                                let short_id = if receipt.transaction.len() == 64 {
+                                    format!(
+                                        "{}...{}",
+                                        &receipt.transaction[..12],
+                                        &receipt.transaction[56..]
+                                    )
+                                } else {
+                                    receipt.transaction.clone()
+                                };
+                                ui.label(theme::caption(&format!("Tx {short_id}")));
+                                if let Some(memo) = &receipt.memo {
+                                    ui.label(theme::caption("Memo"));
+                                    ui.add(egui::Label::new(theme::mono(memo.as_str())).wrap());
+                                }
                             }
                         }
                     }
@@ -1128,42 +1207,6 @@ impl GuiApp {
                         "Incoming activity appears here after the validated wallet scan.",
                     ));
                 }
-            });
-        }
-
-        if compact::includes(ui, "New address") {
-            section_card(ui, "New address", |ui| {
-                ui.label(theme::section("NEW RECEIVE ADDRESS"));
-                ui.label(theme::caption("Use a fresh address for each payment."));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !busy || (balance_scanning && !address_queued),
-                            theme::button_primary(if address_queued {
-                                "Address request queued…"
-                            } else {
-                                "Transparent address"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        transparent = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !busy || (balance_scanning && !address_queued),
-                            theme::button_secondary(if address_queued {
-                                "Address request queued…"
-                            } else {
-                                "Private address"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        private = true;
-                    }
-                });
             });
         }
 
@@ -1179,11 +1222,12 @@ impl GuiApp {
                 ui.label(theme::caption(
                     "Newest issued addresses recorded by this wallet (up to 20 per address type). Older issued addresses are not listed.",
                 ));
-                let range = if compact::is_active(ui) {
-                    compact::list(ui, "receive-addresses", addresses.len(), 1)
-                } else {
-                    0..addresses.len()
-                };
+                let range = compact::list(
+                    ui,
+                    "receive-addresses",
+                    addresses.len(),
+                    if compact::is_active(ui) { 1 } else { 6 },
+                );
                 for address in &addresses[range] {
                     card(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1205,77 +1249,6 @@ impl GuiApp {
                     });
                 }
             }
-        }
-
-        if compact::includes(ui, "Notes") {
-            section_card(ui, "Notes", |ui| {
-                ui.label(theme::section("RECEIVED NOTES (UNSPENT)"));
-                ui.label(theme::caption(
-                    "Unspent shielded notes from the last validated scan. This is not full transaction history: spent notes are removed from the current projection. Sender details are never shown.",
-                ));
-                ui.add_space(6.0);
-                if notes.is_empty() {
-                    ui.label(theme::caption(if note_height.is_some() {
-                        "No unspent shielded notes in the current projection."
-                    } else {
-                        "Received notes appear here after a validated wallet scan."
-                    }));
-                } else {
-                    let mut notes = notes.iter().collect::<Vec<_>>();
-                    notes.sort_by(|left, right| {
-                        right
-                            .created_height
-                            .cmp(&left.created_height)
-                            .then_with(|| right.transaction.cmp(&left.transaction))
-                            .then_with(|| right.address_index.cmp(&left.address_index))
-                    });
-                    let range = if compact::is_active(ui) {
-                        compact::list(ui, "received-notes", notes.len(), 1)
-                    } else {
-                        0..notes.len()
-                    };
-                    for note in &notes[range] {
-                        card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(theme::section("SHIELDED NOTE"));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(theme::caption(if note.reserved {
-                                            "reserved by an earlier attempt"
-                                        } else {
-                                            "unspent"
-                                        }));
-                                    },
-                                );
-                            });
-                            ui.label(theme::mono(&format!(
-                                "{} MONAR",
-                                backend::format_monar(note.atoms)
-                            )));
-                            let confirmations = note_height
-                                .and_then(|tip| note.confirmations(tip))
-                                .map(|count| {
-                                    format!(
-                                        "{count} confirmation{}",
-                                        if count == 1 { "" } else { "s" }
-                                    )
-                                })
-                                .unwrap_or_else(|| "confirmations unavailable".into());
-                            ui.label(theme::caption(&format!(
-                                "Received at height {} · {confirmations}",
-                                note.created_height
-                            )));
-                            ui.label(theme::caption(&format!(
-                                "Private {} derivation index {}",
-                                note.scope, note.address_index
-                            )));
-                            ui.label(theme::caption("Transaction"));
-                            ui.add(egui::Label::new(theme::mono(&note.transaction)).wrap());
-                        });
-                    }
-                }
-            });
         }
 
         if let Some(text) = copy {
@@ -2135,6 +2108,31 @@ impl GuiApp {
             "Manage your saved wallet, password and encrypted backups.",
         );
         let busy = self.is_busy();
+
+        section_card(ui, "Appearance", |ui| {
+            ui.label(theme::section("APPEARANCE"));
+            ui.label(theme::caption(
+                "Choose how Monario looks. System follows your device setting.",
+            ));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for option in Appearance::ALL {
+                    if theme::choice(
+                        ui,
+                        option.label(),
+                        option.label(),
+                        self.state.appearance == option,
+                    )
+                    .clicked()
+                        && self.state.appearance != option
+                    {
+                        self.state.appearance = option;
+                        theme::set_appearance(ui.ctx(), option);
+                        self.persist();
+                    }
+                }
+            });
+        });
 
         section_card(ui, "Wallet", |ui| {
             ui.label(theme::section("ACTIVE WALLET"));

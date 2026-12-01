@@ -39,10 +39,11 @@ No shell is used. A missing helper is a visible error; the GUI does not guess.
 | --- | --- |
 | Overview | Confirmed transparent/private balance, validated tip, latest receive address, node status, recent activity. |
 | Send | Show the confirmed transparent and private pool balances, automatically select mature unreserved inputs (manual override is optional), build a `version:1` request, sign it and hand the exact bytes to the pinned inbox in one Send action, inspect delivery/chain state, and export signed bytes. A failed hand-off retries the same signed transaction; it never signs a second one. |
-| Receive | Review validated transparent/shielded balances and confirmed unspent incoming receipts, derive fresh transparent/private addresses, and list already-issued addresses. No seed or private key is exported. |
+| Receive | Generate transparent/private addresses at the top, review validated transparent/private balances, filter confirmed unspent incoming receipts by type with newest-first paging, and list already-issued addresses. No seed or private key is exported. |
 | Mining | RandomX mining over a validated chain, with a hardware-bounded worker count, shared 256 MiB cache, solo and custom-pool modes, and live status. |
 | Node | Create/verify a local node identity, validate and write an explicit pinned peers manifest, create a pinned submission inbox, start the runtime, stop it cleanly, inspect the live snapshot, review untrusted discovery candidates, pull validated pages from an explicitly configured remote scan endpoint and inspect the stderr tail. |
-| Settings | Active wallet selector, password rotation, encrypted backup, bounded account discovery, helper resolution, honest limitations. |
+| Settings | Appearance (System/Light/Dark), active wallet selector, password rotation, encrypted backup, bounded account discovery, helper resolution, honest limitations. |
+| Tools | Section tabs for wallet snapshot, message, sign, verify, result and a read-only console. Offline only; no key export or network action. |
 
 Onboarding has three explicit modes: create, open an existing wallet with its public
 selector, or recover a new wallet from an encrypted backup plus the backup receipt's
