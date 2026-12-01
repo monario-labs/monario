@@ -463,13 +463,13 @@ impl GuiApp {
     pub(crate) fn overview(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "Wallet", "Your balances and recent activity.");
 
-        let balance = self.balance.clone();
         let address = self.addresses.first().cloned();
         let node_running = self.node.is_some();
         let balance_scanning = self.balance_scan_inflight || self.inputs_scan_inflight;
         let scan_configured = self.state.source.validate().is_ok();
         let live = self.live_chain_now();
         let scanned = self.scanned_height();
+        let balance = std::mem::take(&mut self.balance);
 
         let mut copy: Option<String> = None;
         let mut go_node = false;
@@ -501,23 +501,11 @@ impl GuiApp {
                     });
                 });
                 if balance.immature > 0 {
-                    theme::key_value(ui, "Immature mining rewards", &atom_text(balance.immature));
-                    ui.label(theme::caption(
-                        "Immature rewards are included in total funds but cannot be spent until coinbase maturity.",
-                    ));
-                }
-                if balance.pending > 0 {
-                    theme::key_value(
-                        ui,
-                        "Signed transaction records",
-                        &balance.pending.to_string(),
-                    );
-                    ui.label(theme::caption(
-                        "Retained signed-transaction records for retry and status. They do not lock spendable funds; unconfirmed inputs are already excluded from the balance.",
-                    ));
+                    theme::key_value(ui, "Maturing rewards", &atom_text(balance.immature));
+                    ui.label(theme::caption("Spendable after maturity."));
                 }
                 ui.label(theme::caption(&format!(
-                    "Validated at block {} · {}",
+                    "Block {} · {}",
                     balance.height,
                     GuiApp::short(&balance.tip)
                 )));
@@ -673,6 +661,7 @@ impl GuiApp {
             activity(ui);
         }
 
+        self.balance = balance;
         if let Some(text) = copy {
             ui.ctx().copy_text(text);
             self.success("Address copied to the clipboard.");
@@ -700,14 +689,27 @@ impl GuiApp {
 
         let busy = self.is_busy();
         let mut chosen = self.send_mode;
-        let balance = self.balance.clone();
+        let transparent_balance = self.balance.as_ref().map_or(0, |b| b.transparent);
+        let private_balance = self.balance.as_ref().map_or(0, |b| b.private);
+        let immature_balance = self.balance.as_ref().map_or(0, |b| b.immature);
+        let balance_loaded = self.balance.is_some();
         let scan_configured = self.state.source.validate().is_ok();
 
         let mode = self.send_mode;
-        let coins = self.coins.clone();
+        let coins = std::mem::take(&mut self.coins);
         let notes = self.private_notes.clone();
         let inputs_height = self.inputs_height;
-        let construct = self.construct.clone();
+        let construct = self.construct.as_ref().map(|construct| {
+            (
+                construct.funding,
+                construct.transaction_id.clone(),
+                construct.fee_atoms,
+                construct.change_atoms,
+                construct.expiry_height,
+            )
+        });
+        let has_construct = construct.is_some();
+        let restore_auto_selection = std::cell::Cell::new(false);
         let mut amount_changed = false;
         let mut fee_changed = false;
         let mut submit_send = false;
@@ -722,10 +724,10 @@ impl GuiApp {
                         backend::FundingPool::Transparent,
                         backend::FundingPool::Shielded,
                     ] {
-                        let atoms = balance.as_ref().map(|balance| match option {
-                            backend::FundingPool::Transparent => balance.transparent,
-                            backend::FundingPool::Shielded => balance.private,
-                        });
+                        let atoms = match option {
+                            backend::FundingPool::Transparent => Some(transparent_balance),
+                            backend::FundingPool::Shielded => Some(private_balance),
+                        };
                         let label = atoms.map_or_else(
                             || option.label().to_owned(),
                             |atoms| {
@@ -750,24 +752,20 @@ impl GuiApp {
                         }
                     }
                 });
-                if let Some(balance) = &balance {
-                    if balance.immature > 0 {
-                        ui.add_space(4.0);
-                        ui.label(theme::caption(&format!(
-                            "{} MONAR from mining is still maturing.",
-                            backend::format_monar(balance.immature)
-                        )));
-                    }
-                } else if !scan_configured {
+                if immature_balance > 0 {
                     ui.add_space(4.0);
-                    ui.label(theme::caption(
-                        "Set up a validated chain source to load your balances.",
-                    ));
-                } else if app.inputs_scan_inflight || app.balance_scan_inflight {
+                    ui.label(theme::caption(&format!(
+                        "{} MONAR maturing",
+                        backend::format_monar(immature_balance)
+                    )));
+                }
+                if !balance_loaded && !scan_configured {
                     ui.add_space(4.0);
-                    ui.label(theme::caption(
-                        "Scanning the validated chain for your balances…",
-                    ));
+                    ui.label(theme::caption("Set up a chain source to load balances."));
+                } else if !balance_loaded && (app.inputs_scan_inflight || app.balance_scan_inflight)
+                {
+                    ui.add_space(4.0);
+                    ui.label(theme::caption("Scanning balances…"));
                 }
                 ui.add_space(6.0);
                 theme::divider(ui);
@@ -785,9 +783,9 @@ impl GuiApp {
                 } else if inputs_height.is_none() {
                     ui.label(theme::caption(
                         if app.inputs_scan_inflight || app.balance_scan_inflight {
-                            "Updating spendable funds from the validated chain…"
+                            "Scanning spendable funds…"
                         } else {
-                            "Spendable funds update automatically while the node runs."
+                            "Spendable funds update automatically."
                         },
                     ));
                     ui.add_space(4.0);
@@ -797,13 +795,13 @@ impl GuiApp {
                     "Choose inputs manually",
                 ));
                 ui.label(theme::caption(if app.send_manual_open {
-                    "The full input list is shown below the payment form."
+                    "Inputs are shown below."
                 } else {
-                    "Automatic selection uses the smallest set that covers the amount and fee."
+                    "Automatic selection covers the amount and fee."
                 }));
                 if !app.send_manual_open && !app.auto_inputs_selection {
                     app.auto_inputs_selection = true;
-                    app.select_send_inputs_for_amount();
+                    restore_auto_selection.set(true);
                 }
             });
         };
@@ -818,7 +816,7 @@ impl GuiApp {
                     backend::FundingPool::Shielded => app.send_notes.len(),
                 };
                 ui.label(theme::caption(&format!(
-                    "Selected {selected_count} input{}. Mature, unreserved inputs only.",
+                    "Selected {selected_count} input{}.",
                     if selected_count == 1 { "" } else { "s" }
                 )));
                 ui.add_space(4.0);
@@ -864,7 +862,7 @@ impl GuiApp {
                     }));
                 } else {
                     ui.label(theme::caption(&format!(
-                        "{} spendable outputs. Scroll the list or use the amount fields to auto-select.",
+                        "{} spendable outputs.",
                         coins.len()
                     )));
                     spendable_rows(ui, "transparent-outputs", coins.len(), |ui, range| {
@@ -904,7 +902,7 @@ impl GuiApp {
                         .clicked()
                 {
                     app.auto_inputs_selection = true;
-                    app.select_send_inputs_for_amount();
+                    restore_auto_selection.set(true);
                 }
             });
         };
@@ -1018,22 +1016,20 @@ impl GuiApp {
                         let enough = required.is_some_and(|required| balance_atoms >= required);
                         if !enough && !app.send_amount.trim().is_empty() {
                             if required.is_some_and(|required| required > spendable_total) {
-                                let maturing = balance.as_ref().map_or(0, |b| b.immature);
+                                let maturing = immature_balance;
                                 ui.label(theme::caption(&format!(
-                                    "Not enough mature transparent funds. {} MONAR is spendable and {} MONAR is still maturing.",
+                                    "Only {} MONAR mature; {} MONAR maturing.",
                                     backend::format_monar(spendable_total),
                                     backend::format_monar(maturing)
                                 )));
                             } else if app.send_coins.len() >= monario_wallet::MAX_TRANSPARENT_INPUTS
                             {
                                 ui.label(theme::caption(&format!(
-                                    "This payment needs more than {} inputs. Consolidate outputs or lower the amount.",
+                                    "More than {} inputs needed. Lower the amount.",
                                     monario_wallet::MAX_TRANSPARENT_INPUTS
                                 )));
                             } else {
-                                ui.label(theme::caption(
-                                    "The selected funds do not cover the amount and fee.",
-                                ));
+                                ui.label(theme::caption("Selected funds are too low."));
                             }
                         }
                         enough
@@ -1055,7 +1051,7 @@ impl GuiApp {
                 ui.add_space(6.0);
                 let send_ready = if app.send_submitted {
                     false
-                } else if app.construct.is_some() {
+                } else if has_construct {
                     !busy && node_can_send
                 } else {
                     !busy && node_can_send && scan_configured && inputs_height.is_some() && ready
@@ -1063,26 +1059,23 @@ impl GuiApp {
                 if ui
                     .add_enabled(send_ready, theme::button_primary(app.send_label()))
                     .on_disabled_hover_text(if app.send_submitted {
-                        "This payment was already submitted. Start a new payment to send again."
-                    } else if app.construct.is_some() {
-                        "The node or inbox is not ready. Fix the node connection, then retry the same signed transaction."
+                        "Start a new payment to send again."
+                    } else if has_construct {
+                        "The node is not ready to receive the signed transaction."
                     } else {
-                        "Wait for the scan, start the local node, enter a valid payment, and select enough spendable funds."
+                        "Enter a valid amount and enough spendable funds."
                     })
                     .clicked()
                 {
                     submit_send = true;
                 }
-                ui.add_space(4.0);
-                ui.label(theme::caption(if app.send_submitted {
-                    "Submitted to the local node. Network relay and chain confirmation are not proven yet."
-                } else if app.construct.is_some() {
-                    "Signed and waiting for hand-off. Retry send submits the exact same bytes; it never signs a second transaction."
-                } else if !node_can_send {
-                    "Start the local node with a submission inbox before sending."
-                } else {
-                    "Send signs the exact transaction and hands it to the local node in one step."
-                }));
+                if !node_can_send {
+                    ui.label(theme::caption("Start the node to send."));
+                } else if app.send_submitted {
+                    ui.label(theme::caption("Submitted to the local node."));
+                } else if has_construct {
+                    ui.label(theme::caption("Signed. Retry sends the same bytes."));
+                }
             });
         };
         if !compact::is_active(ui) && ui.available_width() >= 780.0 {
@@ -1095,11 +1088,15 @@ impl GuiApp {
             payment(self, ui);
         }
         manual(self, ui);
+        self.coins = coins;
+        if restore_auto_selection.get() {
+            self.select_send_inputs_for_amount();
+        }
         if chosen != self.send_mode {
             self.set_send_mode(chosen);
         }
 
-        if compact::is_active(ui) && compact::includes(ui, "Delivery") && construct.is_none() {
+        if compact::is_active(ui) && compact::includes(ui, "Delivery") && !has_construct {
             ui.label(theme::caption("No payment has been sent in this session."));
         }
         if compact::is_active(ui) && compact::includes(ui, "Status") && self.last_status.is_none() {
@@ -1107,25 +1104,17 @@ impl GuiApp {
                 "Check a payment to see its delivery state here.",
             ));
         }
-        if let Some(construct) = &construct {
+        if let Some((funding, transaction_id, fee_atoms, change_atoms, expiry_height)) = &construct
+        {
             let sent = self.send_submitted;
             section_card(ui, "Delivery", |ui| {
-                ui.label(theme::section(if sent {
-                    "PAYMENT SUBMITTED"
-                } else {
-                    "PAYMENT SIGNED, NOT SUBMITTED"
-                }));
+                ui.label(theme::section(if sent { "PAYMENT SENT" } else { "SIGNED" }));
                 ui.add_space(4.0);
-                theme::key_value(ui, "Funding", construct.funding.label());
-                theme::key_value(ui, "Reservation", &GuiApp::short(&construct.reservation));
-                theme::key_value(
-                    ui,
-                    "Transaction id",
-                    &GuiApp::short(&construct.transaction_id),
-                );
-                theme::key_value(ui, "Fee", &atom_text(construct.fee_atoms));
-                theme::key_value(ui, "Change", &atom_text(construct.change_atoms));
-                theme::key_value(ui, "Expiry height", &construct.expiry_height.to_string());
+                theme::key_value(ui, "Funding", funding.label());
+                theme::key_value(ui, "Transaction id", &GuiApp::short(transaction_id));
+                theme::key_value(ui, "Fee", &atom_text(*fee_atoms));
+                theme::key_value(ui, "Change", &atom_text(*change_atoms));
+                theme::key_value(ui, "Expiry height", &expiry_height.to_string());
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if sent {
@@ -1156,14 +1145,14 @@ impl GuiApp {
                 });
                 ui.add_space(4.0);
                 ui.label(theme::caption(if sent {
-                    "The exact signed bytes were handed to the local node inbox. This is not a network-delivery or chain-confirmation proof."
+                    "Submitted to the local node."
                 } else {
-                    "Signed but not submitted. Retry send hands the exact bytes to the local node; inputs remain reserved."
+                    "Not submitted. Retry sends the same bytes."
                 }));
                 if !self.exported_hex.is_empty() {
                     ui.add_space(8.0);
                     ui.label(theme::caption(
-                        "Exact signed bytes. Anyone who obtains them can broadcast this transaction.",
+                        "Anyone with these bytes can broadcast this transaction.",
                     ));
                     ui.add(
                         egui::TextEdit::multiline(&mut self.exported_hex)
@@ -1202,15 +1191,13 @@ impl GuiApp {
         let mut transparent = false;
         let mut private = false;
         let mut copy: Option<String> = None;
-        let balance = self.balance.clone();
-        let addresses = self.addresses.clone();
+        let balance = std::mem::take(&mut self.balance);
+        let addresses = std::mem::take(&mut self.addresses);
 
         if compact::includes(ui, "New address") {
             section_card(ui, "New address", |ui| {
                 ui.label(theme::section("GENERATE RECEIVE ADDRESS"));
-                ui.label(theme::caption(
-                    "Use a fresh address for each payment. Both address types are derived from this wallet.",
-                ));
+                ui.label(theme::caption("Use a fresh address per payment."));
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -1258,7 +1245,7 @@ impl GuiApp {
                         &format!("{} MONAR", backend::format_monar(balance.private)),
                     );
                     ui.label(theme::caption(&format!(
-                        "Validated through block {}. Balances come from the normal wallet scan; no manual refresh is needed.",
+                        "Block {} · updates automatically.",
                         balance.height
                     )));
                 } else {
@@ -1275,7 +1262,7 @@ impl GuiApp {
             section_card(ui, "Incoming", |ui| {
                 ui.label(theme::section("INCOMING TRANSACTIONS"));
                 ui.label(theme::caption(
-                    "Confirmed unspent outputs from the validated chain. Spent outputs leave this view. Private receipts never reveal a sender.",
+                    "Unspent confirmed outputs. Private receipts hide the sender.",
                 ));
                 ui.add_space(6.0);
                 if let Some(balance) = &balance {
@@ -1375,9 +1362,7 @@ impl GuiApp {
                         }
                     }
                 } else {
-                    ui.label(theme::caption(
-                        "Incoming activity appears here after the validated wallet scan.",
-                    ));
+                    ui.label(theme::caption("No incoming activity yet."));
                 }
             });
         }
@@ -1386,14 +1371,9 @@ impl GuiApp {
             ui.label(theme::section("ISSUED RECEIVE ADDRESSES"));
             if addresses.is_empty() {
                 card(ui, |ui| {
-                    ui.label(theme::caption(
-                        "No issued receive address is recorded for this wallet and account yet. Addresses issued outside this wallet store cannot be reconstructed from chain data.",
-                    ));
+                    ui.label(theme::caption("No addresses yet."));
                 });
             } else {
-                ui.label(theme::caption(
-                    "Search by label, address, type or index. Labels are stored in this wallet app profile.",
-                ));
                 theme::field(ui, &mut self.receive_search, "Search addresses");
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(theme::button_secondary("Export labels")).clicked() {
@@ -1463,10 +1443,7 @@ impl GuiApp {
                                 "Transparent address"
                             }));
                             ui.add(egui::Label::new(theme::mono(&address.address)).wrap());
-                            ui.label(theme::caption(&format!(
-                                "Address index {} · same wallet, fresh receiving key",
-                                address.index
-                            )));
+                            ui.label(theme::caption(&format!("Index {}", address.index)));
                             ui.add_space(4.0);
                             let mut edited = label;
                             if theme::field(ui, &mut edited, "Label (optional)").changed() {
@@ -1485,18 +1462,20 @@ impl GuiApp {
                 ui.add_space(8.0);
                 egui::CollapsingHeader::new("Address derivation and recovery").show(ui, |ui| {
                     ui.label(theme::caption(
-                        "Each new address advances this wallet's derivation index. Several indices are normal: they are different receiving keys for the same wallet and account, not separate wallets.",
+                        "New addresses use fresh indices from the same wallet. They are not separate wallets.",
                     ));
                     ui.label(theme::caption(
-                        "The encrypted wallet backup and recovery receipt restore the wallet store, including issued addresses, indices and balances. If that metadata is lost, only addresses that received funds can be rediscovered from chain data; unused issued addresses leave no trace.",
+                        "The encrypted backup and receipt restore issued addresses, indices and balances. Without that metadata, only funded addresses can be found on-chain.",
                     ));
                     ui.label(theme::caption(
-                        "Labels are local app metadata, not on-chain data. Use Export labels to carry them to another computer.",
+                        "Labels are local. Export them before moving to another computer.",
                     ));
                 });
             }
         }
 
+        self.balance = balance;
+        self.addresses = addresses;
         if let Some(text) = copy {
             ui.ctx().copy_text(text);
             self.success("Address copied to the clipboard.");

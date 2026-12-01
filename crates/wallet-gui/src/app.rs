@@ -4424,10 +4424,7 @@ mod tests {
         });
         assert!(send.iter().any(|label| label == "Transparent · 12.5 MONAR"));
         assert!(send.iter().any(|label| label == "Private · 3 MONAR"));
-        assert!(
-            send.iter()
-                .any(|label| label == "0.5 MONAR from mining is still maturing.")
-        );
+        assert!(send.iter().any(|label| label == "0.5 MONAR maturing"));
         assert!(send.iter().any(|label| label == "Choose inputs manually"));
         assert!(
             !send

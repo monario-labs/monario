@@ -1,5 +1,17 @@
 # Changelog
 
+## Less chrome, less text, faster rendering
+
+- Removed the reservation counter from Overview entirely. The one-action Send
+  flow no longer exposes reservation or inbox concepts in the normal screen.
+- Shortened helper copy across Overview, Send and Receive; removed repeated
+  scan, delivery and maturity explanations while keeping the privacy and
+  recovery facts.
+- Send now stops cloning the full coin list, balance and signed transaction hex
+  every frame. Receive and Overview no longer clone receipt lists, and the
+  manual input list is virtualized so only visible rows are built.
+- Delivery now shows only funding, transaction id, fee, change and expiry.
+
 ## Wallet switching, address labels, and large sends
 
 - The top bar now shows the active wallet name again with a menu of recently
