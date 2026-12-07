@@ -247,7 +247,7 @@ preimages, transaction IDs, fee accounting, tree construction, nullifiers,
 proof verification, wallet backup/derivation, and rejection behavior. Keep old
 and new network identities distinct until a reviewed activation is coordinated.
 
-#### Experimental transparent-spend authorization vector (7 December 2026)
+#### Experimental transparent-spend authorization vector (8 December 2026)
 
 `tools/pq-prototype/src/lib.rs` now defines a non-consensus ML-DSA-65 v1
 authorization envelope for a transparent spend. Its domain-separated preimage
@@ -266,19 +266,28 @@ key commitment, wrong version, trailing data, and zero
 profile/outpoint/effects/expiry rejection.
 
 This is a deliberately naive per-input envelope that repeats the public key.
-This prototype still does not define a complete transaction or validate input
-UTXO lookup, input/output value conservation, scripts, transaction IDs, or
-expiry against chain height. It is not an address, wallet derivation/backup
-format, migration transaction, or consensus rule. A production format must
-specify those semantics and budget for multi-input signatures while preserving
-strict canonical parsing and domain separation.
+The prototype now wraps it in a bounded canonical spend transaction and checks
+input UTXO locks, duplicate or missing inputs, checked value conservation, and
+expiry against the next chain height. Its experimental `TestnetVerifier`
+implements Monario's `TransactionVerifier` contract: it accepts only this
+envelope, reads spent values and lock commitments through the real `LedgerView`,
+returns chain-authenticated effects, and binds the transaction and authorization
+digest into a profile-scoped block commitment. A test invokes this adapter using
+the chain crate's `TransactionContext` and a `LedgerView` fixture.
+
+The adapter is still isolated from the shipped node and cannot validate a full
+block: it has no PQ coinbase encoding, mining receiver, persistent verifier
+selection, or wallet/address derivation. This is not a consensus rule or a
+migration transaction. A production format must specify those semantics and
+budget for multi-input signatures while preserving strict canonical parsing
+and domain separation.
 
 On the Windows 11 x64 host noted above, the release benchmark measured 1,055 μs
 one-sample key generation, 2,204 μs median authorization signing, and 503 μs
 median decoding plus verification across 101 operations. These values describe
 the complete toy envelope and are not directly comparable with the primitive
-only measurements above. The isolated suite now passes 9 tests, including this
-authorization vector. None of this activates or changes consensus.
+only measurements above. The isolated suite now passes 11 tests, including the
+chain-verifier adapter test. None of this activates or changes consensus.
 
 ### 2. Transparent funds
 

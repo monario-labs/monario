@@ -371,6 +371,244 @@ pub mod transaction_auth {
             }
             Ok(())
         }
+
+        fn frame_length(bytes: &[u8]) -> Result<usize, Error> {
+            if bytes.len() < Self::HEADER_BYTES
+                || &bytes[..4] != Self::MAGIC
+                || bytes[4] != Self::VERSION
+            {
+                return Err(Error::Encoding);
+            }
+            let input_count =
+                u16::from_le_bytes(bytes[5..7].try_into().map_err(|_| Error::Encoding)?) as usize;
+            let effects_len =
+                u32::from_le_bytes(bytes[7..11].try_into().map_err(|_| Error::Encoding)?) as usize;
+            if input_count == 0 || input_count > Self::MAX_INPUTS {
+                return Err(Error::Encoding);
+            }
+            let inputs_len = input_count
+                .checked_mul(Self::INPUT_BYTES)
+                .ok_or(Error::Encoding)?;
+            let effects_start = Self::HEADER_BYTES
+                .checked_add(inputs_len)
+                .ok_or(Error::Encoding)?;
+            let total_len = effects_start
+                .checked_add(effects_len)
+                .ok_or(Error::Encoding)?;
+            let maximum = Self::HEADER_BYTES
+                .checked_add(Self::MAX_INPUTS * Self::INPUT_BYTES)
+                .and_then(|n| n.checked_add(TransactionEffects::HEADER_BYTES))
+                .and_then(|n| n.checked_add(TransactionEffects::MAX_OUTPUTS * 40))
+                .ok_or(Error::Encoding)?;
+            if total_len > maximum || bytes.len() < total_len {
+                return Err(Error::Encoding);
+            }
+
+            for input_index in 0..input_count {
+                let start = Self::HEADER_BYTES + input_index * Self::INPUT_BYTES + 36;
+                let auth = &bytes[start..start + 5_370];
+                if &auth[..4] != Authorization::MAGIC
+                    || auth[4] != Authorization::VERSION
+                    || u16::from_le_bytes(auth[105..107].try_into().map_err(|_| Error::Encoding)?)
+                        as usize
+                        != 1_952
+                    || u16::from_le_bytes(auth[107..109].try_into().map_err(|_| Error::Encoding)?)
+                        as usize
+                        != 3_309
+                {
+                    return Err(Error::Encoding);
+                }
+            }
+
+            let effects = &bytes[effects_start..total_len];
+            if effects.len() < TransactionEffects::HEADER_BYTES
+                || &effects[..4] != TransactionEffects::MAGIC
+                || effects[4] != TransactionEffects::VERSION
+            {
+                return Err(Error::Encoding);
+            }
+            let output_count =
+                u16::from_le_bytes(effects[5..7].try_into().map_err(|_| Error::Encoding)?) as usize;
+            if output_count == 0
+                || output_count > TransactionEffects::MAX_OUTPUTS
+                || effects.len() != TransactionEffects::HEADER_BYTES + output_count * 40
+            {
+                return Err(Error::Encoding);
+            }
+            Ok(total_len)
+        }
+    }
+
+    const PQ_OUTPUT_LOCK: &[u8; 4] = b"MPQO";
+
+    fn output_lock(commitment: [u8; 32]) -> Vec<u8> {
+        [PQ_OUTPUT_LOCK.as_slice(), commitment.as_slice()].concat()
+    }
+
+    fn output_key_commitment(script: &[u8]) -> Option<[u8; 32]> {
+        if script.len() != 36 || &script[..4] != PQ_OUTPUT_LOCK {
+            return None;
+        }
+        script[4..].try_into().ok()
+    }
+
+    /// Adapts this prototype envelope to Monario's real chain verifier contract.
+    /// This is testnet research code: it accepts only MPST spends, has no coinbase
+    /// encoding, and is not wired into the shipped node.
+    pub struct TestnetVerifier {
+        profile: [u8; 32],
+    }
+
+    impl TestnetVerifier {
+        pub fn new(
+            profile: [u8; 32],
+        ) -> Result<Self, monario_chain::transactions::TransactionError> {
+            if profile == [0; 32] {
+                return Err(monario_chain::transactions::TransactionError::Invalid);
+            }
+            Ok(Self { profile })
+        }
+    }
+
+    fn chain_hash(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(domain);
+        for part in parts {
+            digest.update(part);
+        }
+        digest.finalize().into()
+    }
+
+    impl monario_chain::transactions::TransactionVerifier for TestnetVerifier {
+        fn transaction_length(
+            &self,
+            bytes: &[u8],
+        ) -> Result<usize, monario_chain::transactions::TransactionError> {
+            SpendTransaction::frame_length(bytes)
+                .map_err(|_| monario_chain::transactions::TransactionError::Invalid)
+        }
+
+        fn verify(
+            &self,
+            bytes: &[u8],
+            context: monario_chain::transactions::TransactionContext<'_>,
+        ) -> Result<
+            monario_chain::transactions::VerifiedTransaction,
+            monario_chain::transactions::TransactionError,
+        > {
+            use monario_chain::{
+                ledger::OutPoint,
+                transactions::{
+                    Output as ChainOutput, TransactionError as ChainError, VerifiedTransaction,
+                },
+            };
+            use monario_monetary::Amount;
+
+            if Self::transaction_length(self, bytes)? != bytes.len() {
+                return Err(ChainError::Invalid);
+            }
+            let transaction = SpendTransaction::decode(bytes).map_err(|_| ChainError::Invalid)?;
+            for input in &transaction.inputs {
+                let outpoint = OutPoint {
+                    transaction: input.previous_transaction,
+                    index: input.previous_index,
+                };
+                let coin = context
+                    .state
+                    .coin(&outpoint)
+                    .ok_or(ChainError::MissingInput)?;
+                if output_key_commitment(&coin.script).is_none() {
+                    return Err(ChainError::Invalid);
+                }
+            }
+            transaction
+                .validate(self.profile, context.height, |transaction, index| {
+                    let coin = context.state.coin(&OutPoint { transaction, index })?;
+                    Some(LockedOutput {
+                        key_commitment: output_key_commitment(&coin.script)?,
+                        value_atoms: coin.value.atoms(),
+                    })
+                })
+                .map_err(|error| match error {
+                    Error::MissingInput => ChainError::MissingInput,
+                    _ => ChainError::Invalid,
+                })?;
+
+            let id = transaction.id().map_err(|_| ChainError::Invalid)?;
+            let mut authorizations = Vec::with_capacity(transaction.inputs.len() * 5_370);
+            let mut inputs = Vec::with_capacity(transaction.inputs.len());
+            for input in &transaction.inputs {
+                authorizations.extend_from_slice(
+                    &input
+                        .authorization
+                        .encode()
+                        .map_err(|_| ChainError::Invalid)?,
+                );
+                inputs.push(OutPoint {
+                    transaction: input.previous_transaction,
+                    index: input.previous_index,
+                });
+            }
+            let authorization_digest = chain_hash(
+                b"Monario/PQ-testnet-authorization-digest/v1\0",
+                &[&authorizations],
+            );
+            let outputs = transaction
+                .effects
+                .outputs
+                .iter()
+                .map(|output| {
+                    Ok(ChainOutput {
+                        value: Amount::from_atoms(output.value_atoms)
+                            .map_err(|_| ChainError::Invalid)?,
+                        script: output_lock(output.key_commitment),
+                    })
+                })
+                .collect::<Result<Vec<_>, ChainError>>()?;
+
+            Ok(VerifiedTransaction {
+                id,
+                authorization_digest,
+                coinbase_height: None,
+                inputs,
+                outputs,
+                has_shielded_bundle: false,
+                ironwood: None,
+            })
+        }
+
+        fn block_commitment(
+            &self,
+            parent: [u8; 32],
+            height: u64,
+            transactions: &[([u8; 32], [u8; 32])],
+        ) -> Result<[u8; 32], monario_chain::transactions::TransactionError> {
+            self.block_commitment_with_state(parent, height, transactions, [0; 32])
+        }
+
+        fn block_commitment_with_state(
+            &self,
+            parent: [u8; 32],
+            height: u64,
+            transactions: &[([u8; 32], [u8; 32])],
+            state_root: [u8; 32],
+        ) -> Result<[u8; 32], monario_chain::transactions::TransactionError> {
+            let mut entries = Vec::with_capacity(transactions.len() * 64);
+            for (id, authorization) in transactions {
+                entries.extend_from_slice(id);
+                entries.extend_from_slice(authorization);
+            }
+            Ok(chain_hash(
+                b"Monario/PQ-testnet-block-commitment/v1\0",
+                &[
+                    &self.profile,
+                    &parent,
+                    &height.to_le_bytes(),
+                    &state_root,
+                    &entries,
+                ],
+            ))
+        }
     }
 
     impl Authorization {
@@ -847,6 +1085,161 @@ mod tests {
         );
 
         assert!(SpendTransaction::new(Vec::new(), effects).is_err());
+    }
+
+    #[test]
+    fn pq_spend_adapter_uses_chain_verifier_and_ledger_contract() {
+        use super::transaction_auth::{
+            Authorization, Output, SpendInput, SpendTransaction, TestnetVerifier,
+            TransactionEffects,
+        };
+        use monario_chain::{
+            ledger::{Coin, LedgerView, OutPoint, ShieldedTree},
+            transactions::{TransactionContext, TransactionVerifier},
+        };
+        use monario_monetary::{Amount, Supply};
+
+        struct State {
+            outpoint: OutPoint,
+            coin: Coin,
+            shielded: ShieldedTree,
+        }
+
+        impl LedgerView for State {
+            fn shielded(&self) -> &ShieldedTree {
+                &self.shielded
+            }
+            fn has_nullifier(&self, _: &[u8; 32]) -> bool {
+                false
+            }
+            fn has_anchor(&self, _: &[u8; 32]) -> bool {
+                false
+            }
+            fn coin(&self, outpoint: &OutPoint) -> Option<&Coin> {
+                (outpoint == &self.outpoint).then_some(&self.coin)
+            }
+            fn contains_transaction(&self, _: &[u8; 32]) -> bool {
+                false
+            }
+            fn supply(&self) -> Supply {
+                Supply::ZERO
+            }
+        }
+
+        fn context(state: &State) -> TransactionContext<'_> {
+            TransactionContext {
+                height: 49,
+                median_time_past: 0,
+                state,
+            }
+        }
+
+        let signing = ml_dsa::SigningKey::<MlDsa65>::generate();
+        let expanded = ExpandedSigningKey::<MlDsa65>::from_seed(signing.as_seed());
+        let profile = [0x72; 32];
+        let previous_transaction = [0x73; 32];
+        let key_commitment =
+            Authorization::key_commitment(expanded.verifying_key().encode().as_slice()).unwrap();
+        let outpoint = OutPoint {
+            transaction: previous_transaction,
+            index: 0,
+        };
+        let state = State {
+            outpoint,
+            coin: Coin {
+                value: Amount::from_atoms(1_000).unwrap(),
+                script: [b"MPQO".as_slice(), &key_commitment].concat(),
+                created_height: 1,
+                coinbase: false,
+            },
+            shielded: ShieldedTree::default(),
+        };
+        let effects = TransactionEffects::new(
+            vec![Output {
+                key_commitment: [0x74; 32],
+                value_atoms: 900,
+            }],
+            100,
+            50,
+        )
+        .unwrap();
+        let input = SpendInput {
+            previous_transaction,
+            previous_index: 0,
+            authorization: Authorization::sign(
+                &expanded,
+                profile,
+                previous_transaction,
+                0,
+                &effects,
+            )
+            .unwrap(),
+        };
+        let raw = SpendTransaction::new(vec![input], effects)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let verifier = TestnetVerifier::new(profile).unwrap();
+        assert_eq!(verifier.transaction_length(&raw).unwrap(), raw.len());
+        let mut followed_by_another_tx = raw.clone();
+        followed_by_another_tx.extend_from_slice(b"next transaction");
+        assert_eq!(
+            verifier
+                .transaction_length(&followed_by_another_tx)
+                .unwrap(),
+            raw.len()
+        );
+        let verified = verifier.verify(&raw, context(&state)).unwrap();
+        assert_eq!(verified.inputs, vec![outpoint]);
+        assert_eq!(verified.outputs.len(), 1);
+        assert_eq!(verified.outputs[0].value.atoms(), 900);
+        assert_eq!(
+            verified.outputs[0].script,
+            [b"MPQO".as_slice(), &[0x74; 32]].concat()
+        );
+        assert!(!verified.has_shielded_bundle);
+        assert_eq!(verified.coinbase_height, None);
+
+        let wrong_profile = TestnetVerifier::new([0x75; 32]).unwrap();
+        assert!(wrong_profile.verify(&raw, context(&state)).is_err());
+        assert!(
+            verifier
+                .verify(b"legacy transaction", context(&state))
+                .is_err()
+        );
+        let non_pq_state = State {
+            outpoint,
+            coin: Coin {
+                value: Amount::from_atoms(1_000).unwrap(),
+                script: vec![0x51],
+                created_height: 1,
+                coinbase: false,
+            },
+            shielded: ShieldedTree::default(),
+        };
+        assert!(matches!(
+            verifier.verify(&raw, context(&non_pq_state)),
+            Err(monario_chain::transactions::TransactionError::Invalid)
+        ));
+        assert_eq!(
+            verifier.transaction_length(&raw[..raw.len() - 1]),
+            Err(monario_chain::transactions::TransactionError::Invalid)
+        );
+
+        let block_transactions = [(verified.id, verified.authorization_digest)];
+        assert_ne!(
+            verifier
+                .block_commitment_with_state(
+                    [0x76; 32],
+                    2,
+                    &block_transactions,
+                    state.shielded.root(),
+                )
+                .unwrap(),
+            verifier
+                .block_commitment_with_state([0x76; 32], 2, &block_transactions, [0x77; 32],)
+                .unwrap()
+        );
     }
 
     fn tls_pair() -> (rustls::ClientConfig, rustls::server::ServerConfig, String) {

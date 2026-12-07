@@ -17,6 +17,7 @@ on:
       - Cargo.lock
       - docs/pq-testnet-operator-runbook.md
       - docs/pq-testnet-v2-transport-proposal.md
+      - docs/post-quantum-readiness.md
   push:
     branches:
       - main
@@ -36,6 +37,7 @@ on:
       - Cargo.lock
       - docs/pq-testnet-operator-runbook.md
       - docs/pq-testnet-v2-transport-proposal.md
+      - docs/post-quantum-readiness.md
   workflow_dispatch:
 
 permissions:
