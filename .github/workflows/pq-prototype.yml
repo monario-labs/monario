@@ -5,7 +5,14 @@ on:
     paths:
       - .github/workflows/pq-prototype.yml
       - tools/pq-prototype/**
+      - crates/address/**
+      - crates/chain/**
       - crates/node/**
+      - crates/v6/**
+      - crates/wallet/**
+      - crates/wallet-cli/**
+      - crates/wallet-gui/**
+      - crates/wallet-scan/**
       - Cargo.toml
       - Cargo.lock
       - docs/pq-testnet-operator-runbook.md
@@ -17,7 +24,14 @@ on:
     paths:
       - .github/workflows/pq-prototype.yml
       - tools/pq-prototype/**
+      - crates/address/**
+      - crates/chain/**
       - crates/node/**
+      - crates/v6/**
+      - crates/wallet/**
+      - crates/wallet-cli/**
+      - crates/wallet-gui/**
+      - crates/wallet-scan/**
       - Cargo.toml
       - Cargo.lock
       - docs/pq-testnet-operator-runbook.md
