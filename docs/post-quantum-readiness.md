@@ -1,0 +1,351 @@
+# Monario post-quantum readiness and migration plan
+
+## Executive finding
+
+Monario is **not post-quantum secure today**. A sufficiently capable fault-tolerant
+quantum computer running Shor's algorithm could break the elliptic-curve discrete
+logarithm assumptions used by transparent secp256k1 spending and by the current
+Ironwood shielded protocol. This is a protocol-wide migration, not a dependency
+upgrade or a wallet-only patch.
+
+The existing Ironwood note format is a useful migration hook: note contents can
+be checked against their commitment during a future recovery protocol. It does
+not make today's Ironwood spends, proofs, commitments, or encryption quantum
+secure. This distinction is documented by the upstream Ironwood design.
+
+This document records a code audit and a staged design direction. It does not
+activate a fork, choose a final proof system, or claim a delivery date. No
+consensus change should be merged until the protocol choices below have public
+specification, independent cryptographic review, test vectors, and a coordinated
+activation plan.
+
+## Scope of the code audit
+
+The audit covered consensus and wallet code, node transport, chain identity,
+address encoding, mining, wallet encryption, and the pinned crypto dependencies
+in the workspace as of the audited branch.
+
+| Area | Current construction | Quantum impact |
+|---|---|---|
+| Transparent spend authorization | secp256k1 ECDSA, P2PKH/P2SH scripts, BIP32 secp256k1 wallet keys | Shor breaks the discrete-log assumption. Hashing a public key in P2PKH delays exposure until spend, but does not protect coins after public-key revelation or against other protocol weaknesses. |
+| Private spend authorization | Orchard-family RedPallas/Pallas signatures | Shor breaks the curve discrete-log assumption. |
+| Private commitments and proof | Pallas-based commitments and Halo2/IPA proof verification | Not post-quantum; soundness/binding depend on elliptic-curve assumptions. |
+| Private note encryption and addresses | Orchard-shaped Pallas transmission keys and note encryption | Elliptic-curve key agreement is vulnerable; recorded ciphertext may be exposed later. |
+| Ironwood note recoverability | v3 note content-derived commitment randomness | Helps a future recovery proof establish genuine note contents; it is not a PQ spend or proof system. |
+| P2P/pool/scan transport | Noise XX with X25519, ChaCha20-Poly1305, SHA-256 | X25519 is Shor-vulnerable. ChaCha20 and SHA-256 have generic quantum speedups, not Shor breaks. Recorded traffic confidentiality needs a PQ/hybrid key-establishment migration. |
+| Node/service/finality authorization | Ed25519 transport/service identities and secp256k1 service controls/finality pins | Curve signatures are Shor-vulnerable. Separate local trust pins from consensus authorization, but migrate both. |
+| Wallet storage | Argon2id, XChaCha20-Poly1305, HMAC/SHA-2 | No known Shor break. Grover gives a generic quadratic search speedup; preserve high-entropy keys and review security margins. |
+| Hashes and identifiers | SHA-256, BLAKE2b-256, HASH160, Merkle commitments | Not Shor-vulnerable. Quantum search reduces preimage security; collision security also has a generic quantum reduction. Review digest size, domains, tree rules, and long-term security margin as part of any new protocol. |
+| Proof of work | RandomX | Not a public-key discrete-log construction. Quantum search may accelerate idealized search quadratically; memory-hard execution changes practical economics but does not prove immunity. Reassess difficulty/attack economics rather than describe it as quantum-proof. |
+
+The main consensus touchpoints include `crates/v6` transaction verification,
+`crates/chain` service authorization and chain rules, `crates/wallet` key
+derivation and scanning, `crates/address` receiver formats, and
+`crates/node/src/transport/encrypted.rs` Noise transport. The current v6 verifier
+accepts transparent ECDSA scripts and Ironwood/Orchard-family proof bundles.
+
+## Standards and design evidence
+
+- NIST FIPS 204 standardizes ML-DSA for digital signatures and states it is
+  believed secure against large-scale quantum adversaries. NIST currently lists
+  minor errata for a future correction; implementations must track the standard
+  and errata rather than pinning an unchecked draft.
+- NIST FIPS 205 standardizes SLH-DSA, a stateless hash-based signature derived
+  from SPHINCS+. It provides a hash-based alternative with different signature
+  size and performance tradeoffs from ML-DSA.
+- NIST FIPS 203 standardizes ML-KEM for establishing shared secrets. A KEM is
+  not a signature scheme and does not replace transaction authorization.
+- The Zcash post-quantum design work is explicitly a proposal with multiple
+  proof and commitment candidates; no design decision has been adopted there.
+  Monario must not copy a research candidate into consensus as if it were a
+  production-ready standard.
+
+## Recommended migration direction
+
+### Candidate comparison and first executable experiment (7 December 2026)
+
+The private-pool choice is now narrowed to two research candidates, but neither
+is a drop-in replacement for Monario's current Orchard-shaped pool:
+
+| Candidate | Fit | Evidence and limitation |
+|---|---|---|
+| MatRiCT+ | Closest of these candidates to Monario's UTXO-style private payments: a lattice-based RingCT design with linkable spends and hidden amounts. | Peer-reviewed at IEEE S&P 2022; its paper reports 2–18x shorter proofs and 3–11x faster execution than its MatRiCT predecessor, depending on transaction shape. It still needs a full mapping to Monario's receiver, nullifier, commitment, balance, fee, and wallet-scanning rules. Those paper benchmarks are not Monario measurements. |
+| Lether | Account-based private balances; can coexist conceptually with a transparent UTXO pool, but changes the private state model. | ACM CCS 2026 reports an evaluated artifact and sub-second proof generation/verification, with proofs around 51 KB in its described typical transaction. Account refresh and an account-based state model make it a larger protocol redesign. |
+
+MatRiCT+ is therefore the closer research starting point, not a selected
+production protocol. Its paper's own implementation link could not be inspected
+in this environment. A separate public implementation labels itself a toy and
+documents unsupported transaction shapes and a dependency bug; it is unsuitable
+for Monario consensus without replacement, verification, and audit. Lether's
+authors report an ACM artifact, but that artifact has not been reproduced here.
+
+The Post-Quantum Zcash design work is useful current comparative research, not
+an adopted protocol: its own site says no design has been selected and Kishu is
+unimplemented. Its Ragu analysis also calls out open zero-knowledge/security
+obligations. Do not describe that work as a ready-to-deploy shielded pool.
+
+An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node crate also has a non-default `pq-testnet` feature that stores an independently generated ML-DSA-65 peer identity inside the existing encrypted identity envelope. It supports upgrading a legacy identity store and preserves the PQ key through configuration changes and password rotation. With explicit `--pq-config`, an opt-in PQ-only TLS transport path wraps the existing application P2P protocol and rejects fallback to Noise. This is an experimental testnet-only transport path; the default binary/path still uses Noise. Neither path changes transaction authorization, wallet keys, shielded proofs, or consensus. It is not a chain-wide PQ upgrade. The transport experiment tests
+all three FIPS 204 parameter sets' key/signature sizes and signature round
+trips, plus ML-DSA-65 rejection of changed messages, wrong keys, and a mutated
+signature. It also tests ML-KEM-768 shared-secret agreement, encoded key and
+ciphertext sizes, and implicit rejection after ciphertext mutation. It is
+intentionally excluded from the production workspace and consensus. Its pinned
+rustls/AWS-LC TLS 1.3 test also completes an X25519MLKEM768 handshake and
+verifies the negotiated hybrid group at both ends. Both peers send ML-DSA-65
+identity proofs through the encrypted channel; signatures bind the TLS
+exporter, both pinned test keys, the test network profile, and each peer's
+client/server role. The test rejects a modified profile, an incorrect identity
+pin, and a classical-only client connecting to a hybrid-only server. The
+callable blocking TCP transport API in `tools/pq-prototype/src/transport.rs`
+also has loopback tests of its versioned peer-ID/key exchange, mutual
+exporter-bound ML-DSA proofs, profile/pin rejection, and application-stream
+gating. This remains an isolated thread-level prototype with generated keys
+and certificates, not a two-process node test or a migration of Monario's
+Noise wire protocol. Both
+RustCrypto `ml-dsa` 0.1.2 and `ml-kem` 0.3.4 document that they have not been
+independently audited, so these are API/behavior experiments only, not
+cryptographic approval. On this Windows 11 x64 host (Intel Core i9-14900K, Rust
+1.96.0), the latest release run reported:
+
+| Algorithm | Public key | Signature | Keygen | Median hedged sign | Median verify |
+|---|---:|---:|---:|---:|---:|
+| ML-DSA-44 | 1,312 B | 2,420 B | 778 μs | 1,094 μs | 174 μs |
+| ML-DSA-65 | 1,952 B | 3,309 B | 1,112 μs | 1,563 μs | 261 μs |
+| ML-DSA-87 | 2,592 B | 4,627 B | 1,478 μs | 2,137 μs | 394 μs |
+| Monario secp256k1 ECDSA local baseline | 33 B compressed | 70 B DER | — | 157 μs | 138 μs |
+
+ML-KEM-768: 1,184-byte encapsulation key, 1,088-byte ciphertext, 248 μs
+key generation, 155 μs median encapsulation, and 204 μs median decapsulation.
+
+Signing and verification use 101 iterations; key generation is one sample.
+ML-KEM uses 101 encapsulation/decapsulation iterations. The ML-DSA-65 key and
+signature are about 59x and 47x larger than this ECDSA encoding, with about 10x
+signing and 1.9x verification time in this run. Timings are microbenchmarks and
+vary between runs; they do not imply equivalent security levels or predict
+transaction, wallet, or node throughput.
+
+For node transport, the standards path has advanced: RFC 10024 specifies
+X25519MLKEM768 (and two other PQ/T combinations) for TLS 1.3, using the hybrid
+key-exchange framework in RFC 9954. This is a strong candidate to evaluate
+against Monario's current custom Noise XX transport. It is not wire-compatible
+with Noise and cannot be swapped into the existing protocol without changing
+the handshake, identity authentication, transcript binding, downgrade rules,
+framing, and interoperability profile. ML-KEM itself does not authenticate
+peer identity. The TLS test's ML-DSA proof demonstrates a possible separately
+pinned authentication layer for the prototype only; it does not define a
+production node identity or pin-management scheme.
+Run it with:
+
+```sh
+cargo test --locked --manifest-path tools/pq-prototype/Cargo.toml
+cargo run --release --locked --manifest-path tools/pq-prototype/Cargo.toml
+```
+
+The lockfile pins the prototype dependencies; use `--locked` for repeatable
+test runs. The TLS tests use a generated local test certificate and pin
+X25519MLKEM768 as the only key-exchange group on both endpoints. The transport
+API's ML-DSA identity proof uses temporary generated test keys; no production
+identity format or pin-management scheme has been selected. It does not validate
+production certificate issuance, persistent peer keys, cross-process
+interoperability, Monario connection framing, or a Noise-compatible migration.
+
+The benchmark reports local ML-DSA key-generation time and median hedged signing
+and verification time over 101 iterations, alongside a fixed-key ECDSA local
+baseline; it also reports ML-KEM-768 key generation and median encapsulation /
+decapsulation time. Its benchmark does not measure hybrid handshake or peer
+authentication costs, transaction verification, block growth, wallet
+derivation/backup, or constant-time and side-channel properties. Record
+hardware, OS, compiler, and exact crate lockfile when using results for
+comparisons.
+
+Verification on 7 December 2026: the isolated prototype suite passed (6/6),
+including actual loopback TCP use of the transport API, X25519MLKEM768-only
+negotiation, peer-key pin checks, profile mismatch rejection, and no classical
+fallback. `cargo fmt --manifest-path tools/pq-prototype/Cargo.toml -- --check`
+also passed. These are development checks, not a release or activation gate.
+The full `cargo test --workspace --locked` run passed the 297 node tests and
+the completed chain, transaction, wallet-storage, address, PoW, CLI, and launch
+groups, but the wallet-CLI library group finished 100 passed / 6 failed. One
+transaction-construction failure was rerun alone and reproduced
+(`full_cli_constructs_and_validates_after_production_coinbase_maturity`,
+`Transaction` at `crates/wallet-cli/src/transaction_tests.rs:644`), with the
+underlying `ImmatureCoinbase` reason confirmed during diagnosis: that fixture
+mines 100 blocks while production maturity is 240. The two operator fixture
+failures similarly start from 133 blocks despite using production maturity. Two
+scan assertions still expect the prior cache/address-window behavior (the current
+code explicitly rebuilds a corrupt cache and expands scanning to all issued
+addresses). The remaining failure is the Windows held-database-owner test, where
+the concurrent scan unexpectedly succeeds; its locking expectation needs a
+separate cross-platform investigation. These pre-existing test/fixture issues
+were not folded into the PQ prototype changes. Therefore the full workspace is
+not green and these results are not a release gate.
+
+### Research conclusion (5 December 2026)
+
+There is no reviewed, production-ready drop-in private pool that can safely
+replace Ironwood in this codebase today. NIST-standardized primitives address
+signatures and key establishment, but they do not provide the full private
+transaction proof, commitment, nullifier, and balance-conservation protocol.
+The current public Zcash PQ work compares candidate hash-based and lattice-based
+systems; it explicitly includes experimental designs and open security analyses.
+One current study notes outstanding zero-knowledge proof obligations for its
+Ragu-based lattice path. Therefore this project must not select that candidate
+or another research prototype solely from benchmark charts.
+
+For transparent authorization, ML-DSA is the practical first prototype because
+it is a NIST-standardized general-purpose signature. SLH-DSA is a valuable
+hash-based alternative to benchmark, especially for independent-assumption
+diversity, but its signature and signing costs must be measured for transaction
+and block limits. Neither algorithm is hereby adopted as a consensus rule.
+For encrypted peer sessions, ML-KEM is the relevant standardized primitive, but
+the FIPS 203 page currently carries an errata notice and a KEM does not
+authenticate peers. Any transport design must address authentication and
+downgrade resistance separately.
+
+Accordingly, the safe implementation sequence is: first specify and prototype
+the transparent PQ output and wallet key format behind a new isolated testnet
+profile; in parallel define the private pool from a reviewed hash-based or
+lattice-based proof/commitment stack; then migrate node transports and other
+operator keys; finally integrate all selected components under one new
+consensus profile and run multi-client testnet audits before any launch. Do not
+advertise the existing chain as post-quantum secure during this transition.
+
+### 1. Define a new, versioned protocol before implementation
+
+Create a public protocol specification for a new consensus version and address
+namespace. Specify canonical encodings, domain separation, limits, signing
+preimages, transaction IDs, fee accounting, tree construction, nullifiers,
+proof verification, wallet backup/derivation, and rejection behavior. Keep old
+and new network identities distinct until a reviewed activation is coordinated.
+
+### 2. Transparent funds
+
+Prototype a new transparent output type with post-quantum spend authorization.
+Evaluate NIST ML-DSA and SLH-DSA for verification cost, signature/public-key
+size, script and block growth, hardware-wallet feasibility, deterministic backup
+and derivation, and implementation maturity. Do not assume either scheme drops
+into a current 5 MB block / 2 MB transaction profile unchanged. Define a
+wallet-supported, explicit migration transaction from legacy secp256k1 outputs
+to the new output type while the old keys are still safe.
+
+The migration specification must decide what happens to old funds not migrated
+by a cutoff. Freezing, recovery, or continued legacy spending is a social and
+consensus decision with serious ownership implications; do not silently choose
+one in code.
+
+### 3. Private funds
+
+Keep the Ironwood v3 note recoverability property as a migration input. Design a
+new shielded pool whose authorization, key agreement/note encryption,
+commitments, nullifiers, and zero-knowledge proof soundness all have explicitly
+reviewed post-quantum assumptions. A PQ signature alone is insufficient if the
+proof system or commitment tree remains curve-based.
+
+Compare candidate hash-based and lattice-based proof/commitment systems on
+security reductions, circuit expressiveness, proof size, verifier cost, prover
+memory/time, recursion, batching, wallet scanning, and privacy leakage. Define
+how existing Ironwood notes migrate or recover without creating value or
+allowing forged notes. This is a research and protocol-design gate, not a
+library-selection task.
+
+### 4. Nodes, operators, and communications
+
+Version Noise/P2P, remote scan, mining-pool, service-control and finality-pin
+formats. For new transport sessions, evaluate a hybrid classical plus ML-KEM
+handshake during a transition, with transcript binding, authenticated peer
+identity, downgrade prevention, bounded parsing, and key rotation. Define a
+separate PQ authentication strategy; ML-KEM alone does not authenticate a peer.
+Replace curve-based service/operator authorization where it affects consensus.
+Do not let legacy and new protocols silently negotiate down.
+
+For the current node transport, prototype standards-based X25519MLKEM768 TLS 1.3
+before considering a custom Noise hybrid. Test two independently configured
+nodes with exact hybrid suite pinning, authenticated peer identities, transcript
+binding, altered/replayed handshake messages, wrong network/profile identities,
+and forced classical-only negotiation. A PQ KEM handshake by itself is not
+authenticated and must not silently authorize a peer. If custom Noise is kept,
+the hybrid Noise construction and its security argument require separate
+expert review; do not concatenate two shared secrets ad hoc.
+The current transport-only testnet-v2 profile proposal is documented in
+[`pq-testnet-v2-transport-proposal.md`](pq-testnet-v2-transport-proposal.md).
+
+### 5. Hashes, wallet derivation, and proof of work
+
+Set a stated post-quantum security target for hash preimages and collisions;
+choose digest lengths and domain-separated identifiers accordingly. Recompute
+block, transaction, address, commitment-tree, nullifier, and profile encodings
+as one versioned design. Define new seed-to-key derivation for PQ keys and a
+recoverable backup format; never reinterpret existing secp256k1 scalars as PQ
+secret keys. Model quantum search against RandomX and the difficulty adjustment,
+but avoid claiming any proof-of-work algorithm is immune to quantum search.
+
+## Required rollout gates
+
+1. Publish the threat model, draft spec, cryptographic assumptions, data-size
+   estimates, and migration policy for community review.
+2. Select algorithms only after review of standards, mature implementations,
+   constant-time behavior, side-channel exposure, licensing, and independent
+   cryptanalysis. Record exact versions and errata status.
+3. Build isolated prototypes and cross-implementation test vectors. Benchmark
+   node validation, wallet signing/scanning, network bandwidth, block capacity,
+   and memory under adversarial inputs.
+4. Add a new consensus version and address types behind a new testnet profile.
+   Exercise reorgs, malformed/oversized signatures and proofs, migration,
+   recovery, wallet restore, and mixed-version rejection.
+5. Obtain independent protocol and implementation audits; publish findings and
+   remediation. Coordinate node, wallet, miner, explorer, exchange, and release
+   readiness before any mainnet activation height is chosen.
+6. Ship an explicit user migration path with clear balance accounting and
+   backups. Monitor activation and retain documented historical validation.
+
+## Minimum isolated testnet-v2 matrix
+
+1. **Identity separation:** old testnet root/profile and new PQ testnet root/profile
+   are distinct; nodes, wallets, signed transactions, checkpoints, and receipts
+   reject cross-profile replay.
+2. **Transparent authorization:** publish test vectors for canonical PQ output
+   bytes, signing preimages, ML-DSA keys/signatures, malformed encodings, wrong
+   keys, altered messages, expiry, and fee accounting. Measure maximum serialized
+   block/input sizes and full node verification, not only signature speed.
+3. **Migration:** move legacy outputs only through explicit, value-conserving
+   transactions. Test duplicate spends, reorgs, partial migration, restore from
+   old backups, and keys whose public key is already exposed.
+4. **Shielded pool:** independently implement and cross-check proofs, notes,
+   commitments, nullifiers, encryption, balance conservation, and wallet scan
+   vectors. Reject malformed and oversized proofs before expensive verification.
+5. **Network:** use the selected standards-based hybrid handshake and a separately
+   reviewed identity-authentication design. Test cross-implementation handshake
+   vectors, replay, transcript mutation, downgrade attempts, wrong profile pins,
+   reconnects, rekeys, and authenticated traffic after negotiation.
+6. **Consensus operation:** run two or more test nodes through sync, transaction
+   relay, mining, restart, reorg, old/new version combinations, and adversarial
+   resource limits. No activation claims until the full workspace and protocol
+   suites pass and independent reviewers sign off.
+
+## Security claims
+
+Use “post-quantum resistant under [named assumptions and security level]” rather
+than “quantum-proof.” No design can promise security against every future
+quantum algorithm, implementation bug, side channel, or cryptanalytic advance.
+The migration must preserve the existing priorities: consensus safety, no
+unauthorized issuance, user control of funds, privacy, and availability.
+
+## References
+
+- [NIST FIPS 203: ML-KEM](https://csrc.nist.gov/pubs/fips/203/final)
+- [NIST SP 800-227: Recommendations for Key-Encapsulation Mechanisms](https://csrc.nist.gov/pubs/sp/800/227/final)
+- [RustCrypto ML-KEM 0.3.4 security notice](https://docs.rs/ml-kem/0.3.4/ml_kem/)
+- [RFC 10024: PQ/T hybrid key agreement for TLS 1.3](https://www.rfc-editor.org/rfc/rfc10024.html)
+- [RFC 9954: Hybrid Key Exchange in TLS 1.3](https://www.rfc-editor.org/rfc/rfc9954.html)
+- [NIST FIPS 204: ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
+- [NIST FIPS 205: SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final)
+- [NIST SP 800-227: Recommendations for Key-Encapsulation Mechanisms](https://csrc.nist.gov/pubs/sp/800/227/final)
+- [Post-Quantum Zcash design work](https://zcash.github.io/pqzcash/index.html)
+- [Ironwood quantum recoverability](https://zcash.github.io/ironwood/concepts/quantum-recoverability.html)
+- [Post-Quantum Zcash proof systems](https://zcash.github.io/pqzcash/proof-systems.html)
+- [MatRiCT+ (IEEE S&P 2022)](https://doi.org/10.1109/SP46214.2022.9833655)
+- [Public MatRiCT/MatRiCT+ toy implementation and its limitations](https://github.com/GoldSaintEagle/RingCT_Implementation)
+- [Lether (ACM CCS 2026)](https://doi.org/10.1145/3830454.3832716)
+- [Post-Quantum Zcash design repository](https://zcash.github.io/pqzcash/)
+- [RustCrypto ML-DSA 0.1.2 security notice](https://docs.rs/ml-dsa/0.1.2/ml_dsa/)
+- [RFC 9958: Post-Quantum Cryptography for Engineers](https://www.rfc-editor.org/rfc/rfc9958.html)

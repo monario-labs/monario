@@ -1,0 +1,20 @@
+[package]
+name = "monario-pq-signature-prototype"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+getrandom = "=0.4.4"
+ml-dsa = { version = "=0.1.2", features = ["getrandom", "zeroize"] }
+ml-kem = { version = "=0.3.4", features = ["getrandom", "zeroize"] }
+secp256k1 = "=0.33.1"
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+sha2 = "=0.10.9"
+zeroize = "=1.9.2"
+
+[dev-dependencies]
+rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "crypto", "ring"] }
+

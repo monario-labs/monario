@@ -1,0 +1,132 @@
+use ml_dsa::signature::RandomizedSigner;
+use ml_dsa::{
+    ExpandedSigningKey, Generate, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, SignatureEncoding,
+    Verifier,
+};
+use ml_kem::{
+    MlKem768,
+    kem::{Decapsulate, Encapsulate, Kem, KeyExport},
+};
+use std::time::{Duration, Instant};
+
+fn median(mut samples: Vec<Duration>) -> Duration {
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+fn benchmark_mldsa<P: MlDsaParams>(name: &str) {
+    const ITERATIONS: usize = 101;
+    let message = b"Monario PQ output authorization prototype v1";
+
+    let start = Instant::now();
+    let signing_key = ml_dsa::SigningKey::<P>::generate();
+    let keygen = start.elapsed();
+    let expanded = ExpandedSigningKey::<P>::from_seed(signing_key.as_seed());
+    let verifying_key = expanded.verifying_key();
+    let mut rng = getrandom::SysRng;
+    let mut signing = Vec::with_capacity(ITERATIONS);
+    let mut verifying = Vec::with_capacity(ITERATIONS);
+    let mut signature_bytes = 0;
+
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let signature = expanded
+            .try_sign_with_rng(&mut rng, message)
+            .expect("system randomness must be available");
+        signing.push(start.elapsed());
+        signature_bytes = signature.to_bytes().len();
+
+        let start = Instant::now();
+        verifying_key
+            .verify(message, &signature)
+            .expect("fresh signature must verify");
+        verifying.push(start.elapsed());
+    }
+
+    println!("{name}; NOT consensus-ready");
+    println!("public key bytes: {}", verifying_key.encode().len());
+    println!("signature bytes: {signature_bytes}");
+    println!("key generation: {} us", keygen.as_micros());
+    println!(
+        "hedged sign median (101): {} us",
+        median(signing).as_micros()
+    );
+    println!("verify median (101): {} us", median(verifying).as_micros());
+}
+
+fn benchmark_mlkem768() {
+    const ITERATIONS: usize = 101;
+    let start = Instant::now();
+    let (decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+    let keygen = start.elapsed();
+    let mut encapsulating = Vec::with_capacity(ITERATIONS);
+    let mut decapsulating = Vec::with_capacity(ITERATIONS);
+    let mut ciphertext_bytes = 0;
+
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let (ciphertext, sender_key) = encapsulation_key.encapsulate();
+        encapsulating.push(start.elapsed());
+        ciphertext_bytes = ciphertext.len();
+
+        let start = Instant::now();
+        let receiver_key = decapsulation_key.decapsulate(&ciphertext);
+        decapsulating.push(start.elapsed());
+        assert_eq!(sender_key, receiver_key);
+    }
+
+    println!("ML-KEM-768 isolated prototype; NOT network-ready");
+    println!(
+        "encapsulation public key bytes: {}",
+        encapsulation_key.to_bytes().len()
+    );
+    println!("ciphertext bytes: {ciphertext_bytes}");
+    println!("key generation: {} us", keygen.as_micros());
+    println!(
+        "encapsulation median (101): {} us",
+        median(encapsulating).as_micros()
+    );
+    println!(
+        "decapsulation median (101): {} us",
+        median(decapsulating).as_micros()
+    );
+}
+
+fn main() {
+    benchmark_mlkem768();
+    benchmark_mldsa::<MlDsa44>("ML-DSA-44 isolated prototype");
+    benchmark_mldsa::<MlDsa65>("\nML-DSA-65 isolated prototype");
+    benchmark_mldsa::<MlDsa87>("\nML-DSA-87 isolated prototype");
+
+    const ITERATIONS: usize = 101;
+
+    let secret = secp256k1::SecretKey::from_secret_bytes([7; 32]).expect("fixed benchmark key");
+    let public = secp256k1::PublicKey::from_secret_key(&secret);
+    let digest = secp256k1::Message::from_digest([9; 32]);
+    let mut ecdsa_signing = Vec::with_capacity(ITERATIONS);
+    let mut ecdsa_verifying = Vec::with_capacity(ITERATIONS);
+    let mut ecdsa_signature_bytes = 0;
+
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let signature = secp256k1::ecdsa::sign(digest, &secret);
+        ecdsa_signing.push(start.elapsed());
+        ecdsa_signature_bytes = signature.serialize_der().len();
+
+        let start = Instant::now();
+        secp256k1::ecdsa::verify(&signature, digest, &public).expect("fresh signature must verify");
+        ecdsa_verifying.push(start.elapsed());
+    }
+
+    println!("\nsecp256k1 ECDSA local baseline; same host/compiler");
+    println!("compressed public key bytes: {}", public.serialize().len());
+    println!("DER signature bytes: {ecdsa_signature_bytes}");
+    println!(
+        "sign median (101): {} us",
+        median(ecdsa_signing).as_micros()
+    );
+    println!(
+        "verify median (101): {} us",
+        median(ecdsa_verifying).as_micros()
+    );
+}

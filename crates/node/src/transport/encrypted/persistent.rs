@@ -7,6 +7,8 @@ use crate::{
     Clock, Error, Node,
     transport::{PeerTarget, TcpConfig, TcpDriver},
 };
+#[cfg(feature = "pq-testnet")]
+use crate::transport::{PqTcpConfig, PqTcpDriver};
 pub use config::TrustedPeers;
 use rusqlite::Connection;
 use std::{
@@ -85,6 +87,7 @@ impl IdentityDirectory {
 pub struct IdentityStore {
     db: Connection,
     identity: Identity,
+    pq_identity: Option<crate::transport::PqIdentity>,
     config: TrustedPeers,
     header: crypto::Header,
     key: Zeroizing<[u8; 32]>,
@@ -115,6 +118,11 @@ impl IdentityStore {
         identity: Identity,
         hook: impl FnMut(bool),
     ) -> Result<Self, StoreError> {
+        #[cfg(feature = "pq-testnet")]
+        let pq_identity: Option<crate::transport::PqIdentity> =
+            Some(crate::transport::PqIdentity::generate().map_err(|_| StoreError::Entropy)?);
+        #[cfg(not(feature = "pq-testnet"))]
+        let pq_identity: Option<crate::transport::PqIdentity> = None;
         config.valid_identity(identity.public_key())?;
         let header = crypto::Header {
             checkpoint: Checkpoint {
@@ -125,12 +133,22 @@ impl IdentityStore {
             salt: crypto::random()?,
         };
         let key = crypto::derive(password, &header.salt)?;
-        let envelope = crypto::seal(header, &key, &identity, &config)?;
+        let pq_payload = pq_identity
+            .as_ref()
+            .and_then(|identity| identity.storage_payload());
+        let envelope = crypto::seal(
+            header,
+            &key,
+            &identity,
+            &config,
+            pq_payload.as_deref().map(Vec::as_slice),
+        )?;
         let mut db = sqlite::connect(&dir.path(name)?, true)?;
         sqlite::write(&mut db, &envelope, true, hook)?;
         Ok(Self {
             db,
             identity,
+            pq_identity,
             config,
             header,
             key,
@@ -147,10 +165,11 @@ impl IdentityStore {
         let envelope = sqlite::read(&db)?;
         let header = crypto::header(&envelope, expected)?;
         let key = crypto::derive(password, &header.salt)?;
-        let (identity, config) = crypto::open(&envelope, header, &key)?;
+        let (identity, config, pq_identity) = crypto::open(&envelope, header, &key)?;
         Ok(Self {
             db,
             identity,
+            pq_identity,
             config,
             header,
             key,
@@ -175,6 +194,46 @@ impl IdentityStore {
         self.identity
             .derive(domain)
             .map_err(|_| StoreError::Invalid)
+    }
+    /// Independent ML-DSA-65 node identity for an opt-in PQ testnet build.
+    /// Older identity files have no PQ key until explicitly provisioned.
+    pub fn pq_identity(&self) -> Option<&crate::transport::PqIdentity> {
+        self.pq_identity.as_ref()
+    }
+    /// Provision a fresh independent PQ identity into the encrypted store.
+    /// This advances the store revision; the legacy node key and peer pins stay
+    /// unchanged. It is unavailable in default non-PQ builds.
+    pub fn provision_pq_identity(&mut self) -> Result<Checkpoint, StoreError> {
+        #[cfg(feature = "pq-testnet")]
+        {
+            self.ready()?;
+            if self.pq_identity.is_some() {
+                return Err(StoreError::Invalid);
+            }
+            let identity =
+                crate::transport::PqIdentity::generate().map_err(|_| StoreError::Entropy)?;
+            let pq_payload = identity.storage_payload().ok_or(StoreError::Invalid)?;
+            let mut header = self.header;
+            header.checkpoint.revision = header
+                .checkpoint
+                .revision
+                .checked_add(1)
+                .ok_or(StoreError::Capacity)?;
+            self.persist(
+                &self.config.clone(),
+                header,
+                &self.key.clone(),
+                Some(pq_payload),
+                |_| {},
+            )?;
+            self.pq_identity = Some(identity);
+            self.header = header;
+            Ok(header.checkpoint)
+        }
+        #[cfg(not(feature = "pq-testnet"))]
+        {
+            Err(StoreError::UnsupportedEngine)
+        }
     }
     pub fn configuration(&self) -> Result<&TrustedPeers, StoreError> {
         self.ready()?;
@@ -202,7 +261,11 @@ impl IdentityStore {
             .revision
             .checked_add(1)
             .ok_or(StoreError::Capacity)?;
-        self.persist(&config, header, &self.key.clone(), hook)?;
+        let pq_payload = self
+            .pq_identity
+            .as_ref()
+            .and_then(|identity| identity.storage_payload());
+        self.persist(&config, header, &self.key.clone(), pq_payload, hook)?;
         self.config = config;
         self.header = header;
         Ok(header.checkpoint)
@@ -224,7 +287,11 @@ impl IdentityStore {
             .checked_add(1)
             .ok_or(StoreError::Capacity)?;
         let key = crypto::derive(password, &header.salt)?;
-        self.persist(&self.config.clone(), header, &key, hook)?;
+        let pq_payload = self
+            .pq_identity
+            .as_ref()
+            .and_then(|identity| identity.storage_payload());
+        self.persist(&self.config.clone(), header, &key, pq_payload, hook)?;
         self.key = key;
         self.header = header;
         Ok(header.checkpoint)
@@ -234,9 +301,16 @@ impl IdentityStore {
         config: &TrustedPeers,
         header: crypto::Header,
         key: &[u8; 32],
+        pq_payload: Option<Zeroizing<Vec<u8>>>,
         hook: impl FnMut(bool),
     ) -> Result<(), StoreError> {
-        let envelope = crypto::seal(header, key, &self.identity, config)?;
+        let envelope = crypto::seal(
+            header,
+            key,
+            &self.identity,
+            config,
+            pq_payload.as_deref().map(Vec::as_slice),
+        )?;
         let result = sqlite::write(&mut self.db, &envelope, false, hook);
         if result.is_err() {
             self.poisoned = true;
@@ -247,6 +321,20 @@ impl IdentityStore {
     /// Construction opens no sockets and configures no automatic identity/pin changes.
     pub fn into_driver(self) -> Result<PersistentDriver, StoreError> {
         self.into_driver_with_seeds(Vec::new())
+    }
+    /// Construct an explicitly PQ-only testnet driver. The PQ identity must
+    /// already be provisioned in this encrypted identity store.
+    #[cfg(feature = "pq-testnet")]
+    pub fn into_pq_driver(self, config: PqTcpConfig) -> Result<PersistentDriver, StoreError> {
+        self.ready()?;
+        if self.pq_identity.is_none() {
+            return Err(StoreError::UnsupportedEngine);
+        }
+        let driver = PqTcpDriver::new(config).map_err(|_| StoreError::Invalid)?;
+        Ok(PersistentDriver {
+            store: self,
+            driver: ActiveDriver::Pq(driver),
+        })
     }
     /// Add verified bootstrap targets to this run's dial plan. The sealed
     /// operator configuration and advertised peers never include these targets.
@@ -277,13 +365,19 @@ impl IdentityStore {
         .map_err(|_| StoreError::Invalid)?;
         Ok(PersistentDriver {
             store: self,
-            driver,
+            driver: ActiveDriver::Legacy(driver),
         })
     }
 }
+
+enum ActiveDriver {
+    Legacy(TcpDriver),
+    #[cfg(feature = "pq-testnet")]
+    Pq(PqTcpDriver),
+}
 pub struct PersistentDriver {
     store: IdentityStore,
-    driver: TcpDriver,
+    driver: ActiveDriver,
 }
 impl PersistentDriver {
     pub fn checkpoint(&self) -> Result<Checkpoint, StoreError> {
@@ -308,7 +402,14 @@ impl PersistentDriver {
         if node.profile != self.store.header.checkpoint.profile {
             return Err(Error::Configuration);
         }
-        self.driver.run_with(node, stop, tick)
+        match &self.driver {
+            ActiveDriver::Legacy(driver) => driver.run_with(node, stop, tick),
+            #[cfg(feature = "pq-testnet")]
+            ActiveDriver::Pq(driver) => {
+                let identity = self.store.pq_identity.as_ref().ok_or(Error::Configuration)?;
+                driver.run_with(node, identity, stop, tick)
+            }
+        }
     }
 }
 /// Generic errors contain no passwords, keys, paths, SQL or filesystem diagnostics.

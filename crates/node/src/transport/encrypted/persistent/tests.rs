@@ -59,9 +59,12 @@ fn bootstrap_seeds_are_bounded_and_do_not_replace_sealed_operator_peers() {
         driver.store.configuration().unwrap().peers(),
         std::slice::from_ref(&manual)
     );
-    assert_eq!(driver.driver.config.connect.len(), 32);
-    assert_eq!(driver.driver.config.connect[0], manual);
-    assert_eq!(driver.driver.config.connect[1], candidate(30, peer_key(30)));
+    let ActiveDriver::Legacy(legacy) = &driver.driver else {
+        panic!("legacy seeds must construct the legacy transport");
+    };
+    assert_eq!(legacy.config.connect.len(), 32);
+    assert_eq!(legacy.config.connect[0], manual);
+    assert_eq!(legacy.config.connect[1], candidate(30, peer_key(30)));
     assert_eq!(driver.checkpoint().unwrap().revision, 0);
 }
 
@@ -261,6 +264,7 @@ fn tampered_envelopes_and_authenticated_plaintext_fail_closed() {
         &store.key,
         &Identity::from_secret(Zeroizing::new([8; 32])),
         &store.config,
+        None,
     )
     .unwrap();
     assert!(crypto::open(&wrong_identity, store.header, &store.key).is_err());
@@ -269,12 +273,67 @@ fn tampered_envelopes_and_authenticated_plaintext_fail_closed() {
         &store.key,
         &store.identity,
         &TrustedPeers::empty([3; 32]),
+        None,
     )
     .unwrap();
     assert!(crypto::open(&wrong_profile, store.header, &store.key).is_err());
     let self_pin = peers(7);
-    let bytes = crypto::seal(store.header, &store.key, &store.identity, &self_pin).unwrap();
+    let bytes = crypto::seal(store.header, &store.key, &store.identity, &self_pin, None).unwrap();
     assert!(crypto::open(&bytes, store.header, &store.key).is_err());
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_identity_upgrade_is_independent_encrypted_and_persistent() {
+    let _serial = VAULT.lock().unwrap();
+    let (_temp, dir, mut store) = fixture();
+    let legacy = crypto::seal(
+        store.header,
+        &store.key,
+        &store.identity,
+        &store.config,
+        None,
+    )
+    .unwrap();
+    sqlite::write(&mut store.db, &legacy, false, |_| {}).unwrap();
+    drop(store);
+
+    let mut store = IdentityStore::open(
+        &dir,
+        "peer",
+        &password(),
+        Checkpoint {
+            profile: PROFILE,
+            public_key: identity().public_key(),
+            revision: 0,
+        },
+    )
+    .unwrap();
+    assert!(store.pq_identity().is_none());
+    let old_revision = store.checkpoint().unwrap().revision;
+    let new_checkpoint = store.provision_pq_identity().unwrap();
+    assert_eq!(new_checkpoint.revision, old_revision + 1);
+    let public_key = store.pq_identity().unwrap().public_key();
+    let peer_id = store.pq_identity().unwrap().peer_id();
+    let protected_identity = store.pq_identity().unwrap().storage_payload().unwrap();
+    let envelope = sqlite::read(&store.db).unwrap();
+    assert!(
+        !envelope
+            .windows(protected_identity.len())
+            .any(|window| window == protected_identity.as_slice())
+    );
+    drop(protected_identity);
+    let config_checkpoint = store.replace_configuration(peers(12)).unwrap();
+    let rotated_checkpoint = store.change_password(&next_password()).unwrap();
+    assert_eq!(rotated_checkpoint.revision, config_checkpoint.revision + 1);
+    drop(store);
+
+    let reopened = IdentityStore::open(&dir, "peer", &next_password(), rotated_checkpoint).unwrap();
+    assert_eq!(reopened.pq_identity().unwrap().public_key(), public_key);
+    assert_eq!(reopened.pq_identity().unwrap().peer_id(), peer_id);
+    assert_eq!(reopened.checkpoint().unwrap(), rotated_checkpoint);
+    assert_eq!(reopened.configuration().unwrap(), &peers(12));
+    assert!(IdentityStore::open(&dir, "peer", &password(), new_checkpoint).is_err());
 }
 
 #[test]
@@ -442,6 +501,33 @@ fn persisted_identity_interoperates_and_driver_keeps_exclusive_owner_without_net
         b.inner.stream.advance(ms).unwrap();
     }
     assert!(a.inner.stream.established && b.inner.stream.established);
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn persisted_pq_driver_requires_the_persisted_identity_and_stops_without_network() {
+    let _serial = VAULT.lock().unwrap();
+    let temp = private_tempdir();
+    let dir = IdentityDirectory::open(temp.path()).unwrap();
+    let (_node_dir, mut node) = crate::tests::node();
+    let config = TrustedPeers::empty(node.profile);
+    let store = IdentityStore::create(&dir, "pq-runtime", &password(), config).unwrap();
+    assert!(store.pq_identity().is_some());
+    let checkpoint = store.checkpoint().unwrap();
+    let driver = store
+        .into_pq_driver(crate::transport::PqTcpConfig {
+            consensus_profile: node.profile,
+            listen: None,
+            connect: vec![],
+        })
+        .unwrap();
+    assert_eq!(driver.checkpoint().unwrap(), checkpoint);
+    assert!(IdentityStore::open(&dir, "pq-runtime", &password(), checkpoint).is_err());
+    driver.run(&mut node, &AtomicBool::new(true)).unwrap();
+    assert!(node.stopped());
+    drop(driver);
+    let reopened = IdentityStore::open(&dir, "pq-runtime", &password(), checkpoint).unwrap();
+    assert!(reopened.pq_identity().is_some());
 }
 
 #[test]

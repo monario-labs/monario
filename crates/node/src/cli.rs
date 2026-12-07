@@ -71,6 +71,7 @@ enum Action {
     Version,
     Create,
     Info,
+    PqIdentityProvision,
     Peers,
     Password,
     ChainInit,
@@ -97,6 +98,7 @@ pub struct Command {
     action: Action,
     directory: PathBuf,
     profile: [u8; 32],
+    pq_config: Option<String>,
     checkpoint: Option<Checkpoint>,
     peers: Option<String>,
     manifest: Option<String>,
@@ -224,6 +226,7 @@ impl Command {
             Some("--version") => Action::Version,
             Some("identity-create") => Action::Create,
             Some("identity-info") => Action::Info,
+            Some("pq-identity-provision") => Action::PqIdentityProvision,
             Some("peers-set") => Action::Peers,
             Some("password-change") => Action::Password,
             Some("chain-init") => Action::ChainInit,
@@ -258,6 +261,7 @@ impl Command {
                     | "--public-key"
                     | "--revision"
                     | "--peers"
+                    | "--pq-config"
                     | "--manifest"
                     | "--root-ceremony"
                     | "--password-stdin"
@@ -336,6 +340,7 @@ impl Command {
             action,
             directory: PathBuf::new(),
             profile: [0; 32],
+            pq_config: None,
             checkpoint: None,
             peers: None,
             manifest: None,
@@ -394,6 +399,15 @@ impl Command {
         }
         if matches!(action, Action::Create | Action::Peers) {
             command.peers = Some(name(&text(options.remove("--peers"))?)?);
+        }
+        if matches!(action, Action::Run | Action::Mine)
+            && let Some(value) = options.remove("--pq-config")
+        {
+            let file = name(&text(Some(value))?)?;
+            if !file.ends_with(".json") {
+                return Err(Error::Arguments);
+            }
+            command.pq_config = Some(file);
         }
         if matches!(
             action,
@@ -1735,10 +1749,19 @@ fn execute_with_pool(
     ) -> Result<(), crate::Error>,
 ) -> Result<(), Error> {
     if command.action == Action::Help {
-        let help = HELP.replace(
-            "No command creates a chain database or genesis.",
-            "chain-init creates a height-zero database from a ceremony-verified root; it creates no block or mining result.",
-        );
+        let help = HELP
+            .replace(
+                "No command creates a chain database or genesis.",
+                "chain-init creates a height-zero database from a ceremony-verified root; it creates no block or mining result.",
+            )
+            .replace(
+                "Run also requires: --enable-network;",
+                "Run also requires: --enable-network; optional --pq-config NAME.json selects the strict PQ-only testnet transport (build with --features pq-testnet). PQ config is versioned and bound to the consensus profile; obtain the peer_id and certificate_fingerprint from identity-info on each node and exchange them out of band. No Noise fallback occurs. The transport upgrade does not change consensus or wallet cryptography.",
+            )
+            .replace(
+                "Existing identity: --public-key HEX --revision N",
+                "Existing identity: --public-key HEX --revision N. With a pq-testnet build, run pq-identity-provision to add a persistent PQ peer key to an older identity, then identity-info to obtain its public peer ID and certificate pin.",
+            );
         output
             .write_all(help.as_bytes())
             .map_err(|_| Error::Output)?;
@@ -1820,6 +1843,17 @@ fn execute_with_pool(
     if let Some(new) = new {
         store.change_password(&new).map_err(|_| Error::Storage)?;
     }
+    if command.action == Action::PqIdentityProvision {
+        #[cfg(feature = "pq-testnet")]
+        {
+            let checkpoint = store
+                .provision_pq_identity()
+                .map_err(|_| Error::Storage)?;
+            return receipt(checkpoint, output);
+        }
+        #[cfg(not(feature = "pq-testnet"))]
+        return Err(Error::Configuration);
+    }
     if command.action == Action::PoolVerify {
         let config = pool_server.ok_or(Error::Configuration)?;
         let identity = store
@@ -1864,6 +1898,26 @@ fn execute_with_pool(
         )
         .map_err(|_| Error::Storage)?;
         return receipt(cp, output);
+    }
+    if command.action == Action::Info {
+        let checkpoint = store.checkpoint().map_err(|_| Error::Storage)?;
+        #[cfg(feature = "pq-testnet")]
+        if let Some(identity) = store.pq_identity() {
+            return report(
+                &serde_json::json!({
+                    "profile": hex(&checkpoint.profile),
+                    "public_key": hex(&checkpoint.public_key),
+                    "revision": checkpoint.revision,
+                    "pq_transport": {
+                        "peer_id": hex(&identity.peer_id()),
+                        "certificate_fingerprint": hex(&crate::transport::pq_tls::certificate_fingerprint(identity).map_err(|_| Error::Configuration)?),
+                        "transport_profile": hex(&crate::transport::pq_tls::transport_profile(checkpoint.profile)),
+                    },
+                }),
+                output,
+            );
+        }
+        return receipt(checkpoint, output);
     }
     if command.action == Action::ChainInit {
         let manifest = manifest.ok_or(Error::Configuration)?;
@@ -2202,21 +2256,23 @@ fn execute_with_pool(
                 command.action,
                 Action::Run | Action::Mine | Action::PoolServer
             ) {
-                // Advertise only the explicitly pinned peers. No candidate is ever
-                // added to the dial plan; discovery is one-hop and operator-reviewed.
-                let local_key = store.checkpoint().map_err(|_| Error::Storage)?.public_key;
-                let candidates: Vec<crate::PeerCandidate> = store
-                    .configuration()
-                    .map_err(|_| Error::Storage)?
-                    .peers()
-                    .iter()
-                    .map(|peer| crate::PeerCandidate {
-                        address: peer.address,
-                        public_key: peer.public_key,
-                    })
-                    .collect();
-                node.set_local_candidates(local_key, candidates)
-                    .map_err(|_| Error::Configuration)?;
+                if command.pq_config.is_none() {
+                    // Advertise only explicitly pinned legacy peers. PQ-mode
+                    // connections carry their own versioned identity pins.
+                    let local_key = store.checkpoint().map_err(|_| Error::Storage)?.public_key;
+                    let candidates: Vec<crate::PeerCandidate> = store
+                        .configuration()
+                        .map_err(|_| Error::Storage)?
+                        .peers()
+                        .iter()
+                        .map(|peer| crate::PeerCandidate {
+                            address: peer.address,
+                            public_key: peer.public_key,
+                        })
+                        .collect();
+                    node.set_local_candidates(local_key, candidates)
+                        .map_err(|_| Error::Configuration)?;
+                }
                 if let Some(name) = command.inbox.as_deref() {
                     let cp = store.checkpoint().map_err(|_| Error::Storage)?;
                     node.attach_submission_inbox(
@@ -2249,7 +2305,10 @@ fn execute_with_pool(
                     node.shutdown().map_err(|_| Error::Runtime)?;
                     return Err(error);
                 }
-                let seeds = if command.network && !stop.load(Ordering::Acquire) {
+                let seeds = if command.pq_config.is_none()
+                    && command.network
+                    && !stop.load(Ordering::Acquire)
+                {
                     bootstrap::startup(&root, node.profile).unwrap_or_else(|_| {
                         eprintln!(
                             "warning: signed peer bootstrap unavailable; using operator peers"
@@ -2259,9 +2318,24 @@ fn execute_with_pool(
                 } else {
                     Vec::new()
                 };
-                let driver = store
-                    .into_driver_with_seeds(seeds)
-                    .map_err(|_| Error::Storage)?;
+                let driver = if let Some(file) = command.pq_config.as_deref() {
+                    #[cfg(feature = "pq-testnet")]
+                    {
+                        let bytes = bounded(&root, file, 6_144)?;
+                        let config = crate::transport::PqTcpConfig::parse(&bytes, node.profile)
+                            .map_err(|_| Error::Configuration)?;
+                        store.into_pq_driver(config).map_err(|_| Error::Storage)?
+                    }
+                    #[cfg(not(feature = "pq-testnet"))]
+                    {
+                        let _ = (file, store, seeds);
+                        return Err(Error::Configuration);
+                    }
+                } else {
+                    store
+                        .into_driver_with_seeds(seeds)
+                        .map_err(|_| Error::Storage)?
+                };
                 if command.action == Action::PoolServer {
                     let config = pool_server.ok_or(Error::Configuration)?;
                     let identity = driver

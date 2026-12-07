@@ -124,7 +124,7 @@ pub(super) fn read(db: &Connection) -> Result<Vec<u8>, StoreError> {
     if count != 1 {
         return Err(StoreError::Invalid);
     }
-    db.query_row("SELECT CASE WHEN length(envelope)=?1 THEN envelope ELSE NULL END FROM identity WHERE singleton=1", params![crypto::TOTAL as i64], |r| r.get(0)).map_err(|_| StoreError::Invalid)
+    db.query_row("SELECT CASE WHEN length(envelope)=?1 OR length(envelope)=?2 THEN envelope ELSE NULL END FROM identity WHERE singleton=1", params![crypto::TOTAL as i64, crypto::TOTAL_V1 as i64], |r| r.get(0)).map_err(|_| StoreError::Invalid)
 }
 pub(super) fn write(
     db: &mut Connection,

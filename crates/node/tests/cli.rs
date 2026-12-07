@@ -135,6 +135,13 @@ fn executable_offline_identity_receipt_reopens_without_exposing_secrets() {
     ]);
     let opened = run(&info, true);
     assert!(opened.status.success());
+    #[cfg(feature = "pq-testnet")]
+    {
+        let info: serde_json::Value = serde_json::from_slice(&opened.stdout).unwrap();
+        assert_eq!(info["pq_transport"]["peer_id"].as_str().unwrap().len(), 64);
+        assert_eq!(info["pq_transport"]["certificate_fingerprint"].as_str().unwrap().len(), 64);
+    }
+    #[cfg(not(feature = "pq-testnet"))]
     assert_eq!(opened.stdout, created.stdout);
     let exists = run(&create, true);
     assert!(!exists.status.success());

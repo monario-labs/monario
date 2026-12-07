@@ -88,6 +88,25 @@ fn fixture() -> (tempfile::TempDir, Checkpoint) {
     .unwrap();
     (dir, cp)
 }
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn identity_info_publishes_only_pq_peer_pins() {
+    let (dir, initial) = fixture();
+    let checkpoint = cp(&invoke("identity-create", dir.path(), initial, frame(OLD)).unwrap());
+    let info = invoke("identity-info", dir.path(), checkpoint, frame(OLD)).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&info).unwrap();
+    assert_eq!(value["pq_transport"]["peer_id"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        value["pq_transport"]["certificate_fingerprint"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(value["pq_transport"]["private_key"].is_null());
+}
+
 fn changed_peers(profile: [u8; 32]) -> Vec<u8> {
     let peer = Identity::from_secret(Zeroizing::new([11; 32])).public_key();
     serde_json::to_vec(&serde_json::json!({"version":1,"profile":hex(&profile),"listen":"off","peers":[{"address":"127.0.0.1:12345","public_key":hex(&peer)}]})).unwrap()
