@@ -55,7 +55,9 @@ fn benchmark_mldsa<P: MlDsaParams>(name: &str) {
 }
 
 fn benchmark_transaction_authorization() {
-    use monario_pq_signature_prototype::transaction_auth::Authorization;
+    use monario_pq_signature_prototype::transaction_auth::{
+        Authorization, Output, TransactionEffects,
+    };
 
     const ITERATIONS: usize = 101;
     let profile = [0x42; 32];
@@ -66,22 +68,24 @@ fn benchmark_transaction_authorization() {
     let key_commitment =
         Authorization::key_commitment(expanded.verifying_key().encode().as_slice())
             .expect("generated public key must encode");
+    let effects = TransactionEffects::new(
+        vec![Output {
+            key_commitment: [0x61; 32],
+            value_atoms: 123_456_789,
+        }],
+        1_000,
+        2_000,
+    )
+    .expect("benchmark effects must be valid");
     let mut signing = Vec::with_capacity(ITERATIONS);
     let mut verifying = Vec::with_capacity(ITERATIONS);
     let mut encoded_bytes = 0;
 
     for input_index in 0..ITERATIONS {
         let start = Instant::now();
-        let authorization = Authorization::sign(
-            &expanded,
-            profile,
-            [0x51; 32],
-            input_index as u32,
-            [0x61; 32],
-            1_000,
-            2_000,
-        )
-        .expect("system randomness must be available");
+        let authorization =
+            Authorization::sign(&expanded, profile, [0x51; 32], input_index as u32, &effects)
+                .expect("system randomness must be available");
         signing.push(start.elapsed());
         let encoded = authorization.encode().expect("canonical authorization");
         encoded_bytes = encoded.len();
@@ -94,9 +98,7 @@ fn benchmark_transaction_authorization() {
                 key_commitment,
                 [0x51; 32],
                 input_index as u32,
-                [0x61; 32],
-                1_000,
-                2_000,
+                &effects,
             )
             .expect("fresh spend authorization must verify");
         verifying.push(start.elapsed());

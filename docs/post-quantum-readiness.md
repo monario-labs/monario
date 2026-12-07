@@ -222,27 +222,30 @@ and new network identities distinct until a reviewed activation is coordinated.
 
 `tools/pq-prototype/src/lib.rs` now defines a non-consensus ML-DSA-65 v1
 authorization envelope for a transparent spend. Its domain-separated preimage
-binds the testnet profile, previous outpoint, transaction-effects digest, fee,
-and expiry height. Verification also checks that the included ML-DSA-65 key
-hashes to the authorization-key commitment supplied by the spent output; the
-key commitment is SHA-256 with its own protocol domain. The strict fixed-width
-encoding is 5,386 bytes (1,952-byte
+binds the testnet profile, previous outpoint, and a domain-separated digest of
+canonical transaction effects. The effects
+encoding is versioned and bounded to 256 ordered outputs and includes each
+receiver-key commitment, value, fee, and expiry height. Verification also
+checks that the included ML-DSA-65 key hashes to the authorization-key
+commitment supplied by the spent output; the key commitment is SHA-256 with its
+own protocol domain. The strict fixed-width
+authorization encoding is 5,370 bytes (1,952-byte
 public key, 3,309-byte signature, and 125-byte header). Tests cover round-trip
-encoding and verification, changed profile/outpoint/effects/fee/expiry, wrong
+encoding and verification of canonical effects, changed profile/outpoint/
+output/fee/expiry, wrong
 key commitment, wrong version, trailing data, and zero
 profile/outpoint/effects/expiry rejection.
 
 This is a deliberately naive per-input envelope that repeats the public key.
-The effects digest and prior-output key commitment are supplied by a caller;
-this prototype does not define or validate canonical transaction
-serialization, UTXO lookup, fee conservation, or expiry consensus rules. It is
-not an address, wallet derivation/backup
+This prototype still does not define a complete transaction or validate input
+UTXO lookup, input/output value conservation, scripts, transaction IDs, or
+expiry against chain height. It is not an address, wallet derivation/backup
 format, migration transaction, or consensus rule. A production format must
 specify those semantics and budget for multi-input signatures while preserving
 strict canonical parsing and domain separation.
 
-On the Windows 11 x64 host noted above, the release benchmark measured 717 μs
-one-sample key generation, 1,997 μs median authorization signing, and 522 μs
+On the Windows 11 x64 host noted above, the release benchmark measured 1,055 μs
+one-sample key generation, 2,204 μs median authorization signing, and 503 μs
 median decoding plus verification across 101 operations. These values describe
 the complete toy envelope and are not directly comparable with the primitive
 only measurements above. The isolated suite now passes 9 tests, including this
