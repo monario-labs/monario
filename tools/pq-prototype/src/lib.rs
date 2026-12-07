@@ -459,6 +459,29 @@ pub mod transaction_auth {
         profile: [u8; 32],
     }
 
+    const PQ_COINBASE_MAGIC: &[u8; 4] = b"MPQC";
+    const PQ_COINBASE_VERSION: u8 = 1;
+    const PQ_COINBASE_BYTES: usize = 4 + 1 + 8 + 8 + 32;
+
+    /// Encode a prototype coinbase paying a committed ML-DSA key. Chain rules
+    /// still enforce the block height and maximum miner reward.
+    pub fn encode_coinbase(
+        height: u64,
+        value_atoms: u64,
+        key_commitment: [u8; 32],
+    ) -> Result<Vec<u8>, Error> {
+        if height == 0 || value_atoms == 0 || key_commitment == [0; 32] {
+            return Err(Error::Encoding);
+        }
+        let mut bytes = Vec::with_capacity(PQ_COINBASE_BYTES);
+        bytes.extend_from_slice(PQ_COINBASE_MAGIC);
+        bytes.push(PQ_COINBASE_VERSION);
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&value_atoms.to_le_bytes());
+        bytes.extend_from_slice(&key_commitment);
+        Ok(bytes)
+    }
+
     impl TestnetVerifier {
         pub fn new(
             profile: [u8; 32],
@@ -484,6 +507,12 @@ pub mod transaction_auth {
             &self,
             bytes: &[u8],
         ) -> Result<usize, monario_chain::transactions::TransactionError> {
+            if bytes.starts_with(PQ_COINBASE_MAGIC) {
+                if bytes.len() < PQ_COINBASE_BYTES || bytes.get(4) != Some(&PQ_COINBASE_VERSION) {
+                    return Err(monario_chain::transactions::TransactionError::Invalid);
+                }
+                return Ok(PQ_COINBASE_BYTES);
+            }
             SpendTransaction::frame_length(bytes)
                 .map_err(|_| monario_chain::transactions::TransactionError::Invalid)
         }
@@ -504,6 +533,39 @@ pub mod transaction_auth {
             };
             use monario_monetary::Amount;
 
+            if bytes.starts_with(PQ_COINBASE_MAGIC) {
+                if bytes.len() != PQ_COINBASE_BYTES || bytes.get(4) != Some(&PQ_COINBASE_VERSION) {
+                    return Err(ChainError::Invalid);
+                }
+                let height =
+                    u64::from_le_bytes(bytes[5..13].try_into().map_err(|_| ChainError::Invalid)?);
+                let value_atoms =
+                    u64::from_le_bytes(bytes[13..21].try_into().map_err(|_| ChainError::Invalid)?);
+                let key_commitment: [u8; 32] =
+                    bytes[21..53].try_into().map_err(|_| ChainError::Invalid)?;
+                if height == 0 || height != context.height || key_commitment == [0; 32] {
+                    return Err(ChainError::Invalid);
+                }
+                let value = Amount::from_atoms(value_atoms).map_err(|_| ChainError::Invalid)?;
+                return Ok(VerifiedTransaction {
+                    id: chain_hash(
+                        b"Monario/PQ-testnet-coinbase-id/v1\0",
+                        &[&self.profile, bytes],
+                    ),
+                    authorization_digest: chain_hash(
+                        b"Monario/PQ-testnet-coinbase-authorization/v1\0",
+                        &[&self.profile, bytes],
+                    ),
+                    coinbase_height: Some(height),
+                    inputs: Vec::new(),
+                    outputs: vec![ChainOutput {
+                        value,
+                        script: output_lock(key_commitment),
+                    }],
+                    has_shielded_bundle: false,
+                    ironwood: None,
+                });
+            }
             if Self::transaction_length(self, bytes)? != bytes.len() {
                 return Err(ChainError::Invalid);
             }
@@ -1225,6 +1287,36 @@ mod tests {
             verifier.transaction_length(&raw[..raw.len() - 1]),
             Err(monario_chain::transactions::TransactionError::Invalid)
         );
+
+        let coinbase = super::transaction_auth::encode_coinbase(49, 500, [0x79; 32]).unwrap();
+        assert_eq!(
+            verifier.transaction_length(&coinbase).unwrap(),
+            coinbase.len()
+        );
+        let verified_coinbase = verifier.verify(&coinbase, context(&state)).unwrap();
+        assert_eq!(verified_coinbase.coinbase_height, Some(49));
+        assert!(verified_coinbase.inputs.is_empty());
+        assert_eq!(verified_coinbase.outputs[0].value.atoms(), 500);
+        assert_eq!(
+            verified_coinbase.outputs[0].script,
+            [b"MPQO".as_slice(), &[0x79; 32]].concat()
+        );
+        assert!(
+            verifier
+                .verify(
+                    &super::transaction_auth::encode_coinbase(48, 500, [0x79; 32]).unwrap(),
+                    context(&state),
+                )
+                .is_err()
+        );
+        let mut trailing_coinbase = coinbase.clone();
+        trailing_coinbase.push(0);
+        assert!(
+            verifier
+                .verify(&trailing_coinbase, context(&state))
+                .is_err()
+        );
+        assert!(super::transaction_auth::encode_coinbase(49, 500, [0; 32]).is_err());
 
         let block_transactions = [(verified.id, verified.authorization_digest)];
         assert_ne!(

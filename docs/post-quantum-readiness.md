@@ -275,19 +275,25 @@ returns chain-authenticated effects, and binds the transaction and authorization
 digest into a profile-scoped block commitment. A test invokes this adapter using
 the chain crate's `TransactionContext` and a `LedgerView` fixture.
 
-The adapter is still isolated from the shipped node and cannot validate a full
-block: it has no PQ coinbase encoding, mining receiver, persistent verifier
-selection, or wallet/address derivation. This is not a consensus rule or a
-migration transaction. A production format must specify those semantics and
-budget for multi-input signatures while preserving strict canonical parsing
-and domain separation.
+The prototype now also frames an experimental fixed-width PQ coinbase record,
+binds its identity to the profile, and returns a height-bound ML-DSA key
+commitment as the mining output lock. The existing chain body validator remains
+responsible for enforcing coinbase placement and the maximum reward. Tests cover
+coinbase height, key-lock output, malformed framing, and invalid commitments.
+This is still isolated from the shipped node: it has no mining-key derivation,
+wallet/address support, persistent verifier selection, or network activation.
+It is not a complete full-block PQ verifier, a consensus rule, or a migration
+transaction. A production format must specify those semantics and budget for
+multi-input signatures while preserving strict canonical parsing and domain
+separation.
 
 On the Windows 11 x64 host noted above, the release benchmark measured 1,055 μs
 one-sample key generation, 2,204 μs median authorization signing, and 503 μs
 median decoding plus verification across 101 operations. These values describe
 the complete toy envelope and are not directly comparable with the primitive
-only measurements above. The isolated suite now passes 11 tests, including the
-chain-verifier adapter test. None of this activates or changes consensus.
+only measurements above. The isolated suite now passes 11 tests (one release-
+only test is ignored by default), including chain-verifier spend and coinbase
+adapter checks. None of this activates or changes consensus.
 
 ### 2. Transparent funds
 
