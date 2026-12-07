@@ -3,6 +3,8 @@
 This runbook describes the opt-in `pq-testnet` peer transport prototype. It is
 not a consensus, transaction-signature, mining proof, or wallet-shielding
 upgrade. The normal consensus profile and mining algorithm remain unchanged.
+The CLI accepts the transport only for the currently shipped testnet-v2
+consensus profile; all other profiles fail closed.
 
 ## Build and provision
 

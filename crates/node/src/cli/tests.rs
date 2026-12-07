@@ -163,6 +163,17 @@ fn arguments_fail_closed_without_secret_echo_or_implicit_network() {
             Command::parse(args(action, dir.path(), cp).into_iter().map(OsString::from)).is_ok()
         );
     }
+    let mut pq_run = args("run", dir.path(), cp);
+    pq_run.extend(["--pq-config".into(), "pq-peers.json".into()]);
+    assert!(Command::parse(pq_run.into_iter().map(OsString::from)).is_err());
+    let testnet_checkpoint = Checkpoint {
+        profile: hash("b98e1a569780fb47a7ac68e284525da49e13267224eec5029b90a9970d989d18")
+            .unwrap(),
+        ..cp
+    };
+    let mut testnet_pq_run = args("run", dir.path(), testnet_checkpoint);
+    testnet_pq_run.extend(["--pq-config".into(), "pq-peers.json".into()]);
+    assert!(Command::parse(testnet_pq_run.into_iter().map(OsString::from)).is_ok());
     let mut run = args("run", dir.path(), cp);
     run.pop();
     assert!(Command::parse(run.into_iter().map(OsString::from)).is_err());
