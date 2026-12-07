@@ -54,6 +54,46 @@ fn benchmark_mldsa<P: MlDsaParams>(name: &str) {
     println!("verify median (101): {} us", median(verifying).as_micros());
 }
 
+fn benchmark_transaction_authorization() {
+    use monario_pq_signature_prototype::transaction_auth::Authorization;
+
+    const ITERATIONS: usize = 101;
+    let profile = [0x42; 32];
+    let start = Instant::now();
+    let signing_key = ml_dsa::SigningKey::<MlDsa65>::generate();
+    let keygen = start.elapsed();
+    let expanded = ExpandedSigningKey::<MlDsa65>::from_seed(signing_key.as_seed());
+    let mut signing = Vec::with_capacity(ITERATIONS);
+    let mut verifying = Vec::with_capacity(ITERATIONS);
+    let mut encoded_bytes = 0;
+
+    for output_index in 0..ITERATIONS {
+        let start = Instant::now();
+        let authorization =
+            Authorization::sign(&expanded, profile, output_index as u32, 123_456_789)
+                .expect("system randomness must be available");
+        signing.push(start.elapsed());
+        let encoded = authorization.encode().expect("canonical authorization");
+        encoded_bytes = encoded.len();
+
+        let start = Instant::now();
+        Authorization::decode(&encoded)
+            .expect("canonical authorization")
+            .verify(profile, output_index as u32, 123_456_789)
+            .expect("fresh output authorization must verify");
+        verifying.push(start.elapsed());
+    }
+
+    println!("\nML-DSA-65 transaction output authorization prototype; NOT consensus-ready");
+    println!("canonical authorization bytes: {encoded_bytes}");
+    println!("key generation: {} us", keygen.as_micros());
+    println!("sign median (101): {} us", median(signing).as_micros());
+    println!(
+        "decode + verify median (101): {} us",
+        median(verifying).as_micros()
+    );
+}
+
 fn benchmark_mlkem768() {
     const ITERATIONS: usize = 101;
     let start = Instant::now();
@@ -97,6 +137,7 @@ fn main() {
     benchmark_mldsa::<MlDsa44>("ML-DSA-44 isolated prototype");
     benchmark_mldsa::<MlDsa65>("\nML-DSA-65 isolated prototype");
     benchmark_mldsa::<MlDsa87>("\nML-DSA-87 isolated prototype");
+    benchmark_transaction_authorization();
 
     const ITERATIONS: usize = 101;
 

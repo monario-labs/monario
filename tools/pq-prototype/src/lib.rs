@@ -2,6 +2,170 @@
 
 pub mod transport;
 
+/// Experimental transparent-output authorization using ML-DSA-65.
+///
+/// This module is deliberately isolated from Monario consensus and wallets.
+/// Its encoding is a research vector, not an address, transaction format, or
+/// production key-derivation scheme.
+pub mod transaction_auth {
+    use ml_dsa::{
+        EncodedSignature, ExpandedSigningKey, MlDsa65, Signature, SignatureEncoding, Verifier,
+        signature::RandomizedSigner,
+    };
+
+    /// Canonically encoded output authorization, bound to one testnet profile.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Authorization {
+        profile: [u8; 32],
+        output_index: u32,
+        value_atoms: u64,
+        public_key: Vec<u8>,
+        signature: Vec<u8>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error {
+        Encoding,
+        Signature,
+    }
+
+    impl Authorization {
+        const MAGIC: &'static [u8; 4] = b"MPQA";
+        const VERSION: u8 = 1;
+        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-output-auth/v1\0";
+        const PUBLIC_KEY_BYTES: usize = 1_952;
+        const SIGNATURE_BYTES: usize = 3_309;
+        const MAX_BYTES: usize = 5_400;
+
+        /// Sign a single output's canonical profile/index/value commitment.
+        pub fn sign(
+            key: &ExpandedSigningKey<MlDsa65>,
+            profile: [u8; 32],
+            output_index: u32,
+            value_atoms: u64,
+        ) -> Result<Self, Error> {
+            if profile == [0; 32] || value_atoms == 0 {
+                return Err(Error::Encoding);
+            }
+            let public_key = key.verifying_key().encode().as_slice().to_vec();
+            let preimage = Self::preimage(profile, output_index, value_atoms);
+            let mut rng = getrandom::SysRng;
+            let signature = key
+                .try_sign_with_rng(&mut rng, &preimage)
+                .map_err(|_| Error::Signature)?
+                .to_bytes()
+                .as_slice()
+                .to_vec();
+            Ok(Self {
+                profile,
+                output_index,
+                value_atoms,
+                public_key,
+                signature,
+            })
+        }
+
+        /// Verify the exact profile, output index, value, and encoded signature.
+        pub fn verify(
+            &self,
+            expected_profile: [u8; 32],
+            expected_output_index: u32,
+            expected_value_atoms: u64,
+        ) -> Result<(), Error> {
+            if self.profile != expected_profile
+                || self.output_index != expected_output_index
+                || self.value_atoms != expected_value_atoms
+                || self.profile == [0; 32]
+                || self.value_atoms == 0
+                || self.public_key.len() != Self::PUBLIC_KEY_BYTES
+                || self.signature.len() != Self::SIGNATURE_BYTES
+            {
+                return Err(Error::Encoding);
+            }
+            let public_key =
+                ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(self.public_key.as_slice())
+                    .map_err(|_| Error::Encoding)?;
+            let signature = EncodedSignature::<MlDsa65>::try_from(self.signature.as_slice())
+                .map_err(|_| Error::Encoding)?;
+            let signature = Signature::<MlDsa65>::decode(&signature).ok_or(Error::Encoding)?;
+            ml_dsa::VerifyingKey::<MlDsa65>::decode(&public_key)
+                .verify(
+                    &Self::preimage(self.profile, self.output_index, self.value_atoms),
+                    &signature,
+                )
+                .map_err(|_| Error::Signature)
+        }
+
+        /// Encode the versioned authorization with fixed-width canonical fields.
+        pub fn encode(&self) -> Result<Vec<u8>, Error> {
+            if self.public_key.len() != Self::PUBLIC_KEY_BYTES
+                || self.signature.len() != Self::SIGNATURE_BYTES
+            {
+                return Err(Error::Encoding);
+            }
+            let mut bytes = Vec::with_capacity(Self::MAX_BYTES);
+            bytes.extend_from_slice(Self::MAGIC);
+            bytes.push(Self::VERSION);
+            bytes.extend_from_slice(&self.profile);
+            bytes.extend_from_slice(&self.output_index.to_le_bytes());
+            bytes.extend_from_slice(&self.value_atoms.to_le_bytes());
+            bytes.extend_from_slice(&(Self::PUBLIC_KEY_BYTES as u16).to_le_bytes());
+            bytes.extend_from_slice(&(Self::SIGNATURE_BYTES as u16).to_le_bytes());
+            bytes.extend_from_slice(&self.public_key);
+            bytes.extend_from_slice(&self.signature);
+            if bytes.len() > Self::MAX_BYTES {
+                return Err(Error::Encoding);
+            }
+            Ok(bytes)
+        }
+
+        /// Parse only the exact v1 canonical length; trailing bytes are forbidden.
+        pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+            const HEADER: usize = 4 + 1 + 32 + 4 + 8 + 2 + 2;
+            if bytes.len() != HEADER + Self::PUBLIC_KEY_BYTES + Self::SIGNATURE_BYTES
+                || bytes.len() > Self::MAX_BYTES
+                || &bytes[..4] != Self::MAGIC
+                || bytes[4] != Self::VERSION
+            {
+                return Err(Error::Encoding);
+            }
+            let profile = bytes[5..37].try_into().map_err(|_| Error::Encoding)?;
+            let output_index =
+                u32::from_le_bytes(bytes[37..41].try_into().map_err(|_| Error::Encoding)?);
+            let value_atoms =
+                u64::from_le_bytes(bytes[41..49].try_into().map_err(|_| Error::Encoding)?);
+            let public_key_len =
+                u16::from_le_bytes(bytes[49..51].try_into().map_err(|_| Error::Encoding)?) as usize;
+            let signature_len =
+                u16::from_le_bytes(bytes[51..53].try_into().map_err(|_| Error::Encoding)?) as usize;
+            if public_key_len != Self::PUBLIC_KEY_BYTES
+                || signature_len != Self::SIGNATURE_BYTES
+                || profile == [0; 32]
+                || value_atoms == 0
+            {
+                return Err(Error::Encoding);
+            }
+            let key_end = HEADER + public_key_len;
+            Ok(Self {
+                profile,
+                output_index,
+                value_atoms,
+                public_key: bytes[HEADER..key_end].to_vec(),
+                signature: bytes[key_end..].to_vec(),
+            })
+        }
+
+        fn preimage(profile: [u8; 32], output_index: u32, value_atoms: u64) -> Vec<u8> {
+            let mut preimage = Vec::with_capacity(Self::DOMAIN.len() + 32 + 4 + 8);
+            preimage.extend_from_slice(Self::DOMAIN);
+            preimage.extend_from_slice(&profile);
+            preimage.extend_from_slice(&output_index.to_le_bytes());
+            preimage.extend_from_slice(&value_atoms.to_le_bytes());
+            preimage
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::transport::{Identity, PeerPolicy, accept, client_config, connect, server_config};
@@ -18,6 +182,47 @@ mod tests {
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     };
     use std::{net::TcpListener, sync::Arc, thread};
+
+    #[test]
+    fn transaction_output_authorization_is_canonical_and_profile_bound() {
+        use super::transaction_auth::{Authorization, Error};
+
+        let signing = ml_dsa::SigningKey::<MlDsa65>::generate();
+        let expanded = ExpandedSigningKey::<MlDsa65>::from_seed(signing.as_seed());
+        let profile = [0x42; 32];
+        let authorization = Authorization::sign(&expanded, profile, 7, 12_345).unwrap();
+        authorization.verify(profile, 7, 12_345).unwrap();
+
+        let encoded = authorization.encode().unwrap();
+        assert_eq!(encoded.len(), 5_314);
+        assert_eq!(Authorization::decode(&encoded).unwrap(), authorization);
+        Authorization::decode(&encoded)
+            .unwrap()
+            .verify(profile, 7, 12_345)
+            .unwrap();
+
+        assert_eq!(
+            authorization.verify([0x43; 32], 7, 12_345),
+            Err(Error::Encoding)
+        );
+        assert_eq!(
+            authorization.verify(profile, 8, 12_345),
+            Err(Error::Encoding)
+        );
+        assert_eq!(
+            authorization.verify(profile, 7, 12_346),
+            Err(Error::Encoding)
+        );
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(Authorization::decode(&trailing), Err(Error::Encoding));
+        let mut wrong_version = encoded;
+        wrong_version[4] = 2;
+        assert_eq!(Authorization::decode(&wrong_version), Err(Error::Encoding));
+        assert!(Authorization::sign(&expanded, [0; 32], 7, 1).is_err());
+        assert!(Authorization::sign(&expanded, profile, 7, 0).is_err());
+    }
 
     fn tls_pair() -> (rustls::ClientConfig, rustls::server::ServerConfig, String) {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
