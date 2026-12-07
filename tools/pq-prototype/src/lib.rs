@@ -167,6 +167,210 @@ pub mod transaction_auth {
     pub enum Error {
         Encoding,
         Signature,
+        MissingInput,
+        DuplicateInput,
+        ValueMismatch,
+        Expired,
+    }
+
+    /// An input reference plus its PQ spend authorization. The value and lock
+    /// are always loaded from the caller's validated UTXO view, never the tx.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SpendInput {
+        pub previous_transaction: [u8; 32],
+        pub previous_index: u32,
+        pub authorization: Authorization,
+    }
+
+    /// Minimal UTXO data needed to validate one prototype transparent spend.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LockedOutput {
+        pub key_commitment: [u8; 32],
+        pub value_atoms: u64,
+    }
+
+    /// Bounded transaction envelope for testing UTXO lookup, input uniqueness,
+    /// authorization, expiry, and value conservation together.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SpendTransaction {
+        inputs: Vec<SpendInput>,
+        effects: TransactionEffects,
+    }
+
+    impl SpendTransaction {
+        pub const MAX_INPUTS: usize = 128;
+        const MAGIC: &'static [u8; 4] = b"MPST";
+        const VERSION: u8 = 1;
+        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-txid/v1\0";
+        const HEADER_BYTES: usize = 4 + 1 + 2 + 4;
+        const INPUT_BYTES: usize = 32 + 4 + 5_370;
+
+        pub fn new(inputs: Vec<SpendInput>, effects: TransactionEffects) -> Result<Self, Error> {
+            if inputs.is_empty()
+                || inputs.len() > Self::MAX_INPUTS
+                || inputs
+                    .iter()
+                    .any(|input| input.previous_transaction == [0; 32])
+            {
+                return Err(Error::Encoding);
+            }
+            Ok(Self { inputs, effects })
+        }
+
+        /// Encode the prototype's canonical transaction envelope.
+        pub fn encode(&self) -> Result<Vec<u8>, Error> {
+            let effects = self.effects.encode()?;
+            let effects_len = u32::try_from(effects.len()).map_err(|_| Error::Encoding)?;
+            let capacity = Self::HEADER_BYTES
+                .checked_add(
+                    self.inputs
+                        .len()
+                        .checked_mul(Self::INPUT_BYTES)
+                        .ok_or(Error::Encoding)?,
+                )
+                .and_then(|size| size.checked_add(effects.len()))
+                .ok_or(Error::Encoding)?;
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.extend_from_slice(Self::MAGIC);
+            bytes.push(Self::VERSION);
+            bytes.extend_from_slice(
+                &u16::try_from(self.inputs.len())
+                    .map_err(|_| Error::Encoding)?
+                    .to_le_bytes(),
+            );
+            bytes.extend_from_slice(&effects_len.to_le_bytes());
+            for input in &self.inputs {
+                let authorization = input.authorization.encode()?;
+                if input.authorization.previous_transaction != input.previous_transaction
+                    || input.authorization.previous_index != input.previous_index
+                    || authorization.len() != 5_370
+                {
+                    return Err(Error::Encoding);
+                }
+                bytes.extend_from_slice(&input.previous_transaction);
+                bytes.extend_from_slice(&input.previous_index.to_le_bytes());
+                bytes.extend_from_slice(&authorization);
+            }
+            bytes.extend_from_slice(&effects);
+            Ok(bytes)
+        }
+
+        /// Decode exactly one canonical prototype transaction. Lengths are
+        /// checked before allocation; redundant authorization outpoints must match.
+        pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+            if bytes.len() < Self::HEADER_BYTES
+                || bytes.len()
+                    > Self::HEADER_BYTES
+                        + Self::MAX_INPUTS * Self::INPUT_BYTES
+                        + TransactionEffects::HEADER_BYTES
+                        + TransactionEffects::MAX_OUTPUTS * 40
+                || &bytes[..4] != Self::MAGIC
+                || bytes[4] != Self::VERSION
+            {
+                return Err(Error::Encoding);
+            }
+            let input_count =
+                u16::from_le_bytes(bytes[5..7].try_into().map_err(|_| Error::Encoding)?) as usize;
+            let effects_len =
+                u32::from_le_bytes(bytes[7..11].try_into().map_err(|_| Error::Encoding)?) as usize;
+            if input_count == 0 || input_count > Self::MAX_INPUTS {
+                return Err(Error::Encoding);
+            }
+            let inputs_len = input_count
+                .checked_mul(Self::INPUT_BYTES)
+                .ok_or(Error::Encoding)?;
+            let effects_start = Self::HEADER_BYTES
+                .checked_add(inputs_len)
+                .ok_or(Error::Encoding)?;
+            let expected_len = effects_start
+                .checked_add(effects_len)
+                .ok_or(Error::Encoding)?;
+            if expected_len != bytes.len() {
+                return Err(Error::Encoding);
+            }
+            let mut inputs = Vec::with_capacity(input_count);
+            let mut cursor = Self::HEADER_BYTES;
+            for _ in 0..input_count {
+                let previous_transaction = bytes[cursor..cursor + 32]
+                    .try_into()
+                    .map_err(|_| Error::Encoding)?;
+                let previous_index = u32::from_le_bytes(
+                    bytes[cursor + 32..cursor + 36]
+                        .try_into()
+                        .map_err(|_| Error::Encoding)?,
+                );
+                cursor += 36;
+                let authorization = Authorization::decode(&bytes[cursor..cursor + 5_370])?;
+                if authorization.previous_transaction != previous_transaction
+                    || authorization.previous_index != previous_index
+                {
+                    return Err(Error::Encoding);
+                }
+                inputs.push(SpendInput {
+                    previous_transaction,
+                    previous_index,
+                    authorization,
+                });
+                cursor += 5_370;
+            }
+            let effects = TransactionEffects::decode(&bytes[effects_start..])?;
+            Self::new(inputs, effects)
+        }
+
+        /// Identifier for this prototype's exact canonical signed bytes.
+        pub fn id(&self) -> Result<[u8; 32], Error> {
+            let bytes = self.encode()?;
+            let mut digest = Sha256::new();
+            digest.update(Self::DOMAIN);
+            digest.update(bytes);
+            Ok(digest.finalize().into())
+        }
+
+        /// Validate using trusted chain UTXOs. The supplied height must be the
+        /// next block's consensus height, not a wallet-provided value.
+        pub fn validate(
+            &self,
+            profile: [u8; 32],
+            next_height: u64,
+            mut lookup: impl FnMut([u8; 32], u32) -> Option<LockedOutput>,
+        ) -> Result<(), Error> {
+            if self.effects.expiry_height <= next_height {
+                return Err(Error::Expired);
+            }
+            let mut input_value = 0_u64;
+            for (index, input) in self.inputs.iter().enumerate() {
+                if self.inputs[..index].iter().any(|previous| {
+                    previous.previous_transaction == input.previous_transaction
+                        && previous.previous_index == input.previous_index
+                }) {
+                    return Err(Error::DuplicateInput);
+                }
+                let previous = lookup(input.previous_transaction, input.previous_index)
+                    .ok_or(Error::MissingInput)?;
+                input.authorization.verify(
+                    profile,
+                    previous.key_commitment,
+                    input.previous_transaction,
+                    input.previous_index,
+                    &self.effects,
+                )?;
+                input_value = input_value
+                    .checked_add(previous.value_atoms)
+                    .ok_or(Error::ValueMismatch)?;
+            }
+            let output_value = self
+                .effects
+                .outputs
+                .iter()
+                .try_fold(self.effects.fee_atoms, |sum, output| {
+                    sum.checked_add(output.value_atoms)
+                })
+                .ok_or(Error::ValueMismatch)?;
+            if input_value != output_value {
+                return Err(Error::ValueMismatch);
+            }
+            Ok(())
+        }
     }
 
     impl Authorization {
@@ -543,6 +747,106 @@ mod tests {
             Authorization::sign(&expanded, [0; 32], previous_transaction, 7, &effects).is_err()
         );
         assert!(Authorization::sign(&expanded, profile, [0; 32], 7, &effects).is_err());
+    }
+
+    #[test]
+    fn pq_transaction_validates_chain_utxos_and_conserves_value() {
+        use super::transaction_auth::{
+            Authorization, Error, LockedOutput, Output, SpendInput, SpendTransaction,
+            TransactionEffects,
+        };
+
+        let signing = ml_dsa::SigningKey::<MlDsa65>::generate();
+        let expanded = ExpandedSigningKey::<MlDsa65>::from_seed(signing.as_seed());
+        let profile = [0x21; 32];
+        let previous_transaction = [0x31; 32];
+        let key_commitment =
+            Authorization::key_commitment(expanded.verifying_key().encode().as_slice()).unwrap();
+        let effects = TransactionEffects::new(
+            vec![Output {
+                key_commitment: [0x41; 32],
+                value_atoms: 900,
+            }],
+            100,
+            50,
+        )
+        .unwrap();
+        let authorization =
+            Authorization::sign(&expanded, profile, previous_transaction, 0, &effects).unwrap();
+        let input = SpendInput {
+            previous_transaction,
+            previous_index: 0,
+            authorization,
+        };
+        let transaction = SpendTransaction::new(vec![input.clone()], effects.clone()).unwrap();
+        let lookup = |txid, index| {
+            (txid == previous_transaction && index == 0).then_some(LockedOutput {
+                key_commitment,
+                value_atoms: 1_000,
+            })
+        };
+        let encoded = transaction.encode().unwrap();
+        let decoded = SpendTransaction::decode(&encoded).unwrap();
+        assert_eq!(decoded, transaction);
+        assert_eq!(decoded.id().unwrap(), transaction.id().unwrap());
+        decoded.validate(profile, 49, lookup).unwrap();
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(SpendTransaction::decode(&trailing), Err(Error::Encoding));
+        let mut mismatched_outpoint = encoded;
+        mismatched_outpoint[11] ^= 1;
+        assert_eq!(
+            SpendTransaction::decode(&mismatched_outpoint),
+            Err(Error::Encoding)
+        );
+        transaction.validate(profile, 49, lookup).unwrap();
+        assert_eq!(
+            transaction.validate(profile, 50, lookup),
+            Err(Error::Expired)
+        );
+        assert_eq!(
+            transaction.validate(profile, 49, |_, _| None),
+            Err(Error::MissingInput)
+        );
+
+        let duplicate = SpendTransaction::new(vec![input.clone(), input], effects.clone()).unwrap();
+        assert_eq!(
+            duplicate.validate(profile, 49, lookup),
+            Err(Error::DuplicateInput)
+        );
+
+        let overspending_effects = TransactionEffects::new(
+            vec![Output {
+                key_commitment: [0x41; 32],
+                value_atoms: 901,
+            }],
+            100,
+            50,
+        )
+        .unwrap();
+        let overspending_authorization = Authorization::sign(
+            &expanded,
+            profile,
+            previous_transaction,
+            0,
+            &overspending_effects,
+        )
+        .unwrap();
+        let underfunded = SpendTransaction::new(
+            vec![SpendInput {
+                previous_transaction,
+                previous_index: 0,
+                authorization: overspending_authorization,
+            }],
+            overspending_effects,
+        )
+        .unwrap();
+        assert_eq!(
+            underfunded.validate(profile, 49, lookup),
+            Err(Error::ValueMismatch)
+        );
+
+        assert!(SpendTransaction::new(Vec::new(), effects).is_err());
     }
 
     fn tls_pair() -> (rustls::ClientConfig, rustls::server::ServerConfig, String) {

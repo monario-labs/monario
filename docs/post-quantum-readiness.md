@@ -158,8 +158,20 @@ derivation/backup, or constant-time and side-channel properties. Record
 hardware, OS, compiler, and exact crate lockfile when using results for
 comparisons.
 
-Verification on 7 December 2026: the isolated prototype suite passed (6/6),
-including actual loopback TCP use of the transport API, X25519MLKEM768-only
+The transparent-spend experiment also has a bounded canonical transaction
+envelope and domain-separated identifier. It resolves every input against a
+caller-provided trusted UTXO lookup, checks each ML-DSA authorization against
+the locked output's public-key commitment, rejects duplicate or missing
+outpoints and expired transactions, and enforces input value = outputs + fee
+with checked arithmetic. Tests cover canonical encode/decode, identifier
+stability, malformed framing, and those spend checks. This remains a standalone
+prototype: it has no wallet key derivation/address format, mempool integration,
+block verifier, reorg behavior, or live chain activation; its wire format and
+identifier are not production consensus choices.
+
+Verification on 7 December 2026: the isolated prototype suite passed (10/10),
+including transparent UTXO lookup/value-conservation checks, actual loopback TCP
+use of the transport API, X25519MLKEM768-only
 negotiation, peer-key pin checks, profile mismatch rejection, and no classical
 fallback. `cargo fmt --manifest-path tools/pq-prototype/Cargo.toml -- --check`
 also passed. These are development checks, not a release or activation gate.
