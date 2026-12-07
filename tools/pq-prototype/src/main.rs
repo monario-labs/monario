@@ -67,11 +67,18 @@ fn benchmark_transaction_authorization() {
     let mut verifying = Vec::with_capacity(ITERATIONS);
     let mut encoded_bytes = 0;
 
-    for output_index in 0..ITERATIONS {
+    for input_index in 0..ITERATIONS {
         let start = Instant::now();
-        let authorization =
-            Authorization::sign(&expanded, profile, output_index as u32, 123_456_789)
-                .expect("system randomness must be available");
+        let authorization = Authorization::sign(
+            &expanded,
+            profile,
+            [0x51; 32],
+            input_index as u32,
+            [0x61; 32],
+            1_000,
+            2_000,
+        )
+        .expect("system randomness must be available");
         signing.push(start.elapsed());
         let encoded = authorization.encode().expect("canonical authorization");
         encoded_bytes = encoded.len();
@@ -79,12 +86,19 @@ fn benchmark_transaction_authorization() {
         let start = Instant::now();
         Authorization::decode(&encoded)
             .expect("canonical authorization")
-            .verify(profile, output_index as u32, 123_456_789)
-            .expect("fresh output authorization must verify");
+            .verify(
+                profile,
+                [0x51; 32],
+                input_index as u32,
+                [0x61; 32],
+                1_000,
+                2_000,
+            )
+            .expect("fresh spend authorization must verify");
         verifying.push(start.elapsed());
     }
 
-    println!("\nML-DSA-65 transaction output authorization prototype; NOT consensus-ready");
+    println!("\nML-DSA-65 transparent spend authorization prototype; NOT consensus-ready");
     println!("canonical authorization bytes: {encoded_bytes}");
     println!("key generation: {} us", keygen.as_micros());
     println!("sign median (101): {} us", median(signing).as_micros());

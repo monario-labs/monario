@@ -2,7 +2,7 @@
 
 pub mod transport;
 
-/// Experimental transparent-output authorization using ML-DSA-65.
+/// Experimental transparent-spend authorization using ML-DSA-65.
 ///
 /// This module is deliberately isolated from Monario consensus and wallets.
 /// Its encoding is a research vector, not an address, transaction format, or
@@ -13,12 +13,15 @@ pub mod transaction_auth {
         signature::RandomizedSigner,
     };
 
-    /// Canonically encoded output authorization, bound to one testnet profile.
+    /// Canonically encoded spend authorization, bound to one testnet profile.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Authorization {
         profile: [u8; 32],
-        output_index: u32,
-        value_atoms: u64,
+        previous_transaction: [u8; 32],
+        previous_index: u32,
+        effects_digest: [u8; 32],
+        fee_atoms: u64,
+        expiry_height: u64,
         public_key: Vec<u8>,
         signature: Vec<u8>,
     }
@@ -32,23 +35,37 @@ pub mod transaction_auth {
     impl Authorization {
         const MAGIC: &'static [u8; 4] = b"MPQA";
         const VERSION: u8 = 1;
-        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-output-auth/v1\0";
+        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-spend-auth/v1\0";
         const PUBLIC_KEY_BYTES: usize = 1_952;
         const SIGNATURE_BYTES: usize = 3_309;
-        const MAX_BYTES: usize = 5_400;
+        const MAX_BYTES: usize = 5_500;
 
-        /// Sign a single output's canonical profile/index/value commitment.
+        /// Sign profile, spent outpoint, effects digest, fee, and expiry.
         pub fn sign(
             key: &ExpandedSigningKey<MlDsa65>,
             profile: [u8; 32],
-            output_index: u32,
-            value_atoms: u64,
+            previous_transaction: [u8; 32],
+            previous_index: u32,
+            effects_digest: [u8; 32],
+            fee_atoms: u64,
+            expiry_height: u64,
         ) -> Result<Self, Error> {
-            if profile == [0; 32] || value_atoms == 0 {
+            if profile == [0; 32]
+                || previous_transaction == [0; 32]
+                || effects_digest == [0; 32]
+                || expiry_height == 0
+            {
                 return Err(Error::Encoding);
             }
             let public_key = key.verifying_key().encode().as_slice().to_vec();
-            let preimage = Self::preimage(profile, output_index, value_atoms);
+            let preimage = Self::preimage(
+                profile,
+                previous_transaction,
+                previous_index,
+                effects_digest,
+                fee_atoms,
+                expiry_height,
+            );
             let mut rng = getrandom::SysRng;
             let signature = key
                 .try_sign_with_rng(&mut rng, &preimage)
@@ -58,25 +75,36 @@ pub mod transaction_auth {
                 .to_vec();
             Ok(Self {
                 profile,
-                output_index,
-                value_atoms,
+                previous_transaction,
+                previous_index,
+                effects_digest,
+                fee_atoms,
+                expiry_height,
                 public_key,
                 signature,
             })
         }
 
-        /// Verify the exact profile, output index, value, and encoded signature.
+        /// Verify all expected transaction fields and the encoded signature.
         pub fn verify(
             &self,
             expected_profile: [u8; 32],
-            expected_output_index: u32,
-            expected_value_atoms: u64,
+            expected_previous_transaction: [u8; 32],
+            expected_previous_index: u32,
+            expected_effects_digest: [u8; 32],
+            expected_fee_atoms: u64,
+            expected_expiry_height: u64,
         ) -> Result<(), Error> {
             if self.profile != expected_profile
-                || self.output_index != expected_output_index
-                || self.value_atoms != expected_value_atoms
+                || self.previous_transaction != expected_previous_transaction
+                || self.previous_index != expected_previous_index
+                || self.effects_digest != expected_effects_digest
+                || self.fee_atoms != expected_fee_atoms
+                || self.expiry_height != expected_expiry_height
                 || self.profile == [0; 32]
-                || self.value_atoms == 0
+                || self.previous_transaction == [0; 32]
+                || self.effects_digest == [0; 32]
+                || self.expiry_height == 0
                 || self.public_key.len() != Self::PUBLIC_KEY_BYTES
                 || self.signature.len() != Self::SIGNATURE_BYTES
             {
@@ -90,7 +118,14 @@ pub mod transaction_auth {
             let signature = Signature::<MlDsa65>::decode(&signature).ok_or(Error::Encoding)?;
             ml_dsa::VerifyingKey::<MlDsa65>::decode(&public_key)
                 .verify(
-                    &Self::preimage(self.profile, self.output_index, self.value_atoms),
+                    &Self::preimage(
+                        self.profile,
+                        self.previous_transaction,
+                        self.previous_index,
+                        self.effects_digest,
+                        self.fee_atoms,
+                        self.expiry_height,
+                    ),
                     &signature,
                 )
                 .map_err(|_| Error::Signature)
@@ -107,8 +142,11 @@ pub mod transaction_auth {
             bytes.extend_from_slice(Self::MAGIC);
             bytes.push(Self::VERSION);
             bytes.extend_from_slice(&self.profile);
-            bytes.extend_from_slice(&self.output_index.to_le_bytes());
-            bytes.extend_from_slice(&self.value_atoms.to_le_bytes());
+            bytes.extend_from_slice(&self.previous_transaction);
+            bytes.extend_from_slice(&self.previous_index.to_le_bytes());
+            bytes.extend_from_slice(&self.effects_digest);
+            bytes.extend_from_slice(&self.fee_atoms.to_le_bytes());
+            bytes.extend_from_slice(&self.expiry_height.to_le_bytes());
             bytes.extend_from_slice(&(Self::PUBLIC_KEY_BYTES as u16).to_le_bytes());
             bytes.extend_from_slice(&(Self::SIGNATURE_BYTES as u16).to_le_bytes());
             bytes.extend_from_slice(&self.public_key);
@@ -121,7 +159,7 @@ pub mod transaction_auth {
 
         /// Parse only the exact v1 canonical length; trailing bytes are forbidden.
         pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-            const HEADER: usize = 4 + 1 + 32 + 4 + 8 + 2 + 2;
+            const HEADER: usize = 4 + 1 + 32 + 32 + 4 + 32 + 8 + 8 + 2 + 2;
             if bytes.len() != HEADER + Self::PUBLIC_KEY_BYTES + Self::SIGNATURE_BYTES
                 || bytes.len() > Self::MAX_BYTES
                 || &bytes[..4] != Self::MAGIC
@@ -130,37 +168,58 @@ pub mod transaction_auth {
                 return Err(Error::Encoding);
             }
             let profile = bytes[5..37].try_into().map_err(|_| Error::Encoding)?;
-            let output_index =
-                u32::from_le_bytes(bytes[37..41].try_into().map_err(|_| Error::Encoding)?);
-            let value_atoms =
-                u64::from_le_bytes(bytes[41..49].try_into().map_err(|_| Error::Encoding)?);
+            let previous_transaction = bytes[37..69].try_into().map_err(|_| Error::Encoding)?;
+            let previous_index =
+                u32::from_le_bytes(bytes[69..73].try_into().map_err(|_| Error::Encoding)?);
+            let effects_digest = bytes[73..105].try_into().map_err(|_| Error::Encoding)?;
+            let fee_atoms =
+                u64::from_le_bytes(bytes[105..113].try_into().map_err(|_| Error::Encoding)?);
+            let expiry_height =
+                u64::from_le_bytes(bytes[113..121].try_into().map_err(|_| Error::Encoding)?);
             let public_key_len =
-                u16::from_le_bytes(bytes[49..51].try_into().map_err(|_| Error::Encoding)?) as usize;
+                u16::from_le_bytes(bytes[121..123].try_into().map_err(|_| Error::Encoding)?)
+                    as usize;
             let signature_len =
-                u16::from_le_bytes(bytes[51..53].try_into().map_err(|_| Error::Encoding)?) as usize;
+                u16::from_le_bytes(bytes[123..125].try_into().map_err(|_| Error::Encoding)?)
+                    as usize;
             if public_key_len != Self::PUBLIC_KEY_BYTES
                 || signature_len != Self::SIGNATURE_BYTES
                 || profile == [0; 32]
-                || value_atoms == 0
+                || previous_transaction == [0; 32]
+                || effects_digest == [0; 32]
+                || expiry_height == 0
             {
                 return Err(Error::Encoding);
             }
             let key_end = HEADER + public_key_len;
             Ok(Self {
                 profile,
-                output_index,
-                value_atoms,
+                previous_transaction,
+                previous_index,
+                effects_digest,
+                fee_atoms,
+                expiry_height,
                 public_key: bytes[HEADER..key_end].to_vec(),
                 signature: bytes[key_end..].to_vec(),
             })
         }
 
-        fn preimage(profile: [u8; 32], output_index: u32, value_atoms: u64) -> Vec<u8> {
-            let mut preimage = Vec::with_capacity(Self::DOMAIN.len() + 32 + 4 + 8);
+        fn preimage(
+            profile: [u8; 32],
+            previous_transaction: [u8; 32],
+            previous_index: u32,
+            effects_digest: [u8; 32],
+            fee_atoms: u64,
+            expiry_height: u64,
+        ) -> Vec<u8> {
+            let mut preimage = Vec::with_capacity(Self::DOMAIN.len() + 32 + 32 + 4 + 32 + 8 + 8);
             preimage.extend_from_slice(Self::DOMAIN);
             preimage.extend_from_slice(&profile);
-            preimage.extend_from_slice(&output_index.to_le_bytes());
-            preimage.extend_from_slice(&value_atoms.to_le_bytes());
+            preimage.extend_from_slice(&previous_transaction);
+            preimage.extend_from_slice(&previous_index.to_le_bytes());
+            preimage.extend_from_slice(&effects_digest);
+            preimage.extend_from_slice(&fee_atoms.to_le_bytes());
+            preimage.extend_from_slice(&expiry_height.to_le_bytes());
             preimage
         }
     }
@@ -184,33 +243,96 @@ mod tests {
     use std::{net::TcpListener, sync::Arc, thread};
 
     #[test]
-    fn transaction_output_authorization_is_canonical_and_profile_bound() {
+    fn transaction_spend_authorization_is_canonical_and_profile_bound() {
         use super::transaction_auth::{Authorization, Error};
 
         let signing = ml_dsa::SigningKey::<MlDsa65>::generate();
         let expanded = ExpandedSigningKey::<MlDsa65>::from_seed(signing.as_seed());
         let profile = [0x42; 32];
-        let authorization = Authorization::sign(&expanded, profile, 7, 12_345).unwrap();
-        authorization.verify(profile, 7, 12_345).unwrap();
+        let previous_transaction = [0x51; 32];
+        let effects_digest = [0x61; 32];
+        let authorization = Authorization::sign(
+            &expanded,
+            profile,
+            previous_transaction,
+            7,
+            effects_digest,
+            1_000,
+            2_000,
+        )
+        .unwrap();
+        authorization
+            .verify(
+                profile,
+                previous_transaction,
+                7,
+                effects_digest,
+                1_000,
+                2_000,
+            )
+            .unwrap();
 
         let encoded = authorization.encode().unwrap();
-        assert_eq!(encoded.len(), 5_314);
+        assert_eq!(encoded.len(), 5_386);
         assert_eq!(Authorization::decode(&encoded).unwrap(), authorization);
         Authorization::decode(&encoded)
             .unwrap()
-            .verify(profile, 7, 12_345)
+            .verify(
+                profile,
+                previous_transaction,
+                7,
+                effects_digest,
+                1_000,
+                2_000,
+            )
             .unwrap();
 
         assert_eq!(
-            authorization.verify([0x43; 32], 7, 12_345),
+            authorization.verify(
+                [0x43; 32],
+                previous_transaction,
+                7,
+                effects_digest,
+                1_000,
+                2_000
+            ),
             Err(Error::Encoding)
         );
         assert_eq!(
-            authorization.verify(profile, 8, 12_345),
+            authorization.verify(
+                profile,
+                previous_transaction,
+                8,
+                effects_digest,
+                1_000,
+                2_000
+            ),
             Err(Error::Encoding)
         );
         assert_eq!(
-            authorization.verify(profile, 7, 12_346),
+            authorization.verify(profile, previous_transaction, 7, [0x62; 32], 1_000, 2_000),
+            Err(Error::Encoding)
+        );
+        assert_eq!(
+            authorization.verify(
+                profile,
+                previous_transaction,
+                7,
+                effects_digest,
+                1_001,
+                2_000
+            ),
+            Err(Error::Encoding)
+        );
+        assert_eq!(
+            authorization.verify(
+                profile,
+                previous_transaction,
+                7,
+                effects_digest,
+                1_000,
+                2_001
+            ),
             Err(Error::Encoding)
         );
 
@@ -220,8 +342,35 @@ mod tests {
         let mut wrong_version = encoded;
         wrong_version[4] = 2;
         assert_eq!(Authorization::decode(&wrong_version), Err(Error::Encoding));
-        assert!(Authorization::sign(&expanded, [0; 32], 7, 1).is_err());
-        assert!(Authorization::sign(&expanded, profile, 7, 0).is_err());
+        assert!(
+            Authorization::sign(
+                &expanded,
+                [0; 32],
+                previous_transaction,
+                7,
+                effects_digest,
+                1,
+                2
+            )
+            .is_err()
+        );
+        assert!(Authorization::sign(&expanded, profile, [0; 32], 7, effects_digest, 1, 2).is_err());
+        assert!(
+            Authorization::sign(&expanded, profile, previous_transaction, 7, [0; 32], 1, 2)
+                .is_err()
+        );
+        assert!(
+            Authorization::sign(
+                &expanded,
+                profile,
+                previous_transaction,
+                7,
+                effects_digest,
+                1,
+                0
+            )
+            .is_err()
+        );
     }
 
     fn tls_pair() -> (rustls::ClientConfig, rustls::server::ServerConfig, String) {
