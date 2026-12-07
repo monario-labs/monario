@@ -1334,6 +1334,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pq_coinbase_passes_chain_template_and_overclaim_checks() {
+        use super::transaction_auth::{TestnetVerifier, encode_coinbase};
+        use monario_chain::{Chain, Root, consensus};
+
+        let profile = [0x81; 32];
+        let verifier = TestnetVerifier::new(profile).unwrap();
+        let config = consensus::candidate_config(
+            profile,
+            consensus::CANDIDATE_INITIAL_BITS,
+            consensus::CANDIDATE_POW_LIMIT_BITS,
+        );
+        let root = Root {
+            id: [0x82; 32],
+            timestamp: 1_000,
+            commitment: [0x83; 32],
+        };
+        let chain = Chain::new(config, root, verifier).unwrap();
+        let template = chain
+            .build_template(root.id, 1_010, 1_010, Vec::new(), |plan| {
+                encode_coinbase(plan.height, plan.miner_maximum.atoms(), [0x84; 32])
+                    .map_err(|_| monario_chain::Error::Coinbase)
+            })
+            .unwrap();
+        assert_eq!(template.coinbase.height, 1);
+        assert_eq!(template.block.transactions.len(), 1);
+        assert_eq!(template.block.header.nonce, [0; 32]);
+
+        assert!(matches!(
+            chain.build_template(root.id, 1_010, 1_010, Vec::new(), |plan| {
+                encode_coinbase(plan.height, plan.miner_maximum.atoms() + 1, [0x84; 32])
+                    .map_err(|_| monario_chain::Error::Coinbase)
+            }),
+            Err(monario_chain::Error::OverclaimedReward)
+        ));
+    }
+
     fn tls_pair() -> (rustls::ClientConfig, rustls::server::ServerConfig, String) {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let params = rcgen::CertificateParams::new(["localhost".to_string()]).unwrap();
