@@ -223,21 +223,26 @@ and new network identities distinct until a reviewed activation is coordinated.
 `tools/pq-prototype/src/lib.rs` now defines a non-consensus ML-DSA-65 v1
 authorization envelope for a transparent spend. Its domain-separated preimage
 binds the testnet profile, previous outpoint, transaction-effects digest, fee,
-and expiry height; the strict fixed-width encoding is 5,386 bytes (1,952-byte
+and expiry height. Verification also checks that the included ML-DSA-65 key
+hashes to the authorization-key commitment supplied by the spent output; the
+key commitment is SHA-256 with its own protocol domain. The strict fixed-width
+encoding is 5,386 bytes (1,952-byte
 public key, 3,309-byte signature, and 125-byte header). Tests cover round-trip
 encoding and verification, changed profile/outpoint/effects/fee/expiry, wrong
-version, trailing data, and zero profile/outpoint/effects/expiry rejection.
+key commitment, wrong version, trailing data, and zero
+profile/outpoint/effects/expiry rejection.
 
 This is a deliberately naive per-input envelope that repeats the public key.
-The effects digest is supplied by a caller; this prototype does not define or
-validate canonical transaction serialization, UTXO ownership, fee conservation,
-or expiry consensus rules. It is not an address, wallet derivation/backup
+The effects digest and prior-output key commitment are supplied by a caller;
+this prototype does not define or validate canonical transaction
+serialization, UTXO lookup, fee conservation, or expiry consensus rules. It is
+not an address, wallet derivation/backup
 format, migration transaction, or consensus rule. A production format must
 specify those semantics and budget for multi-input signatures while preserving
 strict canonical parsing and domain separation.
 
-On the Windows 11 x64 host noted above, the release benchmark measured 1,133 μs
-one-sample key generation, 1,883 μs median authorization signing, and 528 μs
+On the Windows 11 x64 host noted above, the release benchmark measured 717 μs
+one-sample key generation, 1,997 μs median authorization signing, and 522 μs
 median decoding plus verification across 101 operations. These values describe
 the complete toy envelope and are not directly comparable with the primitive
 only measurements above. The isolated suite now passes 9 tests, including this

@@ -12,6 +12,7 @@ pub mod transaction_auth {
         EncodedSignature, ExpandedSigningKey, MlDsa65, Signature, SignatureEncoding, Verifier,
         signature::RandomizedSigner,
     };
+    use sha2::{Digest, Sha256};
 
     /// Canonically encoded spend authorization, bound to one testnet profile.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +40,19 @@ pub mod transaction_auth {
         const PUBLIC_KEY_BYTES: usize = 1_952;
         const SIGNATURE_BYTES: usize = 3_309;
         const MAX_BYTES: usize = 5_500;
+
+        /// Hash a canonical ML-DSA-65 public key for a transparent output lock.
+        pub fn key_commitment(public_key: &[u8]) -> Result<[u8; 32], Error> {
+            if public_key.len() != Self::PUBLIC_KEY_BYTES
+                || ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(public_key).is_err()
+            {
+                return Err(Error::Encoding);
+            }
+            let mut digest = Sha256::new();
+            digest.update(b"Monario/PQ-transparent-key/v1\0");
+            digest.update(public_key);
+            Ok(digest.finalize().into())
+        }
 
         /// Sign profile, spent outpoint, effects digest, fee, and expiry.
         pub fn sign(
@@ -89,6 +103,7 @@ pub mod transaction_auth {
         pub fn verify(
             &self,
             expected_profile: [u8; 32],
+            expected_key_commitment: [u8; 32],
             expected_previous_transaction: [u8; 32],
             expected_previous_index: u32,
             expected_effects_digest: [u8; 32],
@@ -102,6 +117,7 @@ pub mod transaction_auth {
                 || self.fee_atoms != expected_fee_atoms
                 || self.expiry_height != expected_expiry_height
                 || self.profile == [0; 32]
+                || Self::key_commitment(&self.public_key)? != expected_key_commitment
                 || self.previous_transaction == [0; 32]
                 || self.effects_digest == [0; 32]
                 || self.expiry_height == 0
@@ -251,6 +267,8 @@ mod tests {
         let profile = [0x42; 32];
         let previous_transaction = [0x51; 32];
         let effects_digest = [0x61; 32];
+        let key_commitment =
+            Authorization::key_commitment(expanded.verifying_key().encode().as_slice()).unwrap();
         let authorization = Authorization::sign(
             &expanded,
             profile,
@@ -264,6 +282,7 @@ mod tests {
         authorization
             .verify(
                 profile,
+                key_commitment,
                 previous_transaction,
                 7,
                 effects_digest,
@@ -279,6 +298,7 @@ mod tests {
             .unwrap()
             .verify(
                 profile,
+                key_commitment,
                 previous_transaction,
                 7,
                 effects_digest,
@@ -290,6 +310,7 @@ mod tests {
         assert_eq!(
             authorization.verify(
                 [0x43; 32],
+                key_commitment,
                 previous_transaction,
                 7,
                 effects_digest,
@@ -301,6 +322,7 @@ mod tests {
         assert_eq!(
             authorization.verify(
                 profile,
+                key_commitment,
                 previous_transaction,
                 8,
                 effects_digest,
@@ -310,12 +332,33 @@ mod tests {
             Err(Error::Encoding)
         );
         assert_eq!(
-            authorization.verify(profile, previous_transaction, 7, [0x62; 32], 1_000, 2_000),
+            authorization.verify(
+                profile,
+                key_commitment,
+                previous_transaction,
+                7,
+                [0x62; 32],
+                1_000,
+                2_000
+            ),
             Err(Error::Encoding)
         );
         assert_eq!(
             authorization.verify(
                 profile,
+                [0x99; 32],
+                previous_transaction,
+                7,
+                effects_digest,
+                1_000,
+                2_000
+            ),
+            Err(Error::Encoding)
+        );
+        assert_eq!(
+            authorization.verify(
+                profile,
+                key_commitment,
                 previous_transaction,
                 7,
                 effects_digest,
@@ -327,6 +370,7 @@ mod tests {
         assert_eq!(
             authorization.verify(
                 profile,
+                key_commitment,
                 previous_transaction,
                 7,
                 effects_digest,

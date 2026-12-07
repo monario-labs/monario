@@ -63,6 +63,9 @@ fn benchmark_transaction_authorization() {
     let signing_key = ml_dsa::SigningKey::<MlDsa65>::generate();
     let keygen = start.elapsed();
     let expanded = ExpandedSigningKey::<MlDsa65>::from_seed(signing_key.as_seed());
+    let key_commitment =
+        Authorization::key_commitment(expanded.verifying_key().encode().as_slice())
+            .expect("generated public key must encode");
     let mut signing = Vec::with_capacity(ITERATIONS);
     let mut verifying = Vec::with_capacity(ITERATIONS);
     let mut encoded_bytes = 0;
@@ -88,6 +91,7 @@ fn benchmark_transaction_authorization() {
             .expect("canonical authorization")
             .verify(
                 profile,
+                key_commitment,
                 [0x51; 32],
                 input_index as u32,
                 [0x61; 32],
