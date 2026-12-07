@@ -974,6 +974,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "SLH-DSA pure-Rust correctness test is run in release mode"]
+    fn slh_dsa_shake_128s_fips205_round_trip_and_rejects_mutations() {
+        use fips205::{
+            slh_dsa_shake_128s,
+            traits::{SerDes, Signer, Verifier},
+        };
+
+        let (public_key, private_key) = slh_dsa_shake_128s::try_keygen().unwrap();
+        let message = b"Monario isolated FIPS 205 comparison";
+        let context = b"Monario/PQ-spend-test/v1";
+        let signature = private_key.try_sign(message, context, true).unwrap();
+        let public_bytes = public_key.into_bytes();
+        assert_eq!(public_bytes.len(), 32);
+        assert_eq!(signature.len(), 7_856);
+
+        let public_key = slh_dsa_shake_128s::PublicKey::try_from_bytes(public_bytes).unwrap();
+        assert!(public_key.verify(message, &signature, context));
+        assert!(!public_key.verify(b"mutated message", &signature, context));
+        assert!(!public_key.verify(message, &signature, b"wrong context"));
+        let mut changed_signature = signature;
+        changed_signature[0] ^= 1;
+        assert!(!public_key.verify(message, &changed_signature, context));
+    }
+
+    #[test]
     fn aws_lc_rcgen_mldsa_pkcs8_decodes_to_the_same_rustcrypto_identity() {
         use ml_dsa::pkcs8::PrivateKeyInfoRef;
 

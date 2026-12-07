@@ -1,3 +1,7 @@
+use fips205::{
+    slh_dsa_shake_128s,
+    traits::{SerDes, Signer, Verifier as SlhVerifier},
+};
 use ml_dsa::signature::RandomizedSigner;
 use ml_dsa::{
     ExpandedSigningKey, Generate, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, SignatureEncoding,
@@ -114,6 +118,45 @@ fn benchmark_transaction_authorization() {
     );
 }
 
+fn benchmark_slh_dsa_shake_128s() {
+    const ITERATIONS: usize = 11;
+    let message = b"Monario isolated FIPS 205 transaction-signature comparison";
+    let context = b"Monario/PQ-spend-test/v1";
+
+    let start = Instant::now();
+    let (public_key, private_key) =
+        slh_dsa_shake_128s::try_keygen().expect("system randomness must be available");
+    let keygen = start.elapsed();
+    let public_bytes = public_key.into_bytes();
+    let public_key = slh_dsa_shake_128s::PublicKey::try_from_bytes(public_bytes)
+        .expect("fresh SLH-DSA public key must decode");
+    let mut signing = Vec::with_capacity(ITERATIONS);
+    let mut verifying = Vec::with_capacity(ITERATIONS);
+
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let signature = private_key
+            .try_sign(message, context, true)
+            .expect("system randomness must be available");
+        signing.push(start.elapsed());
+        assert_eq!(signature.len(), 7_856);
+
+        let start = Instant::now();
+        assert!(public_key.verify(message, &signature, context));
+        verifying.push(start.elapsed());
+    }
+
+    println!("\nSLH-DSA-SHAKE-128s FIPS 205 isolated comparison; NOT consensus-ready");
+    println!("public key bytes: {}", public_bytes.len());
+    println!("signature bytes: 7856");
+    println!("key generation: {} us", keygen.as_micros());
+    println!(
+        "hedged sign median (11): {} us",
+        median(signing).as_micros()
+    );
+    println!("verify median (11): {} us", median(verifying).as_micros());
+}
+
 fn benchmark_mlkem768() {
     const ITERATIONS: usize = 101;
     let start = Instant::now();
@@ -153,6 +196,7 @@ fn benchmark_mlkem768() {
 }
 
 fn main() {
+    benchmark_slh_dsa_shake_128s();
     benchmark_mlkem768();
     benchmark_mldsa::<MlDsa44>("ML-DSA-44 isolated prototype");
     benchmark_mldsa::<MlDsa65>("\nML-DSA-65 isolated prototype");

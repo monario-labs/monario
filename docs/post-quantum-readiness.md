@@ -55,6 +55,10 @@ accepts transparent ECDSA scripts and Ironwood/Orchard-family proof bundles.
   size and performance tradeoffs from ML-DSA.
 - NIST FIPS 203 standardizes ML-KEM for establishing shared secrets. A KEM is
   not a signature scheme and does not replace transaction authorization.
+- NIST IR 8547 (October 2026) sets transition timelines for federal use of
+  quantum-vulnerable signatures: deprecated after 2030 and disallowed after
+  2035. This is not a Monario deadline, but it reinforces that migration needs
+  to precede a future quantum break rather than react to one.
 - The Zcash post-quantum design work is explicitly a proposal with multiple
   proof and commitment candidates; no design decision has been adopted there.
   Monario must not copy a research candidate into consensus as if it were a
@@ -64,20 +68,24 @@ accepts transparent ECDSA scripts and Ironwood/Orchard-family proof bundles.
 
 ### Candidate comparison and first executable experiment (7 December 2026)
 
-The private-pool choice is now narrowed to two research candidates, but neither
-is a drop-in replacement for Monario's current Orchard-shaped pool:
+There is still no reviewed drop-in replacement for Monario's Orchard-shaped
+pool. Three research directions are relevant, with different maturity and
+state-model tradeoffs:
 
 | Candidate | Fit | Evidence and limitation |
 |---|---|---|
 | MatRiCT+ | Closest of these candidates to Monario's UTXO-style private payments: a lattice-based RingCT design with linkable spends and hidden amounts. | Peer-reviewed at IEEE S&P 2022; its paper reports 2–18x shorter proofs and 3–11x faster execution than its MatRiCT predecessor, depending on transaction shape. It still needs a full mapping to Monario's receiver, nullifier, commitment, balance, fee, and wallet-scanning rules. Those paper benchmarks are not Monario measurements. |
 | Lether | Account-based private balances; can coexist conceptually with a transparent UTXO pool, but changes the private state model. | ACM CCS 2026 reports an evaluated artifact and sub-second proof generation/verification, with proofs around 51 KB in its described typical transaction. Account refresh and an account-based state model make it a larger protocol redesign. |
+| Epoch (Shielded Labs) | New design effort for a high-throughput post-quantum shielded pool, exploring binary-field multi-chiplet R1CS with Flock batching. | Announced 25 November 2026 and still in its first circuit-design phase. The team had not yet chosen between a hash-based STARK and lattice-based SNARK; its expected proof-size figures are estimates, not a completed construction or benchmark. |
 
-MatRiCT+ is therefore the closer research starting point, not a selected
-production protocol. Its paper's own implementation link could not be inspected
-in this environment. A separate public implementation labels itself a toy and
-documents unsupported transaction shapes and a dependency bug; it is unsuitable
-for Monario consensus without replacement, verification, and audit. Lether's
-authors report an ACM artifact, but that artifact has not been reproduced here.
+MatRiCT+ remains the closest paper-level UTXO design to study first, not a
+selected production protocol. Its paper's own implementation link could not be
+inspected in this environment. A separate public implementation labels itself
+a toy and documents unsupported transaction shapes and a dependency bug; it is
+unsuitable for Monario consensus without replacement, verification, and audit.
+Lether's authors report an ACM artifact, but that artifact has not been
+reproduced here. Epoch is a promising new research stream to monitor, not
+deployable protocol code.
 
 The Post-Quantum Zcash design work is useful current comparative research, not
 an adopted protocol: its own site says no design has been selected and Kishu is
@@ -103,26 +111,32 @@ gating. This remains an isolated thread-level prototype with generated keys
 and certificates, not a two-process node test or a migration of Monario's
 Noise wire protocol. Both
 RustCrypto `ml-dsa` 0.1.2 and `ml-kem` 0.3.4 document that they have not been
-independently audited, so these are API/behavior experiments only, not
+independently audited. The FIPS 205 `fips205` 0.5.0 crate was added strictly as
+a comparative experiment; its documentation describes source-level constant-
+time analysis and known-answer testing, which is not an independent audit or
 cryptographic approval. On this Windows 11 x64 host (Intel Core i9-14900K, Rust
 1.96.0), the latest release run reported:
 
 | Algorithm | Public key | Signature | Keygen | Median hedged sign | Median verify |
 |---|---:|---:|---:|---:|---:|
-| ML-DSA-44 | 1,312 B | 2,420 B | 778 μs | 1,094 μs | 174 μs |
-| ML-DSA-65 | 1,952 B | 3,309 B | 1,112 μs | 1,563 μs | 261 μs |
-| ML-DSA-87 | 2,592 B | 4,627 B | 1,478 μs | 2,137 μs | 394 μs |
-| Monario secp256k1 ECDSA local baseline | 33 B compressed | 70 B DER | — | 157 μs | 138 μs |
+| ML-DSA-44 | 1,312 B | 2,420 B | 665 μs | 1,090 μs | 175 μs |
+| ML-DSA-65 | 1,952 B | 3,309 B | 806 μs | 1,563 μs | 262 μs |
+| ML-DSA-87 | 2,592 B | 4,627 B | 1,173 μs | 1,703 μs | 421 μs |
+| SLH-DSA-SHAKE-128s (FIPS 205) | 32 B | 7,856 B | 630,318 μs | 3,628,137 μs | 3,553 μs |
+| Monario secp256k1 ECDSA local baseline | 33 B compressed | 70 B DER | — | 155 μs | 131 μs |
 
-ML-KEM-768: 1,184-byte encapsulation key, 1,088-byte ciphertext, 248 μs
-key generation, 155 μs median encapsulation, and 204 μs median decapsulation.
+ML-KEM-768: 1,184-byte encapsulation key, 1,088-byte ciphertext, 201 μs
+key generation, 154 μs median encapsulation, and 202 μs median decapsulation.
 
-Signing and verification use 101 iterations; key generation is one sample.
-ML-KEM uses 101 encapsulation/decapsulation iterations. The ML-DSA-65 key and
-signature are about 59x and 47x larger than this ECDSA encoding, with about 10x
-signing and 1.9x verification time in this run. Timings are microbenchmarks and
-vary between runs; they do not imply equivalent security levels or predict
-transaction, wallet, or node throughput.
+ML-DSA and ECDSA timing medians use 101 iterations; SLH-DSA medians use 11
+iterations; key generation is one sample. ML-KEM uses 101 encapsulation /
+decapsulation iterations. In this run ML-DSA-65 signing was about 10x the
+ECDSA baseline, while SLH-DSA-SHAKE-128s signing was about 23,000x slower and
+had a 7,856-byte signature. That is too slow for the prototype's routine wallet
+send target; it remains an assumption-diverse candidate for separately designed
+recovery or migration flows, not a selected spend algorithm. Timings are local
+microbenchmarks and vary between runs; they do not imply equivalent security
+levels or predict transaction, wallet, or node throughput.
 
 For node transport, the standards path has advanced: RFC 10024 specifies
 X25519MLKEM768 (and two other PQ/T combinations) for TLS 1.3, using the hybrid
@@ -138,6 +152,7 @@ Run it with:
 
 ```sh
 cargo test --locked --manifest-path tools/pq-prototype/Cargo.toml
+cargo test --release --locked --manifest-path tools/pq-prototype/Cargo.toml -- --ignored
 cargo run --release --locked --manifest-path tools/pq-prototype/Cargo.toml
 ```
 
@@ -169,9 +184,11 @@ prototype: it has no wallet key derivation/address format, mempool integration,
 block verifier, reorg behavior, or live chain activation; its wire format and
 identifier are not production consensus choices.
 
-Verification on 7 December 2026: the isolated prototype suite passed (10/10),
-including transparent UTXO lookup/value-conservation checks, actual loopback TCP
-use of the transport API, X25519MLKEM768-only
+Verification on 7 December 2026: the isolated prototype suite passed (10/10
+regular tests). Its release-only SLH-DSA-SHAKE-128s test also passed, including
+tampered-message, context, and signature rejection. The regular suite includes
+transparent UTXO lookup/value-conservation checks, actual loopback TCP use of
+the transport API, X25519MLKEM768-only
 negotiation, peer-key pin checks, profile mismatch rejection, and no classical
 fallback. `cargo fmt --manifest-path tools/pq-prototype/Cargo.toml -- --check`
 also passed. These are development checks, not a release or activation gate.
@@ -384,6 +401,8 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [RFC 9954: Hybrid Key Exchange in TLS 1.3](https://www.rfc-editor.org/rfc/rfc9954.html)
 - [NIST FIPS 204: ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
 - [NIST FIPS 205: SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final)
+- [NIST IR 8547: Transition to Post-Quantum Cryptography Standards](https://csrc.nist.gov/pubs/ir/8547/final)
+- [FIPS 205 Rust implementation `fips205` 0.5.0](https://docs.rs/fips205/0.5.0/fips205/)
 - [NIST SP 800-227: Recommendations for Key-Encapsulation Mechanisms](https://csrc.nist.gov/pubs/sp/800/227/final)
 - [Post-Quantum Zcash design work](https://zcash.github.io/pqzcash/index.html)
 - [Ironwood quantum recoverability](https://zcash.github.io/ironwood/concepts/quantum-recoverability.html)
@@ -391,6 +410,7 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [MatRiCT+ (IEEE S&P 2022)](https://doi.org/10.1109/SP46214.2022.9833655)
 - [Public MatRiCT/MatRiCT+ toy implementation and its limitations](https://github.com/GoldSaintEagle/RingCT_Implementation)
 - [Lether (ACM CCS 2026)](https://doi.org/10.1145/3830454.3832716)
+- [Shielded Labs: Introducing Epoch](https://shieldedlabs.net/epoch-post-quantum-shielded-pool/)
 - [Post-Quantum Zcash design repository](https://zcash.github.io/pqzcash/)
 - [RustCrypto ML-DSA 0.1.2 security notice](https://docs.rs/ml-dsa/0.1.2/ml_dsa/)
 - [RFC 9958: Post-Quantum Cryptography for Engineers](https://www.rfc-editor.org/rfc/rfc9958.html)
