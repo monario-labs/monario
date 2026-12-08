@@ -411,6 +411,32 @@ recoverable backup format; never reinterpret existing secp256k1 scalars as PQ
 secret keys. Model quantum search against RandomX and the difficulty adjustment,
 but avoid claiming any proof-of-work algorithm is immune to quantum search.
 
+#### Current mining assessment (8 December 2026)
+
+Monario currently verifies RandomX v2.0.1 with a 256-bit digest and adjusts its
+target with branch-bound ASERT. RandomX was designed to reduce specialized
+hardware advantages through CPU-oriented, memory-hard execution; that design
+goal is not a proof of quantum resistance. Grover search gives a quadratic
+query-complexity improvement for unstructured preimage search, but translating
+that bound into a practical mining advantage requires a reversible RandomX
+oracle, coherent memory access, error-correction and circuit-cost estimates,
+plus the chain's finite block-race window. Classical RandomX memory use alone
+does not settle those costs.
+
+No proof-of-work change is selected here. Swapping RandomX for an unreviewed
+"quantum-resistant" hash or puzzle would change consensus and could weaken
+availability, decentralization, or reorganization resistance without removing
+the generic search attack. Any candidate must be specified as a separate
+testnet consensus profile and evaluated against both classical and quantum
+resource models before miners activate it. The current PQ transparent-spend
+profile therefore remains experimental and does not claim quantum-safe mining.
+
+The next PoW gate is a published, reproducible resource model for the exact
+RandomX version and Monario target schedule, including coherent-memory
+assumptions and attacker block-production probability. Compare any alternative
+only after fixing the security target and miner hardware model; change consensus
+only with a new profile, genesis, and independently reviewed test vectors.
+
 ## Required rollout gates
 
 1. Publish the threat model, draft spec, cryptographic assumptions, data-size
@@ -484,3 +510,7 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Post-Quantum Zcash design repository](https://zcash.github.io/pqzcash/)
 - [RustCrypto ML-DSA 0.1.2 security notice](https://docs.rs/ml-dsa/0.1.2/ml_dsa/)
 - [RFC 9958: Post-Quantum Cryptography for Engineers](https://www.rfc-editor.org/rfc/rfc9958.html)
+- [RandomX design rationale](https://github.com/tevador/RandomX/blob/master/doc/design.md)
+- [RandomX v2.0.1 specification](https://github.com/tevador/RandomX/blob/master/doc/specs.md)
+- [Quantum advantage on proof of work (Blockchain: Research and Applications, 2023)](https://doi.org/10.1016/j.array.2022.100225)
+- [On the insecurity of quantum Bitcoin mining (International Journal of Information Security, 2020)](https://doi.org/10.1007/s10207-020-00493-9)
