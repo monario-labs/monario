@@ -147,15 +147,27 @@ relation demonstrates that this codebase can prove a hash-based signature
 check; it does not implement SLH-DSA, the transaction balance equation, note
 commitments, nullifiers, or wallet privacy rules.
 
-The next experiment is a standalone, non-consensus Monario payment circuit
-benchmark using the actual proposed public inputs and private witness: validate
-the selected PQ spend authorization, input/output/fee conservation, and
-nullifier uniqueness while hiding the input details. Measure circuit
-construction, proof and verification time, proof bytes, memory, and concrete
-soundness at reviewed parameters. Do not put Binius64 into the default
-workspace or activate a chain profile until the relation, soundness margin,
-quantum random-oracle assumptions, verifier cost, and implementation receive
-independent cryptographic review.
+The isolated package `tools/pq-shielded-prototype/` now contains a deliberately
+small, non-consensus circuit experiment pinned to Binius64 commit
+`487127b4af96f5d0c0bf2c960fcd0c706ef13b11`. It proves four SHA-256 note
+commitment openings and checks `input_1 + input_2 = output_1 + output_2 + fee`
+without `u64` overflow. Amounts and 32-byte nonces are private; commitments and
+fee are public. On one Windows x64 host, the locked Rust 1.99.1 development
+build reported setup 758 ms, proving 1.03 s, verification 1.48 s, a 349,168-byte
+proof, 33 public words, and 1,463 AND constraints. The balanced witness
+generated and verified; changing an input by one unit failed the balance
+constraint. These are feasibility timings, not production benchmarks or
+security parameters.
+
+This relation still lacks spend-key authorization, nullifiers and duplicate
+spend prevention, authenticated note membership, recipient binding, and chain
+reorg semantics. It is not a transaction format and cannot be activated or
+used for funds. The next circuit iteration must add and test those relations,
+then measure circuit construction, proof and verification time, proof bytes,
+and memory at reviewed security parameters. Do not put Binius64 into the
+default workspace or activate a chain profile until the complete relation,
+soundness margin, quantum random-oracle assumptions, verifier cost, and
+implementation receive independent cryptographic review.
 
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
 crate also has a non-default `pq-testnet` feature that stores an independently
