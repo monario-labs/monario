@@ -8,6 +8,7 @@ default-run = "monario-pq-shielded-prototype"
 [workspace]
 
 [dependencies]
+base64 = "=0.22.1"
 binius-circuits = { git = "https://github.com/binius-zk/binius64", rev = "487127b4af96f5d0c0bf2c960fcd0c706ef13b11" }
 binius-core = { git = "https://github.com/binius-zk/binius64", rev = "487127b4af96f5d0c0bf2c960fcd0c706ef13b11" }
 binius-frontend = { git = "https://github.com/binius-zk/binius64", rev = "487127b4af96f5d0c0bf2c960fcd0c706ef13b11" }

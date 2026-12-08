@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 #[path = "../note_encryption.rs"]
 mod note_encryption;
+#[path = "../pq_address.rs"]
+mod pq_address;
 
 const TREE_DEPTH: usize = 32;
 const KEY_DOMAIN: [u8; 4] = *b"MNK1";
@@ -301,6 +303,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let receiver = note_encryption::ReceiverKey::generate();
     let profile_id = [0x54; 32];
+    let recipient = pq_address::PqShieldedAddress::new(
+        pq_address::Network::Test,
+        profile_id,
+        &receiver.public_bytes(),
+    )
+    .expect("valid experimental ML-KEM-768 public key");
+    assert_eq!(recipient.network(), pq_address::Network::Test);
+    assert_eq!(recipient.profile(), profile_id);
+    let recipient_text = recipient.encode();
+    assert_eq!(recipient_text.len(), 1639);
+    let recipient = pq_address::PqShieldedAddress::decode(
+        &recipient_text,
+        pq_address::Network::Test,
+        profile_id,
+    )
+    .expect("valid experimental recipient address");
     for index in 0..2 {
         let output_note = note_encryption::NoteOpening {
             amount: path.output_amounts[index],
@@ -308,7 +326,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             rho: path.output_rhos[index],
         };
         let (recovered_commitment, ciphertext) = note_encryption::encrypt_note(
-            &receiver.public_bytes(),
+            recipient.public_key(),
             &profile_id,
             index as u32,
             &output_note,

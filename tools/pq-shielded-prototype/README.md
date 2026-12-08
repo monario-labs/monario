@@ -81,7 +81,22 @@ cargo +1.99.1 test --locked --manifest-path tools/pq-shielded-prototype/Cargo.to
 ```
 
 This is only an encryption and local consistency experiment. It does not define
-a Monario address, prove to a verifier that a ciphertext encrypts the note
-committed by a transaction, support wallet scanning/key derivation, or integrate
-with consensus. The selected HPKE ML-KEM extension follows a draft and the crate
-has not received a paid audit. Do not use these routines for real funds.
+a production Monario address, prove to a verifier that a ciphertext encrypts
+the note committed by a transaction, support wallet scanning/key derivation, or
+integrate with consensus. The selected HPKE ML-KEM extension follows a draft
+and the crate has not received a paid audit. Do not use these routines for real
+funds.
+
+## Isolated full-key receiver address
+
+`src/pq_address.rs` encodes an ML-KEM-768 public key (1,184 bytes), full
+32-byte profile id, and version in a network-prefixed Base64URL address. It is
+1,639 characters, uses a domain-separated 8-byte SHA-256 checksum, and validates
+the network, exact profile, length, checksum, version, and public-key encoding
+on decode. Tests cover round-trip, wrong network/profile, checksum mutation,
+zero profile, and malformed public-key length.
+
+This is a prototype-only address format. Its length requires QR or copy/paste;
+the checksum detects accidental changes but does not authenticate the address.
+It is not compatible with Monario's current 90-character address parser or
+existing transparent/Pallas address types, and must not be used for real funds.

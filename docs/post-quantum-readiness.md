@@ -217,16 +217,25 @@ does not enforce global nullifier uniqueness in ledger state, bind transaction
 expiry/profile or a recipient address, encrypt outputs for receiver recovery,
 or test reorg/restore semantics. It uses an unreviewed Binius64 revision and
 configuration, and its local timings do not establish security or production
-performance. An isolated `note_encryption.rs` experiment now encrypts opaque
-note bytes with the `hpke` 0.15.1 crate's ML-KEM-768, SHAKE128, and
-ChaCha20-Poly1305 suite. It authenticates a profile id, output index, and note
-commitment as associated data; round-trip, wrong-key/context, and tamper tests
-pass. The crate documents its PQ KEM support as experimental and warns that
-its ML-KEM HPKE identifiers follow an IETF draft and its README says the crate
-has not received a paid audit. This ciphertext is not bound to the Binius proof
-or a Monario address, and is not used by the wallet or consensus. The next step
-is an integrated, reviewed note/address protocol with scanning and recovery
-tests, bound proofs, authenticated ledger state transitions, and
+performance. An isolated `note_encryption.rs` experiment now encrypts a fixed
+experimental note opening with the `hpke` 0.15.1 crate's ML-KEM-768, SHAKE128,
+and ChaCha20-Poly1305 suite. It authenticates a profile id, output index, and
+note commitment as associated data; decryption recomputes and checks the note
+commitment. The spend-membership demo exercises both output openings through
+that recovery path. The crate's PQ KEM identifiers follow an IETF draft and its
+README says the crate has not received a paid audit. This ciphertext is not
+bound to the Binius proof or a Monario address, and is not used by the wallet or
+consensus.
+
+The isolated `pq_address.rs` prototype carries the full 1,184-byte ML-KEM-768
+public key and 32-byte profile in a versioned Base64URL address with a
+domain-separated 8-byte checksum. Its current encoding is 1,639 characters;
+tests check key encoding, canonical round-trip, network/profile separation, and
+checksum mutation. The existing 90-character address limit cannot carry a full
+PQ receiver key. This format is not integrated, has no QR presentation or
+wallet derivation/recovery path, and is not a selected consensus address. The
+next step is a reviewed address and note protocol, including proof binding,
+wallet scanning/recovery, authenticated ledger state transitions, and
 cross-implementation vectors.
 
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
