@@ -159,15 +159,13 @@ generated and verified; changing an input by one unit failed the balance
 constraint. These are feasibility timings, not production benchmarks or
 security parameters.
 
-This relation still lacks spend-key authorization, nullifiers and duplicate
-spend prevention, authenticated note membership, recipient binding, and chain
-reorg semantics. It is not a transaction format and cannot be activated or
-used for funds. The next circuit iteration must add and test those relations,
-then measure circuit construction, proof and verification time, proof bytes,
-and memory at reviewed security parameters. Do not put Binius64 into the
-default workspace or activate a chain profile until the complete relation,
-soundness margin, quantum random-oracle assumptions, verifier cost, and
-implementation receive independent cryptographic review.
+The balance-only executable remains a deliberately small example, not a
+transaction format. A separate circuit below now combines spend authorization,
+nullifier derivation, membership, and balance conservation as one feasibility
+step. Neither isolated circuit is selected for consensus or usable for funds.
+Do not put Binius64 into the default workspace or activate a chain profile
+until the full relation, soundness margin, quantum random-oracle assumptions,
+verifier cost, and implementation receive independent cryptographic review.
 
 ### Research update (8 December 2026): linked spend-witness slice
 
@@ -180,10 +178,10 @@ development host. Mutating the secret or a Merkle sibling was rejected by the
 circuit constraints. Reproduction commands and limitations are recorded in
 `tools/pq-shielded-prototype/README.md`.
 
-This second circuit is not composed with the balance circuit. It does not prove
-global nullifier uniqueness (which is a consensus state transition), recipient
-or transaction-digest binding, encrypted note recovery, chain reorg behavior,
-or a production-depth tree. The current Monario private pool still uses the
+This earlier circuit was not composed with the balance circuit. It did not
+prove global nullifier uniqueness (which is a consensus state transition),
+recipient or transaction-digest binding, encrypted note recovery, chain reorg
+behavior, or a production-depth tree. The current Monario private pool still uses the
 Orchard/Ironwood proof system; the separate ML-DSA testnet profile is
 transparent-only and does not make those existing private spends
 post-quantum-resistant.
@@ -193,11 +191,35 @@ nullifier derivation, note-opening and lineage approaches, but says no design
 has been adopted and identifies unresolved design questions. Its own Zoodles
 chapter explicitly marks key-chain and lineage details open. Therefore these
 small circuit timings are not comparable to its modeled full transactions and
-do not establish that Monario can meet user-facing latency. The immediate
-engineering step is to define one canonical transaction statement that binds
-the full balance, spend authorization, note membership, nullifiers, recipient,
-fee, expiry and profile, then test stateful duplicate-nullifier and reorg
-behavior against the actual ledger before evaluating a consensus upgrade.
+do not establish that Monario can meet user-facing latency. A toy unified
+statement has now been measured below. The next engineering step is to bind a
+reviewed statement to Monario's actual address and ledger formats, including
+recipient recovery, expiry and profile; then test stateful duplicate-nullifier
+and reorg behavior before evaluating a consensus upgrade.
+
+### Research update (8 December 2026): unified one-input transaction relation
+
+The `spend-membership` experiment now composes those statements in one
+depth-32 SHA-256 tree circuit: a hidden input note opens to a spend secret and
+amount; its deterministic nullifier is public; the note commitment is a member
+of the public root; two new notes open to hidden output amounts; and the input
+amount equals both output amounts plus a public fee, with overflow rejected.
+The output commitments, nullifier, root, and fee form the 33 public words. With
+the pinned Binius64 revision on the same Windows x64 development host, this run
+reported setup 0.97 s, proving 1.21 s, verification 1.97 s, a 385,776-byte
+proof, and 27,323 AND constraints. Invalid balance, wrong-secret, and
+membership-path mutations were rejected before proving by the balance,
+nullifier, and membership-root constraints respectively.
+
+The depth is 32, but the tree hash and note encoding are experimental and do
+not match Monario's existing Orchard/Ironwood commitment tree. The relation
+does not enforce global nullifier uniqueness in ledger state, bind transaction
+expiry/profile or a recipient address, encrypt outputs for receiver recovery,
+or test reorg/restore semantics. It uses an unreviewed Binius64 revision and
+configuration, and its local timings do not establish security or production
+performance. The next concrete step is to bind this relation to authenticated
+ledger state transitions and encrypted output recovery, then compare the full
+statement and threat model against reviewed post-quantum constructions.
 
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
 crate also has a non-default `pq-testnet` feature that stores an independently

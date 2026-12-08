@@ -11,7 +11,7 @@ use binius_verifier::{
 };
 use sha2::{Digest, Sha256};
 
-const TREE_DEPTH: usize = 4;
+const TREE_DEPTH: usize = 32;
 const KEY_DOMAIN: [u8; 4] = *b"MNK1";
 const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
 const NULLIFIER_DOMAIN: [u8; 4] = *b"MNF1";
@@ -22,8 +22,19 @@ struct SpendWitness {
     amount: u64,
     secret: [u8; 32],
     rho: [u8; 32],
+    output_amounts: [u64; 2],
+    output_secrets: [[u8; 32]; 2],
+    output_rhos: [[u8; 32]; 2],
     siblings: [[u8; 32]; TREE_DEPTH],
     directions: [u8; TREE_DEPTH],
+}
+
+struct NoteWires {
+    amount: Wire,
+    secret: [Wire; 8],
+    rho: [Wire; 8],
+    commitment: [Wire; 8],
+    public_commitment: bool,
 }
 
 fn bytes_to_words(bytes: &[u8]) -> Vec<u32> {
@@ -90,6 +101,62 @@ fn add_membership(builder: &CircuitBuilder, leaf: [Wire; 8]) -> ([Wire; 8], Vec<
     (current, siblings, directions)
 }
 
+fn add_note(builder: &CircuitBuilder, public_commitment: bool) -> NoteWires {
+    let amount = builder.add_witness();
+    let secret: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
+    let rho: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
+    let key_hash = hash_wires(builder, KEY_DOMAIN, &secret, 36);
+    let amount_hi = builder.shr(amount, 32);
+    let amount_lo = builder.band(amount, builder.add_constant_64(u32::MAX as u64));
+    let mut note_parts = Vec::with_capacity(18);
+    note_parts.extend([amount_hi, amount_lo]);
+    note_parts.extend(key_hash);
+    note_parts.extend(rho);
+    let computed_commitment = hash_wires(builder, NOTE_DOMAIN, &note_parts, 76);
+    let commitment = if public_commitment {
+        let public = public_digest(builder);
+        assert_digest(builder, "output_commitment", computed_commitment, public);
+        public
+    } else {
+        computed_commitment
+    };
+    NoteWires {
+        amount,
+        secret,
+        rho,
+        commitment,
+        public_commitment,
+    }
+}
+
+fn note_commitment(amount: u64, secret: &[u8; 32], rho: &[u8; 32]) -> [u8; 32] {
+    let nk = hash(KEY_DOMAIN, &[secret]);
+    hash(NOTE_DOMAIN, &[&amount.to_be_bytes(), &nk, rho])
+}
+
+fn fill_note(
+    wires: &NoteWires,
+    amount: u64,
+    secret: &[u8; 32],
+    rho: &[u8; 32],
+    witness: &mut binius_frontend::WitnessFiller<'_>,
+) {
+    witness[wires.amount] = Word(amount);
+    fill_words(&wires.secret, secret, witness);
+    fill_words(&wires.rho, rho, witness);
+    if wires.public_commitment {
+        fill_digest(
+            wires.commitment,
+            note_commitment(amount, secret, rho),
+            witness,
+        );
+    }
+}
+
+fn assert_no_u64_overflow(builder: &CircuitBuilder, name: &str, carry_mask: Wire) {
+    builder.assert_zero(name, builder.shr(carry_mask, 63));
+}
+
 fn fill_digest(
     wires: [Wire; 8],
     digest: [u8; 32],
@@ -123,30 +190,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let invalid_membership = args.iter().any(|arg| arg == "--invalid-membership");
     let wrong_secret = args.iter().any(|arg| arg == "--wrong-secret");
+    let invalid_balance = args.iter().any(|arg| arg == "--invalid-balance");
     let builder = CircuitBuilder::new();
-    let amount = builder.add_witness();
-    let secret: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
-    let rho: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
-    let amount_hi = builder.shr(amount, 32);
-    let amount_lo = builder.band(amount, builder.add_constant_64(u32::MAX as u64));
-
-    let key_hash = hash_wires(&builder, KEY_DOMAIN, &secret, 36);
-    let commitment = public_digest(&builder);
-    let mut note_parts = Vec::with_capacity(18);
-    note_parts.extend([amount_hi, amount_lo]);
-    note_parts.extend(key_hash);
-    note_parts.extend(rho);
-    assert_digest(
-        &builder,
-        "note_commitment",
-        hash_wires(&builder, NOTE_DOMAIN, &note_parts, 76),
-        commitment,
+    let input = add_note(&builder, false);
+    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, true));
+    let fee = builder.add_inout();
+    let (outputs_sum, output_carry) = builder.iadd(outputs[0].amount, outputs[1].amount);
+    assert_no_u64_overflow(&builder, "outputs_sum_no_overflow", output_carry);
+    let (outputs_and_fee, fee_carry) = builder.iadd(outputs_sum, fee);
+    assert_no_u64_overflow(&builder, "outputs_fee_sum_no_overflow", fee_carry);
+    builder.assert_eq(
+        "input_equals_outputs_and_fee",
+        input.amount,
+        outputs_and_fee,
     );
 
+    let key_hash = hash_wires(&builder, KEY_DOMAIN, &input.secret, 36);
     let nullifier = public_digest(&builder);
     let mut nullifier_parts = Vec::with_capacity(16);
     nullifier_parts.extend(key_hash);
-    nullifier_parts.extend(rho);
+    nullifier_parts.extend(input.rho);
     assert_digest(
         &builder,
         "nullifier",
@@ -155,7 +218,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let root = public_digest(&builder);
-    let (computed_root, siblings, directions) = add_membership(&builder, commitment);
+    let (computed_root, siblings, directions) = add_membership(&builder, input.commitment);
     assert_digest(&builder, "membership_root", computed_root, root);
 
     let circuit = builder.build();
@@ -163,14 +226,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         amount: 42,
         secret: [17; 32],
         rho: [29; 32],
+        output_amounts: [20, if invalid_balance { 20 } else { 21 }],
+        output_secrets: [[31; 32], [43; 32]],
+        output_rhos: [[37; 32], [47; 32]],
         siblings: [[0; 32]; TREE_DEPTH],
-        directions: [0, 1, 0, 1],
+        directions: [0; TREE_DEPTH],
     };
+    for (index, direction) in path.directions.iter_mut().enumerate() {
+        *direction = (index % 2) as u8;
+    }
     for sibling in &mut path.siblings {
         getrandom::fill(sibling)?;
     }
     let nk = hash(KEY_DOMAIN, &[&path.secret]);
-    let commitment_value = hash(NOTE_DOMAIN, &[&path.amount.to_be_bytes(), &nk, &path.rho]);
+    let commitment_value = note_commitment(path.amount, &path.secret, &path.rho);
     let nullifier_value = hash(NULLIFIER_DOMAIN, &[&nk, &path.rho]);
     let root_value = root_for(commitment_value, &path);
     let mut secret_witness = path.secret;
@@ -183,10 +252,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut witness = circuit.new_witness_filler();
-    witness[amount] = Word(path.amount);
-    fill_words(&secret, &secret_witness, &mut witness);
-    fill_words(&rho, &path.rho, &mut witness);
-    fill_digest(commitment, commitment_value, &mut witness);
+    fill_note(
+        &input,
+        path.amount,
+        &secret_witness,
+        &path.rho,
+        &mut witness,
+    );
+    for index in 0..outputs.len() {
+        fill_note(
+            &outputs[index],
+            path.output_amounts[index],
+            &path.output_secrets[index],
+            &path.output_rhos[index],
+            &mut witness,
+        );
+    }
+    witness[fee] = Word(1);
     fill_digest(nullifier, nullifier_value, &mut witness);
     fill_digest(root, root_value, &mut witness);
     fill_words(&siblings, &siblings_witness.concat(), &mut witness);
