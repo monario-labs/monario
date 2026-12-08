@@ -139,21 +139,21 @@ fn verifier_generic_node_builds_and_submits_mined_work() {
 
 #[cfg(feature = "pq-testnet")]
 #[test]
-fn pq_testnet_verifier_builds_and_mines_a_node_block() {
+fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
     let _guard = REAL.lock().unwrap();
     let dir = crate::tests::private_tempdir();
     let path = dir.path().join("pq-testnet.sqlite");
     let mut config = crate::tests::config();
     config.initial_bits = 0x207f_ffff;
     config.pow_limit_bits = 0x207f_ffff;
-    let placeholder = monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32])
-        .unwrap();
-    let initialized = DurableChain::open(&path, config.clone(), root(), placeholder, 1_000_000)
-        .unwrap();
+    config.coinbase_maturity = 1;
+    let placeholder =
+        monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+    let initialized =
+        DurableChain::open(&path, config.clone(), root(), placeholder, 1_000_000).unwrap();
     let profile = initialized.chain().unwrap().validation_profile();
     drop(initialized);
-    let verifier =
-        monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
     let store = DurableChain::open(&path, config, root(), verifier, 1_000_000).unwrap();
     let mut node = Node::new(
         store,
@@ -173,7 +173,13 @@ fn pq_testnet_verifier_builds_and_mines_a_node_block() {
         },
     )
     .unwrap();
-    let receiver_commitment = [0x95; 32];
+    let signing_key =
+        ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from([0x33; 32]));
+    let receiver_commitment =
+        monario_pq_consensus::transaction_auth::Authorization::key_commitment(
+            signing_key.verifying_key().encode().as_slice(),
+        )
+        .unwrap();
     let prepared = node
         .prepare_work_with_coinbase(1105, clock(0), 0, |plan| {
             monario_pq_consensus::transaction_auth::encode_coinbase(
@@ -223,7 +229,94 @@ fn pq_testnet_verifier_builds_and_mines_a_node_block() {
             index: 0,
         })
         .unwrap();
-    assert_eq!(coin.script, [b"MPQO".as_slice(), &receiver_commitment].concat());
+    assert_eq!(
+        coin.script,
+        [b"MPQO".as_slice(), &receiver_commitment].concat()
+    );
+
+    let previous_transaction = coinbase.id;
+    let previous_value = coin.value.atoms();
+    let effects = monario_pq_consensus::transaction_auth::TransactionEffects::new(
+        vec![monario_pq_consensus::transaction_auth::Output {
+            key_commitment: [0x96; 32],
+            value_atoms: previous_value - 100,
+        }],
+        100,
+        10,
+    )
+    .unwrap();
+    let authorization = monario_pq_consensus::transaction_auth::Authorization::sign(
+        &signing_key,
+        profile,
+        previous_transaction,
+        0,
+        &effects,
+    )
+    .unwrap();
+    let transaction_bytes = monario_pq_consensus::transaction_auth::SpendTransaction::new(
+        vec![monario_pq_consensus::transaction_auth::SpendInput {
+            previous_transaction,
+            previous_index: 0,
+            authorization,
+        }],
+        effects,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let transaction_id = node
+        .submit_transaction(transaction_bytes.clone(), clock(1))
+        .unwrap();
+    let prepared = node
+        .prepare_work_with_coinbase(1106, clock(1), 0, |plan| {
+            monario_pq_consensus::transaction_auth::encode_coinbase(
+                plan.height,
+                plan.miner_maximum.atoms(),
+                receiver_commitment,
+            )
+            .map_err(|_| monario_chain::Error::Coinbase)
+        })
+        .unwrap();
+    assert_eq!(prepared.selection.transactions, [transaction_bytes.clone()]);
+    let work = prepared.work;
+    let randomx = monario_randomx::Verifier::new(&work.seed()).unwrap();
+    let mut miner = cpu::Miner::with_verifier(&work, 0, 4096, randomx).unwrap();
+    let nonce = match miner
+        .search_batch(4096, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap()
+    {
+        cpu::Batch::Found(solution) => solution.nonce,
+        cpu::Batch::Exhausted => panic!("easy target must produce a bounded fixture solution"),
+        cpu::Batch::Pending | cpu::Batch::Cancelled => {
+            panic!("bounded mining batch did not complete")
+        }
+    };
+    let accepted = node.submit_work(&work, nonce, clock(1)).unwrap();
+    let id = match accepted {
+        Submitted::Accepted(accepted) => accepted.id,
+        Submitted::AlreadyKnown(id) => id,
+    };
+    let block = node.source().stored_block(id).unwrap();
+    assert!(block.transactions.contains(&transaction_bytes));
+    let chain = node.source().chain().unwrap();
+    assert!(
+        chain
+            .ledger()
+            .coin(&monario_chain::ledger::OutPoint {
+                transaction: previous_transaction,
+                index: 0,
+            })
+            .is_none()
+    );
+    let received = chain
+        .ledger()
+        .coin(&monario_chain::ledger::OutPoint {
+            transaction: transaction_id,
+            index: 0,
+        })
+        .unwrap();
+    assert_eq!(received.value.atoms(), previous_value - 100);
+    assert_eq!(received.script, [b"MPQO".as_slice(), &[0x96; 32]].concat());
 }
 #[cfg(feature = "pq-testnet")]
 #[test]
