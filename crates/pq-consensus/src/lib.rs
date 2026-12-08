@@ -873,4 +873,125 @@ pub mod transaction_auth {
             preimage
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn signed_input(
+            key: &ExpandedSigningKey<MlDsa65>,
+            profile: [u8; 32],
+            previous_transaction: [u8; 32],
+            previous_index: u32,
+            effects: &TransactionEffects,
+        ) -> SpendInput {
+            SpendInput {
+                previous_transaction,
+                previous_index,
+                authorization: Authorization::sign(
+                    key,
+                    profile,
+                    previous_transaction,
+                    previous_index,
+                    effects,
+                )
+                .unwrap(),
+            }
+        }
+
+        fn key() -> ExpandedSigningKey<MlDsa65> {
+            ExpandedSigningKey::from_seed(&ml_dsa::Seed::from([7; 32]))
+        }
+
+        fn make_effects(value_atoms: u64, expiry_height: u64) -> TransactionEffects {
+            TransactionEffects::new(
+                vec![Output {
+                    key_commitment: [9; 32],
+                    value_atoms,
+                }],
+                1,
+                expiry_height,
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn spend_signature_binds_profile_outpoint_effects_and_expiry() {
+            let key = key();
+            let profile = [3; 32];
+            let previous_transaction = [5; 32];
+            let effects = make_effects(99, 10);
+            let input = signed_input(&key, profile, previous_transaction, 2, &effects);
+            let transaction = SpendTransaction::new(vec![input.clone()], effects.clone()).unwrap();
+            let lookup = |transaction, index| {
+                (transaction == previous_transaction && index == 2).then_some(LockedOutput {
+                    key_commitment: Authorization::key_commitment(
+                        key.verifying_key().encode().as_slice(),
+                    )
+                    .unwrap(),
+                    value_atoms: 100,
+                })
+            };
+
+            assert_eq!(transaction.validate(profile, 9, lookup), Ok(()));
+            assert_eq!(
+                transaction.validate([4; 32], 9, lookup),
+                Err(Error::Encoding)
+            );
+            assert_eq!(
+                transaction.validate(profile, 10, lookup),
+                Err(Error::Expired)
+            );
+
+            let changed_effects = make_effects(98, 10);
+            let changed = SpendTransaction::new(vec![input.clone()], changed_effects).unwrap();
+            assert_eq!(changed.validate(profile, 9, lookup), Err(Error::Encoding));
+
+            let wrong_outpoint = SpendTransaction::new(
+                vec![SpendInput {
+                    previous_transaction: [6; 32],
+                    ..input.clone()
+                }],
+                effects.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                wrong_outpoint.validate(profile, 9, lookup),
+                Err(Error::MissingInput)
+            );
+
+            let duplicate = SpendTransaction::new(vec![input.clone(), input], effects).unwrap();
+            assert_eq!(
+                duplicate.validate(profile, 9, lookup),
+                Err(Error::DuplicateInput)
+            );
+        }
+
+        #[test]
+        fn spend_rejects_value_mismatch_and_noncanonical_bytes() {
+            let key = key();
+            let profile = [3; 32];
+            let previous_transaction = [5; 32];
+            let effects = make_effects(99, 10);
+            let input = signed_input(&key, profile, previous_transaction, 0, &effects);
+            let transaction = SpendTransaction::new(vec![input], effects).unwrap();
+            let commitment =
+                Authorization::key_commitment(key.verifying_key().encode().as_slice()).unwrap();
+            assert_eq!(
+                transaction.validate(profile, 9, |_, _| {
+                    Some(LockedOutput {
+                        key_commitment: commitment,
+                        value_atoms: 101,
+                    })
+                }),
+                Err(Error::ValueMismatch)
+            );
+
+            let encoded = transaction.encode().unwrap();
+            assert_eq!(SpendTransaction::decode(&encoded).unwrap(), transaction);
+            let mut trailing = encoded;
+            trailing.push(0);
+            assert_eq!(SpendTransaction::decode(&trailing), Err(Error::Encoding));
+        }
+    }
 }
