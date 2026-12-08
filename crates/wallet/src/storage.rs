@@ -312,7 +312,7 @@ impl WalletStore {
         let address = self
             .state
             .seed
-            .pq_testnet_key(network, profile, account, index)
+            .pq_testnet_key(network, profile, account, scope, index)
             .map_err(|_| StorageError::Derivation)?
             .address();
         *counter += 1;

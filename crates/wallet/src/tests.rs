@@ -6,27 +6,35 @@ use super::*;
 fn pq_testnet_derivation_matches_isolated_wallet_vector() {
     let seed = Seed::from_bytes(&[0x42; 32]).unwrap();
     let profile = [0x51; 32];
-    let first = seed.pq_testnet_key(Network::Test, profile, 3, 7).unwrap();
+    let first = seed
+        .pq_testnet_key(Network::Test, profile, 3, Scope::External, 7)
+        .unwrap();
     assert_eq!(
         first.address().encode(),
-        "tpq1q8cqz92vmarj6vvvn8nx32fg6lkugfspeh5cxqu7y6w6tp64etxvalqs9w73wtxjef27yx3uqnqp6nqyj4c99"
+        "tpq1q8cqz92vmarj6vvvn8nx32fg6lkuwav6ng7vr0za7l7jrtapll4eclxf9rpetf9kxmmza9amvxqsxsg3y2805"
     );
-    let repeated = seed.pq_testnet_key(Network::Test, profile, 3, 7).unwrap();
+    let repeated = seed
+        .pq_testnet_key(Network::Test, profile, 3, Scope::External, 7)
+        .unwrap();
+    let internal = seed
+        .pq_testnet_key(Network::Test, profile, 3, Scope::Internal, 7)
+        .unwrap();
     assert_eq!(first.address(), repeated.address());
+    assert_ne!(first.address(), internal.address());
     assert_eq!(
         first.signing_key().verifying_key().encode(),
         repeated.signing_key().verifying_key().encode()
     );
     assert!(matches!(
-        seed.pq_testnet_key(Network::Main, profile, 3, 7),
+        seed.pq_testnet_key(Network::Main, profile, 3, Scope::External, 7),
         Err(Error::Derivation)
     ));
     assert!(matches!(
-        seed.pq_testnet_key(Network::Test, [0; 32], 3, 7),
+        seed.pq_testnet_key(Network::Test, [0; 32], 3, Scope::External, 7),
         Err(Error::Derivation)
     ));
     assert!(matches!(
-        seed.pq_testnet_key(Network::Test, profile, 1 << 31, 7),
+        seed.pq_testnet_key(Network::Test, profile, 1 << 31, Scope::External, 7),
         Err(Error::Index)
     ));
 }
@@ -38,8 +46,12 @@ fn pq_testnet_wallet_authorization_verifies_in_consensus_format() {
 
     let seed = Seed::from_bytes(&[0x42; 32]).unwrap();
     let profile = [0x51; 32];
-    let key = seed.pq_testnet_key(Network::Test, profile, 3, 7).unwrap();
-    let destination = seed.pq_testnet_key(Network::Test, profile, 3, 8).unwrap();
+    let key = seed
+        .pq_testnet_key(Network::Test, profile, 3, Scope::External, 7)
+        .unwrap();
+    let destination = seed
+        .pq_testnet_key(Network::Test, profile, 3, Scope::External, 8)
+        .unwrap();
     let effects = TransactionEffects::new(
         vec![Output {
             key_commitment: destination.address().key_commitment(),

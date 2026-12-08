@@ -215,10 +215,16 @@ that launches two separate OS processes with
 independent encrypted peer identities and persistent chains. One mines a PQ
 coinbase block and the second receives, validates, and persists it over the
 pinned PQ-only transport; both report the shared tip and stop cleanly. This is
-a test harness, not a production deployment qualification. The production
-wallet scanner has no support for these transaction or coinbase encodings, so
-the profile is not suitable for user funds. These wire formats and derivation
-rules remain experimental and are not a final production consensus choice.
+a test harness, not a production deployment qualification. The wallet scanner
+now supports these transparent PQ coinbase/spend encodings only under the same
+opt-in feature. It can incrementally scan and build a locally verified payment
+from mature outputs, including an internal change output. A node regression
+exercises the wallet-derived scanner, signed send, node admission, mining, and
+resulting balance. This API is in-memory and does not yet durably reserve
+inputs/change indices or integrate with the desktop wallet; it is not suitable
+for user funds. Shielded scanning/proofs are still absent. These wire formats
+and derivation rules remain experimental and are not a final production
+consensus choice.
 
 Verification on 8 December 2026: the isolated prototype suite passed (16/16
 regular tests; one release-only test remains ignored). Its release-only
@@ -325,8 +331,9 @@ height-zero database with the matching profile-bound verifier. The default
 build rejects that manifest, and the generic `check`, `run`, and `mine` paths
 fail closed for it. A node integration test mines a PQ coinbase, admits and
 mines an ML-DSA-authenticated transparent spend, and checks the resulting UTXO
-transition. This does not yet provide a runnable PQ node, peer sync, wallet
-scanning/signing, shielded proofs, or network activation.
+transition. Opt-in node peer sync and wallet scanner/build/sign coverage now
+exist as described in the prototype results above, but this does not complete
+desktop-wallet integration, shielded proofs, or network activation.
 It is not a complete full-block PQ verifier, a consensus rule, or a migration
 transaction. A production format must specify those semantics and budget for
 multi-input signatures while preserving strict canonical parsing and domain

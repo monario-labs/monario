@@ -173,13 +173,11 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
         },
     )
     .unwrap();
-    let signing_key =
-        ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from([0x33; 32]));
-    let receiver_commitment =
-        monario_pq_consensus::transaction_auth::Authorization::key_commitment(
-            signing_key.verifying_key().encode().as_slice(),
-        )
+    let wallet_seed = monario_wallet::Seed::from_bytes(&[0x33; 32]).unwrap();
+    let receive_key = wallet_seed
+        .pq_testnet_key(Network::Test, profile, 0, monario_wallet::Scope::External, 0)
         .unwrap();
+    let receiver_commitment = receive_key.address().key_commitment();
     let prepared = node
         .prepare_work_with_coinbase(1105, clock(0), 0, |plan| {
             monario_pq_consensus::transaction_auth::encode_coinbase(
@@ -236,37 +234,50 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
 
     let previous_transaction = coinbase.id;
     let previous_value = coin.value.atoms();
-    let effects = monario_pq_consensus::transaction_auth::TransactionEffects::new(
-        vec![monario_pq_consensus::transaction_auth::Output {
-            key_commitment: [0x96; 32],
-            value_atoms: previous_value - 100,
-        }],
-        100,
-        10,
-    )
-    .unwrap();
-    let authorization = monario_pq_consensus::transaction_auth::Authorization::sign(
-        &signing_key,
+    let watch_account = monario_wallet_scan::pq::WatchAccount::from_seed(
+        &wallet_seed,
+        Network::Test,
         profile,
-        previous_transaction,
         0,
-        &effects,
+        1,
+        1,
     )
     .unwrap();
-    let transaction_bytes = monario_pq_consensus::transaction_auth::SpendTransaction::new(
-        vec![monario_pq_consensus::transaction_auth::SpendInput {
-            previous_transaction,
-            previous_index: 0,
-            authorization,
-        }],
-        effects,
+    let mut scanner = monario_wallet_scan::pq::Scanner::new(
+        node.source(),
+        Network::Test,
+        vec![watch_account],
+        monario_wallet_scan::Limits {
+            accounts: 1,
+            transparent_addresses: 2,
+            unspent_coins: 100,
+            unspent_notes: 1,
+        },
     )
-    .unwrap()
-    .encode()
     .unwrap();
+    assert!(scanner.sync(node.source(), 10).unwrap().complete);
+    let recipient_seed = monario_wallet::Seed::from_bytes(&[0x44; 32]).unwrap();
+    let recipient = recipient_seed
+        .pq_testnet_key(Network::Test, profile, 0, monario_wallet::Scope::External, 0)
+        .unwrap();
+    let payment = scanner
+        .construct_payment(
+            node.source(),
+            &wallet_seed,
+            0,
+            &recipient.address().encode(),
+            0,
+            previous_value - 1_000,
+            100,
+            10,
+        )
+        .unwrap();
+    assert_eq!(payment.change_atoms, 900);
+    let transaction_bytes = payment.expose_bytes().to_vec();
     let transaction_id = node
         .submit_transaction(transaction_bytes.clone(), clock(1))
         .unwrap();
+    assert_eq!(transaction_id, payment.id);
     let prepared = node
         .prepare_work_with_coinbase(1106, clock(1), 0, |plan| {
             monario_pq_consensus::transaction_auth::encode_coinbase(
@@ -315,8 +326,28 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
             index: 0,
         })
         .unwrap();
-    assert_eq!(received.value.atoms(), previous_value - 100);
-    assert_eq!(received.script, [b"MPQO".as_slice(), &[0x96; 32]].concat());
+    assert_eq!(received.value.atoms(), previous_value - 1_000);
+    assert_eq!(
+        received.script,
+        [b"MPQO".as_slice(), &recipient.address().key_commitment()].concat()
+    );
+    assert!(scanner.sync(node.source(), 10).unwrap().complete);
+    let balance = scanner.balance(node.source(), 0).unwrap();
+    let second_coinbase = chain
+        .verifier()
+        .verify(
+            &block.transactions[0],
+            TransactionContext {
+                height: 2,
+                median_time_past: chain.median_time_past(),
+                state: chain.ledger(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        balance.spendable.atoms(),
+        900 + second_coinbase.outputs[0].value.atoms()
+    );
 }
 #[cfg(feature = "pq-testnet")]
 #[test]
@@ -386,7 +417,7 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
     let right_stop = Arc::clone(&stop);
     let spend_seed = monario_wallet::Seed::from_bytes(&[0x33; 32]).unwrap();
     let spend_key = spend_seed
-        .pq_testnet_key(Network::Test, profile, 0, 0)
+        .pq_testnet_key(Network::Test, profile, 0, monario_wallet::Scope::External, 0)
         .unwrap();
     let receiver_commitment = spend_key.address().key_commitment();
     let right_caught_up = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -1,6 +1,7 @@
 //! Session-local balance scanning for the experimental transparent PQ testnet.
 //! No mainnet, shielded-pool or wallet-storage cache support is implied.
 use super::{Error, Limits, require_retained};
+use monario_address::pq::PqAddress;
 use monario_chain::{
     Hash, LedgerView,
     header::merkle_root,
@@ -9,7 +10,9 @@ use monario_chain::{
     transactions::{TransactionContext, TransactionVerifier},
 };
 use monario_monetary::Amount;
-use monario_pq_consensus::transaction_auth::TestnetVerifier;
+use monario_pq_consensus::transaction_auth::{
+    Authorization, Output, SpendInput, SpendTransaction, TestnetVerifier, TransactionEffects,
+};
 use monario_wallet::{Network, Scope, Seed};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,7 +46,7 @@ impl WatchAccount {
         for (scope, count) in [(Scope::External, external), (Scope::Internal, internal)] {
             for index in 0..count {
                 let key = seed
-                    .pq_testnet_key(network, profile, id, index)
+                    .pq_testnet_key(network, profile, id, scope, index)
                     .map_err(|_| Error::Configuration)?;
                 if commitments
                     .insert(key.address().key_commitment(), (scope, index))
@@ -129,6 +132,7 @@ impl State {
 pub struct Scanner {
     profile: Hash,
     root: Hash,
+    network: Network,
     watched: BTreeMap<Hash, (u32, Scope, u32)>,
     limits: Limits,
     state: State,
@@ -173,6 +177,7 @@ impl Scanner {
         Ok(Self {
             profile,
             root,
+            network,
             watched,
             limits,
             state: State::empty(root),
@@ -268,6 +273,180 @@ impl Scanner {
     ) -> Result<&BTreeMap<OutPoint, OwnedCoin>, Error> {
         self.current(source)?;
         Ok(&self.state.owned)
+    }
+
+    /// Build and locally verify a transparent PQ testnet payment using only this
+    /// account's mature outputs. The caller supplies a fresh, already-issued
+    /// internal address index; this method does not reserve wallet inputs.
+    pub fn construct_payment(
+        &self,
+        source: &DurableChain<TestnetVerifier>,
+        seed: &Seed,
+        account: u32,
+        recipient: &str,
+        change_index: u32,
+        amount_atoms: u64,
+        fee_atoms: u64,
+        expiry_height: u64,
+    ) -> Result<ConstructedPayment, BuildError> {
+        self.current(source).map_err(BuildError::Scan)?;
+        if amount_atoms == 0 {
+            return Err(BuildError::Amount);
+        }
+        let recipient = PqAddress::decode(recipient, self.network, self.profile)
+            .map_err(|_| BuildError::Recipient)?;
+        let change_key = seed
+            .pq_testnet_key(
+                self.network,
+                self.profile,
+                account,
+                Scope::Internal,
+                change_index,
+            )
+            .map_err(|_| BuildError::Key)?;
+        let change_commitment = change_key.address().key_commitment();
+        let chain = source
+            .chain()
+            .map_err(|_| BuildError::Scan(Error::WrongChain))?;
+        let next_height = chain.height().checked_add(1).ok_or(BuildError::Amount)?;
+        if expiry_height <= next_height
+            || expiry_height > next_height.checked_add(100).ok_or(BuildError::Expiry)?
+        {
+            return Err(BuildError::Expiry);
+        }
+        let required = amount_atoms
+            .checked_add(fee_atoms)
+            .ok_or(BuildError::Amount)?;
+        let maturity = source
+            .coinbase_maturity()
+            .map_err(|_| BuildError::Scan(Error::WrongChain))?;
+        let mut candidates = Vec::new();
+        for owned in self
+            .state
+            .owned
+            .values()
+            .filter(|coin| coin.account == account)
+        {
+            if owned.coin.coinbase
+                && next_height
+                    .checked_sub(owned.coin.created_height)
+                    .ok_or(BuildError::Amount)?
+                    < maturity
+            {
+                continue;
+            }
+            let key = seed
+                .pq_testnet_key(
+                    self.network,
+                    self.profile,
+                    account,
+                    owned.scope,
+                    owned.index,
+                )
+                .map_err(|_| BuildError::Key)?;
+            if key.address().key_commitment() != owned.coin.script[4..] {
+                return Err(BuildError::Key);
+            }
+            candidates.push((owned, key));
+        }
+        candidates.sort_by(|left, right| {
+            left.0
+                .coin
+                .value
+                .atoms()
+                .cmp(&right.0.coin.value.atoms())
+                .then_with(|| left.0.outpoint.cmp(&right.0.outpoint))
+        });
+        let mut selected = Vec::new();
+        if let Some(index) = candidates
+            .iter()
+            .position(|(coin, _)| coin.coin.value.atoms() >= required)
+        {
+            selected.push(candidates.remove(index));
+        } else {
+            candidates.sort_by(|left, right| {
+                right
+                    .0
+                    .coin
+                    .value
+                    .atoms()
+                    .cmp(&left.0.coin.value.atoms())
+                    .then_with(|| left.0.outpoint.cmp(&right.0.outpoint))
+            });
+            let mut total = 0_u64;
+            for candidate in candidates {
+                total = total
+                    .checked_add(candidate.0.coin.value.atoms())
+                    .ok_or(BuildError::Amount)?;
+                selected.push(candidate);
+                if total >= required {
+                    break;
+                }
+                if selected.len() == SpendTransaction::MAX_INPUTS {
+                    return Err(BuildError::TooManyInputs);
+                }
+            }
+        }
+        let total = selected.iter().try_fold(0_u64, |sum, (coin, _)| {
+            sum.checked_add(coin.coin.value.atoms())
+                .ok_or(BuildError::Amount)
+        })?;
+        if total < required {
+            return Err(BuildError::InsufficientFunds);
+        }
+        if selected.len() > SpendTransaction::MAX_INPUTS {
+            return Err(BuildError::TooManyInputs);
+        }
+        let change = total - required;
+        let mut outputs = vec![Output {
+            key_commitment: recipient.key_commitment(),
+            value_atoms: amount_atoms,
+        }];
+        if change > 0 {
+            outputs.push(Output {
+                key_commitment: change_commitment,
+                value_atoms: change,
+            });
+        }
+        let effects = TransactionEffects::new(outputs, fee_atoms, expiry_height)
+            .map_err(|_| BuildError::Amount)?;
+        let mut inputs = Vec::with_capacity(selected.len());
+        for (coin, key) in selected {
+            let authorization = Authorization::sign(
+                key.signing_key(),
+                self.profile,
+                coin.outpoint.transaction,
+                coin.outpoint.index,
+                &effects,
+            )
+            .map_err(|_| BuildError::Signing)?;
+            inputs.push(SpendInput {
+                previous_transaction: coin.outpoint.transaction,
+                previous_index: coin.outpoint.index,
+                authorization,
+            });
+        }
+        let transaction =
+            SpendTransaction::new(inputs, effects).map_err(|_| BuildError::Encoding)?;
+        let bytes = transaction.encode().map_err(|_| BuildError::Encoding)?;
+        let id = transaction.id().map_err(|_| BuildError::Encoding)?;
+        chain
+            .verifier()
+            .verify(
+                &bytes,
+                TransactionContext {
+                    height: next_height,
+                    median_time_past: chain.median_time_past(),
+                    state: chain.ledger(),
+                },
+            )
+            .map_err(|_| BuildError::Verification)?;
+        Ok(ConstructedPayment {
+            bytes,
+            id,
+            fee_atoms,
+            change_atoms: change,
+        })
     }
 
     fn current(&self, source: &DurableChain<TestnetVerifier>) -> Result<(), Error> {
@@ -376,6 +555,45 @@ impl Scanner {
         self.state.height = info.height;
         Ok(())
     }
+}
+
+/// Canonically signed payment ready for submission to a compatible PQ testnet node.
+pub struct ConstructedPayment {
+    bytes: Vec<u8>,
+    /// Identifier of the exact signed transaction bytes.
+    pub id: Hash,
+    /// Exact fee in base units.
+    pub fee_atoms: u64,
+    /// Change sent to the caller-provided internal key commitment.
+    pub change_atoms: u64,
+}
+
+impl ConstructedPayment {
+    /// Expose signed bytes for an explicit submission step.
+    pub fn expose_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl core::fmt::Debug for ConstructedPayment {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ConstructedPqPayment([REDACTED])")
+    }
+}
+
+/// Failures constructing an experimental PQ testnet payment.
+#[derive(Debug)]
+pub enum BuildError {
+    Scan(Error),
+    Amount,
+    Recipient,
+    Key,
+    Expiry,
+    InsufficientFunds,
+    TooManyInputs,
+    Signing,
+    Encoding,
+    Verification,
 }
 
 struct ScanLedger<'a> {

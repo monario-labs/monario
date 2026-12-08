@@ -76,6 +76,7 @@ impl Seed {
         network: Network,
         profile: [u8; 32],
         account: u32,
+        scope: Scope,
         index: u32,
     ) -> Result<PqTransparentKey, Error> {
         if account >= 1 << 31 || index >= 1 << 31 {
@@ -95,6 +96,7 @@ impl Seed {
                 &[network_code],
                 &profile,
                 &account.to_be_bytes(),
+                &scope.number().to_be_bytes(),
                 &index.to_be_bytes(),
                 &self.0,
             ],
