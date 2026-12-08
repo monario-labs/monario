@@ -398,7 +398,7 @@ fn block_transactions(node: &Node, params: Option<&Value>) -> Result<Value, &'st
         return Err("not-found");
     }
     let raw = source.authenticated_block_bytes(id).map_err(|_| "unavailable")?;
-    let block = monario_chain::wire::decode(&raw, chain.limits(), &crate::V6Verifier)
+    let block = monario_chain::wire::decode(&raw, chain.limits(), chain.verifier())
         .map_err(|_| "unavailable")?;
     let ids = block.transactions.iter().take(MAX_IDS)
         .map(|bytes| monario_v6::transaction_id(bytes).map(|id| hex(&id)))
@@ -677,7 +677,7 @@ fn explorer_transaction(node: &Node, params: Option<&Value>, cached: &mut Explor
         let source = node.source();
         let chain = source.chain().map_err(|_| "unavailable")?;
         let raw = source.authenticated_block_bytes(id).map_err(|_| "unavailable")?;
-        let block = monario_chain::wire::decode(&raw, chain.limits(), &crate::V6Verifier)
+        let block = monario_chain::wire::decode(&raw, chain.limits(), chain.verifier())
             .map_err(|_| "unavailable")?;
         cached.block = Some((id, block));
         cached.transaction = None;

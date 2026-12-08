@@ -29,7 +29,7 @@ pub fn confirmed(
             monario_chain::storage::StorageError::Pruned => Error::Pruned,
             _ => Error::Storage,
         })?;
-    let block = monario_chain::wire::decode(&raw, chain.limits(), &V6Verifier)
+    let block = monario_chain::wire::decode(&raw, chain.limits(), chain.verifier())
         .map_err(|_| Error::Storage)?;
     let mut found = None;
     for bytes in block.transactions {

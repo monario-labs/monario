@@ -342,6 +342,13 @@ impl<V: TransactionVerifier> Chain<V> {
         storage::identity(&self.config, self.root)
     }
 
+    /// Consensus verifier selected when this chain was constructed.
+    /// Callers may use it for canonical transaction and block framing; the
+    /// verifier itself remains immutable and consensus state stays in `Chain`.
+    pub fn verifier(&self) -> &V {
+        &self.verifier
+    }
+
     fn next_block_bits(&self, parent: &Node) -> Result<u32, Error> {
         if parent.height == 0 {
             return Ok(self.config.initial_bits);

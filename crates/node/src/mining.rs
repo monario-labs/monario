@@ -53,7 +53,7 @@ impl Work {
         let mut packet = MAGIC.to_vec();
         packet.extend(profile);
         packet.extend(seed);
-        packet.extend(wire::encode(&block, c.limits(), &V6Verifier).map_err(Error::Consensus)?);
+        packet.extend(wire::encode(&block, c.limits(), c.verifier()).map_err(Error::Consensus)?);
         Ok(Self {
             profile,
             chain_id: c.chain_id(),
@@ -98,7 +98,7 @@ impl Work {
         nonce: [u8; 32],
     ) -> Result<Hash, Error> {
         let c = source.chain().map_err(|_| Error::Storage)?;
-        let mut block = wire::decode(&self.packet[PREFIX..], c.limits(), &V6Verifier)
+        let mut block = wire::decode(&self.packet[PREFIX..], c.limits(), c.verifier())
             .map_err(Error::Consensus)?;
         block.header.nonce = nonce;
         Ok(block.header.id(&c.chain_id()))
@@ -116,8 +116,8 @@ impl Work {
         if raw[8..40] != c.validation_profile() {
             return Err(Error::Stale);
         }
-        let block =
-            wire::decode(&raw[PREFIX..], c.limits(), &V6Verifier).map_err(Error::Consensus)?;
+        let block = wire::decode(&raw[PREFIX..], c.limits(), c.verifier())
+            .map_err(Error::Consensus)?;
         if c.block_info(&block.header.parent).is_none() {
             return Err(Error::Stale);
         }
@@ -203,11 +203,11 @@ impl Node {
         if work.profile != c.validation_profile() {
             return Err(Error::Stale);
         }
-        let mut block = wire::decode(&work.packet[PREFIX..], c.limits(), &V6Verifier)
+        let mut block = wire::decode(&work.packet[PREFIX..], c.limits(), c.verifier())
             .map_err(Error::Consensus)?;
         block.header.nonce = nonce;
         let id = block.header.id(&c.chain_id());
-        let bytes = wire::encode(&block, c.limits(), &V6Verifier).map_err(Error::Consensus)?;
+        let bytes = wire::encode(&block, c.limits(), c.verifier()).map_err(Error::Consensus)?;
         if c.block_info(&id).is_some() {
             if self
                 .store
