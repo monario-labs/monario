@@ -1,23 +1,53 @@
 //! Explicit, validated job refresh. No threads, nonce search or network transport.
-use super::{Clock, Error, Node, Request, Work};
-use monario_address::Network;
+use super::{Clock, Error, Node, Work};
+use monario_address::{Address, Network, Receiver};
+use monario_chain::transactions::TransactionVerifier;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 /// Fixed payout settings for the lifetime of this manager.
 pub struct Manager {
-    address: String,
-    network: Network,
-    extra_data: Vec<u8>,
+    make_coinbase: Arc<
+        dyn Fn(&monario_chain::assembly::CoinbasePlan) -> Result<Vec<u8>, monario_chain::Error>
+            + Send
+            + Sync,
+    >,
+    extra_coinbase_bytes: usize,
     current: Option<Work>,
     pool_fingerprint: Option<[u8; 32]>,
 }
 impl Manager {
     /// The normal work builder validates the address, namespace and extra data.
     pub fn new(address: String, network: Network, extra_data: Vec<u8>) -> Self {
+        Self::new_with_coinbase(
+            move |plan| {
+                let receiver = match Address::decode(&address, network)
+                    .map_err(|_| monario_chain::Error::Coinbase)?
+                    .receiver()
+                {
+                    Receiver::Transparent(receiver) => receiver,
+                    Receiver::Private(_) => return Err(monario_chain::Error::Coinbase),
+                };
+                monario_v6::coinbase::encode(plan, receiver, &extra_data)
+                    .map_err(|_| monario_chain::Error::Coinbase)
+            },
+            34,
+        )
+    }
+
+    /// Build work with the coinbase encoding selected by a transaction verifier.
+    pub fn new_with_coinbase(
+        make_coinbase: impl Fn(
+            &monario_chain::assembly::CoinbasePlan,
+        ) -> Result<Vec<u8>, monario_chain::Error>
+        + Send
+        + Sync
+        + 'static,
+        extra_coinbase_bytes: usize,
+    ) -> Self {
         Self {
-            address,
-            network,
-            extra_data,
+            make_coinbase: Arc::new(make_coinbase),
+            extra_coinbase_bytes,
             current: None,
             pool_fingerprint: None,
         }
@@ -26,9 +56,9 @@ impl Manager {
     /// Refresh on tip, timestamp or exact mempool change. A failed refresh never
     /// returns the previously cached job. Caller supplies trusted time and drives
     /// network polling independently; this function never starts a transport.
-    pub fn refresh(
+    pub fn refresh<V: TransactionVerifier>(
         &mut self,
-        node: &mut Node,
+        node: &mut Node<V>,
         timestamp: u64,
         clock: Clock,
     ) -> Result<&Work, Error> {
@@ -54,14 +84,12 @@ impl Manager {
         if refresh {
             self.current = None;
             self.pool_fingerprint = None;
-            let prepared = node.prepare_work(
-                Request {
-                    address: &self.address,
-                    network: self.network,
-                    timestamp,
-                    extra_data: &self.extra_data,
-                },
+            let make_coinbase = Arc::clone(&self.make_coinbase);
+            let prepared = node.prepare_work_with_coinbase(
+                timestamp,
                 clock,
+                self.extra_coinbase_bytes,
+                |plan| make_coinbase(plan),
             )?;
             self.current = Some(prepared.work);
             self.pool_fingerprint = Some(pool);
@@ -69,6 +97,11 @@ impl Manager {
             node.clock(clock).map_err(Error::Node)?;
         }
         self.current.as_ref().ok_or(Error::Storage)
+    }
+
+    #[cfg(all(feature = "pq-testnet", test))]
+    pub(super) fn current_work(&self) -> Option<&Work> {
+        self.current.as_ref()
     }
 }
 

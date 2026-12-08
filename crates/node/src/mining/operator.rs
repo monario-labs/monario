@@ -10,7 +10,7 @@ use super::{
 };
 use crate::transport::Identity;
 use monario_address::{Address, Network, Receiver};
-use monario_chain::Hash;
+use monario_chain::{Hash, transactions::TransactionVerifier};
 use std::{
     collections::VecDeque,
     net::SocketAddr,
@@ -177,19 +177,34 @@ pub fn validate_solo_address(address: &str, network: Network) -> Result<(), Erro
 impl Operator {
     /// Validates configuration and payout destination; opens no thread or network.
     pub fn new(config: Config, address: String, extra_data: Vec<u8>) -> Result<Self, Error> {
-        if config.workers == 0
-            || config.workers > MAX_WORKERS
-            || !(MIN_POLL_MS..=MAX_POLL_MS).contains(&config.poll_ms)
-            || config.timestamp_seconds == 0
-            || config.timestamp_seconds > MAX_TIMESTAMP_SECONDS
-            || extra_data.len() > MAX_EXTRA_DATA
-        {
+        validate_config(config)?;
+        if extra_data.len() > MAX_EXTRA_DATA {
             return Err(Error::Configuration);
         }
         validate_solo_address(&address, config.network)?;
         Ok(Self::with_backend(
             config,
             refresh::Manager::new(address, config.network, extra_data),
+            Arc::new(CpuSearch::new(config.mode)),
+        ))
+    }
+
+    /// Construct an operator for a verifier-specific coinbase and payout format.
+    /// The selected chain verifier remains responsible for validating each reward.
+    pub fn new_with_coinbase(
+        config: Config,
+        extra_coinbase_bytes: usize,
+        make_coinbase: impl Fn(
+                &monario_chain::assembly::CoinbasePlan,
+            ) -> Result<Vec<u8>, monario_chain::Error>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<Self, Error> {
+        validate_config(config)?;
+        Ok(Self::with_backend(
+            config,
+            refresh::Manager::new_with_coinbase(make_coinbase, extra_coinbase_bytes),
             Arc::new(CpuSearch::new(config.mode)),
         ))
     }
@@ -209,7 +224,11 @@ impl Operator {
 
     /// One bounded, non-blocking step: rate-limited refresh, worker replacement
     /// on a changed job, and at most one submission drain per worker slot.
-    pub fn tick(&mut self, node: &mut Node, clock: Clock) -> Result<Status, Error> {
+    pub fn tick<V: TransactionVerifier>(
+        &mut self,
+        node: &mut Node<V>,
+        clock: Clock,
+    ) -> Result<Status, Error> {
         let mut status = Status::default();
         if self
             .last_poll
@@ -243,7 +262,11 @@ impl Operator {
         Ok(status)
     }
 
-    fn timestamp(&mut self, node: &Node, clock: Clock) -> Result<u64, Error> {
+    fn timestamp<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        clock: Clock,
+    ) -> Result<u64, Error> {
         let now = clock.unix_seconds;
         // A block accepted within the same second raises the median-time floor.
         let median = node
@@ -306,7 +329,11 @@ impl Operator {
         Ok(())
     }
 
-    fn collect(&mut self, node: &mut Node, clock: Clock) -> Result<Option<Hash>, Error> {
+    fn collect<V: TransactionVerifier>(
+        &mut self,
+        node: &mut Node<V>,
+        clock: Clock,
+    ) -> Result<Option<Hash>, Error> {
         let mut events = Vec::new();
         if let Some(receiver) = &self.events {
             for _ in 0..self.config.workers {
@@ -385,16 +412,20 @@ impl Operator {
 
     /// Local-only loop. Opens no socket and never creates a chain; the caller
     /// must still supply an existing validated node. Stops on `stop` or node stop.
-    pub fn run(&mut self, node: &mut Node, stop: &AtomicBool) -> Result<(), Error> {
+    pub fn run<V: TransactionVerifier>(
+        &mut self,
+        node: &mut Node<V>,
+        stop: &AtomicBool,
+    ) -> Result<(), Error> {
         self.run_with(node, stop, |_, _, _| Ok(()))
     }
 
     /// Local loop with one caller step per poll, matching the network driver hook.
-    pub fn run_with(
+    pub fn run_with<V: TransactionVerifier>(
         &mut self,
-        node: &mut Node,
+        node: &mut Node<V>,
         stop: &AtomicBool,
-        mut step: impl FnMut(&Node, Clock, Status) -> Result<(), Error>,
+        mut step: impl FnMut(&Node<V>, Clock, Status) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -418,6 +449,18 @@ impl Operator {
         self.stop_workers();
         Ok(())
     }
+}
+
+fn validate_config(config: Config) -> Result<(), Error> {
+    if config.workers == 0
+        || config.workers > MAX_WORKERS
+        || !(MIN_POLL_MS..=MAX_POLL_MS).contains(&config.poll_ms)
+        || config.timestamp_seconds == 0
+        || config.timestamp_seconds > MAX_TIMESTAMP_SECONDS
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(())
 }
 
 impl Drop for Operator {
@@ -1664,5 +1707,86 @@ mod tests {
             classify_submit(Err(PoolTransportError::Link(LinkError::Closed))),
             Err(PoolTransportError::Link(LinkError::Closed))
         ));
+    }
+
+    #[cfg(feature = "pq-testnet")]
+    #[test]
+    fn solo_operator_builds_work_with_pq_coinbase_rules() {
+        let _guard = crate::tests::REAL.lock().unwrap();
+        let dir = crate::tests::private_tempdir();
+        let path = dir.path().join("pq-operator.sqlite");
+        let mut chain_config = crate::tests::config();
+        chain_config.initial_bits = 0x207f_ffff;
+        chain_config.pow_limit_bits = 0x207f_ffff;
+        let placeholder =
+            monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+        let initialized = monario_chain::storage::DurableChain::open(
+            &path,
+            chain_config.clone(),
+            crate::tests::root(),
+            placeholder,
+            1_000_000,
+        )
+        .unwrap();
+        let profile = initialized.chain().unwrap().validation_profile();
+        drop(initialized);
+        let verifier =
+            monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+        let store = monario_chain::storage::DurableChain::open(
+            &path,
+            chain_config,
+            crate::tests::root(),
+            verifier,
+            1_000_000,
+        )
+        .unwrap();
+        let mut node = Node::new(
+            store,
+            crate::Limits {
+                peers: 4,
+                receive_bytes: 1_000_000,
+                send_bytes: 1_000_000,
+                messages_per_window: 128,
+                bytes_per_window: 2_000_000,
+                tx_checks_per_window: 16,
+            },
+            monario_chain::mempool::Limits {
+                transactions: 100,
+                bytes: 1_000_000,
+                inputs: 1000,
+                minimum_fee: monario_monetary::Amount::ZERO,
+            },
+        )
+        .unwrap();
+        let mut operator = Operator::new_with_coinbase(
+            Config {
+                network: Network::Test,
+                workers: 1,
+                poll_ms: 10,
+                timestamp_seconds: 60,
+                mode: monario_randomx::Mode::Interpreter,
+            },
+            0,
+            |plan| {
+                monario_pq_consensus::transaction_auth::encode_coinbase(
+                    plan.height,
+                    plan.miner_maximum.atoms(),
+                    [0x95; 32],
+                )
+                .map_err(|_| monario_chain::Error::Coinbase)
+            },
+        )
+        .unwrap();
+        assert!(operator.tick(&mut node, at(0)).unwrap().refreshed);
+        let work = operator.manager.current_work().unwrap();
+        let chain = node.source().chain().unwrap();
+        let block = monario_chain::wire::decode(
+            &work.encode()[72..],
+            chain.limits(),
+            chain.verifier(),
+        )
+        .unwrap();
+        assert!(block.transactions[0].starts_with(b"MPQC"));
+        operator.shutdown();
     }
 }

@@ -1,5 +1,6 @@
 //! Explicit bounded light-mode CPU worker. Construction starts no thread or search.
 use super::{Clock, Node, Submitted, Work};
+use monario_chain::transactions::TransactionVerifier;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum hashes per call, to give callers regular cancellation/staleness checks.
@@ -191,7 +192,7 @@ fn search(
     })
 }
 
-impl Node {
+impl<V: TransactionVerifier> Node<V> {
     /// Job ID is checked before ordinary full PoW, consensus and durable validation.
     pub fn submit_solution(
         &mut self,

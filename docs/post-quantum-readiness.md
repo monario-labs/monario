@@ -188,6 +188,10 @@ node's non-default `pq-testnet` build. A node regression test constructs work,
 mines a low-difficulty RandomX block paying its experimental PQ coinbase lock,
 and submits it through the node's generic mining path. The prototype also
 submits a mined block to two independent persistent chain databases. The node
+solo mining operator now accepts verifier-specific coinbase construction; a
+PQ-feature test confirms it builds an ML-DSA-locked work packet under the PQ
+verifier. This makes the operator reusable for the prototype but does not wire
+the production CLI or release binary to that consensus profile. The node
 now has an integration test that launches two separate OS processes with
 independent encrypted peer identities and persistent chains. One mines a PQ
 coinbase block and the second receives, validates, and persists it over the
