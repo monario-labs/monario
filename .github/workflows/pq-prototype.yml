@@ -18,6 +18,7 @@ on:
       - docs/pq-testnet-operator-runbook.md
       - docs/pq-testnet-v2-transport-proposal.md
       - docs/post-quantum-readiness.md
+      - tools/pq-shielded-prototype/**
   push:
     branches:
       - main
@@ -38,6 +39,7 @@ on:
       - docs/pq-testnet-operator-runbook.md
       - docs/pq-testnet-v2-transport-proposal.md
       - docs/post-quantum-readiness.md
+      - tools/pq-shielded-prototype/**
   workflow_dispatch:
 
 permissions:
@@ -130,3 +132,42 @@ jobs:
           path: ${{ runner.temp }}/monario-pq-testnet-node/
           if-no-files-found: error
           retention-days: 14
+
+  shielded-circuit:
+    name: shielded circuit adversarial checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+        shell: bash
+
+      - name: Check formatting and package tests
+        run: |
+          set -euo pipefail
+          cargo +"$RUSTUP_TOOLCHAIN" fmt --manifest-path tools/pq-shielded-prototype/Cargo.toml -- --check
+          cargo +"$RUSTUP_TOOLCHAIN" test --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml
+        shell: bash
+
+      - name: Check shielded proof acceptance and rejection cases
+        run: |
+          set -euo pipefail
+          manifest=tools/pq-shielded-prototype/Cargo.toml
+          cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership
+          cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-public-nullifier
+          for case in --wrong-secret --invalid-membership --invalid-balance; do
+            if cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- "$case"; then
+              echo "invalid witness unexpectedly accepted: $case" >&2
+              exit 1
+            fi
+          done
+        shell: bash
