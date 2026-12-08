@@ -384,13 +384,11 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let left_stop = Arc::clone(&stop);
     let right_stop = Arc::clone(&stop);
-    let spend_signing_key =
-        ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from([0x33; 32]));
-    let receiver_commitment =
-        monario_pq_consensus::transaction_auth::Authorization::key_commitment(
-            spend_signing_key.verifying_key().encode().as_slice(),
-        )
+    let spend_seed = monario_wallet::Seed::from_bytes(&[0x33; 32]).unwrap();
+    let spend_key = spend_seed
+        .pq_testnet_key(Network::Test, profile, 0, 0)
         .unwrap();
+    let receiver_commitment = spend_key.address().key_commitment();
     let right_caught_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let left_right_caught_up = Arc::clone(&right_caught_up);
     let left_config = config.clone();
@@ -468,7 +466,7 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
                     .atoms();
                 let effects = monario_pq_consensus::transaction_auth::TransactionEffects::new(
                     vec![monario_pq_consensus::transaction_auth::Output {
-                        key_commitment: [0x96; 32],
+                        key_commitment: receiver_commitment,
                         value_atoms: previous_value
                             .checked_sub(100)
                             .ok_or(crate::Error::Mining)?,
@@ -478,7 +476,7 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
                 )
                 .map_err(|_| crate::Error::Mining)?;
                 let authorization = monario_pq_consensus::transaction_auth::Authorization::sign(
-                    &spend_signing_key,
+                    spend_key.signing_key(),
                     profile,
                     verified.id,
                     0,
@@ -534,6 +532,16 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
         let height = node.source().chain().unwrap().height();
         result.map(|()| (height, spent_transaction))
     });
+    let watch_seed = monario_wallet::Seed::from_bytes(&[0x33; 32]).unwrap();
+    let watch_account = monario_wallet_scan::pq::WatchAccount::from_seed(
+        &watch_seed,
+        Network::Test,
+        profile,
+        0,
+        1,
+        0,
+    )
+    .unwrap();
     let right_thread = thread::spawn(move || {
         let verifier =
             monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
@@ -552,8 +560,27 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
         });
         let height = node.source().chain().unwrap().height();
         let chain = node.source().chain().unwrap();
+        let mut scanner = monario_wallet_scan::pq::Scanner::new(
+            node.source(),
+            Network::Test,
+            vec![watch_account],
+            monario_wallet_scan::Limits {
+                accounts: 1,
+                transparent_addresses: 1,
+                unspent_coins: 100,
+                unspent_notes: 1,
+            },
+        )
+        .unwrap();
+        let progress = scanner.sync(node.source(), 10).unwrap();
+        assert!(
+            progress.complete,
+            "wallet scanner did not reach validated tip"
+        );
+        let balance = scanner.balance(node.source(), 0).unwrap();
+        assert_eq!(balance.immature_coinbase.atoms(), 0);
         let block = node.source().stored_block(chain.tip()).unwrap();
-        let received = block
+        let received_coin = block
             .transactions
             .iter()
             .find(|raw| raw.starts_with(b"MPST"))
@@ -568,9 +595,26 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
                     index: 0,
                 })
             })
-            .is_some_and(|coin| {
-                coin.value.atoms() > 0 && coin.script == [b"MPQO".as_slice(), &[0x96; 32]].concat()
-            });
+            .cloned();
+        let received = received_coin
+            .as_ref()
+            .is_some_and(|coin| coin.script == [b"MPQO".as_slice(), &receiver_commitment].concat());
+        let coinbase = chain
+            .verifier()
+            .verify(
+                block.transactions.first().unwrap(),
+                TransactionContext {
+                    height: 2,
+                    median_time_past: chain.median_time_past(),
+                    state: chain.ledger(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            balance.spendable.atoms(),
+            coinbase.outputs[0].value.atoms() + received_coin.unwrap().value.atoms(),
+            "wallet scanner did not report validated mining and spend outputs"
+        );
         result.map(|()| (height, received))
     });
     let (left_height, spent_transaction) = left_thread.join().unwrap().unwrap();

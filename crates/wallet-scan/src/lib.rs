@@ -27,6 +27,8 @@ pub mod page;
 pub mod pending;
 mod private_cache;
 mod rollback;
+#[cfg(feature = "pq-testnet")]
+pub mod pq;
 #[cfg(test)]
 mod restore_metrics {
     use std::cell::RefCell;

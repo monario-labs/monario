@@ -23,6 +23,11 @@ zcash_script = "=0.6.0"
 secp256k1 = "=0.33.1"
 rand = { version = "=0.10.3", default-features = false, features = ["std", "std_rng"] }
 getrandom = "=0.4.3"
+monario-pq-consensus = { path = "../pq-consensus", optional = true }
+
+[features]
+default = []
+pq-testnet = ["monario-wallet/pq-testnet", "dep:monario-pq-consensus"]
 
 [dev-dependencies]
 tempfile = "=3.27.0"

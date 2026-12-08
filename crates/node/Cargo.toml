@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = []
-pq-testnet = ["dep:ml-dsa", "dep:monario-pq-consensus", "dep:rcgen", "dep:rustls"]
+pq-testnet = ["dep:ml-dsa", "dep:monario-pq-consensus", "dep:rcgen", "dep:rustls", "monario-wallet-scan/pq-testnet"]
 
 [dependencies]
 monario-chain = { path = "../chain" }
