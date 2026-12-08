@@ -67,6 +67,55 @@ impl Seed {
     pub fn expose_for_backup(&self) -> &[u8] {
         &self.0
     }
+    /// Derive the opt-in ML-DSA-65 testnet/regtest receiver for a validation profile.
+    /// Mainnet derivation is rejected. This experimental key path is disabled unless the
+    /// `pq-testnet` feature is enabled.
+    #[cfg(feature = "pq-testnet")]
+    pub fn pq_testnet_key(
+        &self,
+        network: Network,
+        profile: [u8; 32],
+        account: u32,
+        index: u32,
+    ) -> Result<PqTransparentKey, Error> {
+        if account >= 1 << 31 || index >= 1 << 31 {
+            return Err(Error::Index);
+        }
+        if profile == [0; 32] || network == Network::Main {
+            return Err(Error::Derivation);
+        }
+        let network_code = match network {
+            Network::Test => 1,
+            Network::Regtest => 2,
+            Network::Main => unreachable!("mainnet was rejected above"),
+        };
+        let derived = prf(
+            b"Monario/PQ-wallet-key/v1\0",
+            &[
+                &[network_code],
+                &profile,
+                &account.to_be_bytes(),
+                &index.to_be_bytes(),
+                &self.0,
+            ],
+        );
+        let mut seed_bytes = Zeroizing::new([0; 32]);
+        seed_bytes.copy_from_slice(&derived[..32]);
+        let signing_key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(
+            &ml_dsa::Seed::from(*seed_bytes),
+        );
+        let public_key = signing_key.verifying_key().encode();
+        let mut hash = Sha256::new();
+        hash.update(b"Monario/PQ-transparent-key/v1\0");
+        hash.update(public_key.as_slice());
+        let key_commitment: [u8; 32] = hash.finalize().into();
+        let address = monario_address::pq::PqAddress::new(network, profile, key_commitment)
+            .map_err(|_| Error::Derivation)?;
+        Ok(PqTransparentKey {
+            signing_key,
+            address,
+        })
+    }
     fn domain_seed(&self, network: Network, pool: u8) -> Zeroizing<[u8; 64]> {
         let network = match network {
             Network::Main => 0,
@@ -113,6 +162,26 @@ impl Seed {
             orchard::keys::SpendingKey::from_zip32_seed(seed.as_slice(), COIN_TYPE, account)
                 .map_err(|_| Error::Derivation)?;
         Ok(PrivateAccount { network, secret })
+    }
+}
+
+/// Experimental ML-DSA-65 key and receiver, available only with `pq-testnet`.
+#[cfg(feature = "pq-testnet")]
+pub struct PqTransparentKey {
+    signing_key: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65>,
+    address: monario_address::pq::PqAddress,
+}
+
+#[cfg(feature = "pq-testnet")]
+impl PqTransparentKey {
+    /// Borrow the expanded secret key for experimental signing.
+    pub fn signing_key(&self) -> &ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65> {
+        &self.signing_key
+    }
+
+    /// Return the network and profile-bound public receiver.
+    pub fn address(&self) -> monario_address::pq::PqAddress {
+        self.address
     }
 }
 impl ZeroizeOnDrop for Seed {}

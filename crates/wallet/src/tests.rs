@@ -1,6 +1,36 @@
 //! All seeds and expected secrets are public test vectors. Never use for funds.
 use super::*;
 
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_testnet_derivation_matches_isolated_wallet_vector() {
+    let seed = Seed::from_bytes(&[0x42; 32]).unwrap();
+    let profile = [0x51; 32];
+    let first = seed.pq_testnet_key(Network::Test, profile, 3, 7).unwrap();
+    assert_eq!(
+        first.address().encode(),
+        "tpq1q8cqz92vmarj6vvvn8nx32fg6lkugfspeh5cxqu7y6w6tp64etxvalqs9w73wtxjef27yx3uqnqp6nqyj4c99"
+    );
+    let repeated = seed.pq_testnet_key(Network::Test, profile, 3, 7).unwrap();
+    assert_eq!(first.address(), repeated.address());
+    assert_eq!(
+        first.signing_key().verifying_key().encode(),
+        repeated.signing_key().verifying_key().encode()
+    );
+    assert!(matches!(
+        seed.pq_testnet_key(Network::Main, profile, 3, 7),
+        Err(Error::Derivation)
+    ));
+    assert!(matches!(
+        seed.pq_testnet_key(Network::Test, [0; 32], 3, 7),
+        Err(Error::Derivation)
+    ));
+    assert!(matches!(
+        seed.pq_testnet_key(Network::Test, profile, 1 << 31, 7),
+        Err(Error::Index)
+    ));
+}
+
 #[test]
 fn seed_lengths_bounds_and_entropy_failure_fail_closed() {
     for len in [0, 16, 31, 33, 63, 65, 1000] {

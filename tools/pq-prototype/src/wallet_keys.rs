@@ -1,121 +1,18 @@
-//! Isolated deterministic transparent-key and receiver-address prototype.
-use bech32::{Bech32m, Hrp, primitives::decode::CheckedHrpstring};
+//! Isolated deterministic transparent-key derivation prototype.
 use hmac::{Hmac, Mac, digest::KeyInit};
 use ml_dsa::{ExpandedSigningKey, MlDsa65};
-use sha2::{Digest, Sha256};
+pub use monario_address::Network;
+use monario_address::pq::PqAddress;
 use sha2_11::Sha512;
 use zeroize::{Zeroize, Zeroizing};
 
-const ADDRESS_VERSION: u8 = 1;
-const ADDRESS_BYTES: usize = 1 + 16 + 32;
-const MAX_ADDRESS_LEN: usize = 90;
 const KEY_DERIVATION_DOMAIN: &[u8] = b"Monario/PQ-wallet-key/v1\0";
-const PROFILE_TAG_DOMAIN: &[u8] = b"Monario/PQ-wallet-profile-tag/v1\0";
 
-/// Network namespace for prototype PQ transparent addresses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Network {
-    /// Proposed primary-chain namespace.
-    Main,
-    /// Test-chain namespace.
-    Test,
-    /// Local regression-chain namespace.
-    Regtest,
-}
-
-impl Network {
-    fn code(self) -> u8 {
-        match self {
-            Self::Main => 0,
-            Self::Test => 1,
-            Self::Regtest => 2,
-        }
-    }
-
-    fn hrp(self) -> Hrp {
-        let value = match self {
-            Self::Main => "mpq",
-            Self::Test => "tpq",
-            Self::Regtest => "rpq",
-        };
-        Hrp::parse(value).expect("fixed valid lowercase HRP")
-    }
-}
-
-/// A transparent receiver containing a profile fingerprint and ML-DSA key commitment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PqAddress {
-    network: Network,
-    profile_tag: [u8; 16],
-    key_commitment: [u8; 32],
-}
-
-impl PqAddress {
-    /// Construct a receiver from its full validation profile and key commitment.
-    pub fn new(
-        network: Network,
-        profile: [u8; 32],
-        key_commitment: [u8; 32],
-    ) -> Result<Self, Error> {
-        if profile == [0; 32] || key_commitment == [0; 32] {
-            return Err(Error::InvalidReceiver);
-        }
-        Ok(Self {
-            network,
-            profile_tag: profile_tag(profile),
-            key_commitment,
-        })
-    }
-
-    /// Return the receiver key commitment.
-    pub fn key_commitment(self) -> [u8; 32] {
-        self.key_commitment
-    }
-
-    /// Encode this receiver using the prototype's versioned Bech32m namespace.
-    pub fn encode(self) -> String {
-        let mut payload = [0; ADDRESS_BYTES];
-        payload[0] = ADDRESS_VERSION;
-        payload[1..17].copy_from_slice(&self.profile_tag);
-        payload[17..].copy_from_slice(&self.key_commitment);
-        bech32::encode::<Bech32m>(self.network.hrp(), &payload)
-            .expect("fixed bounded address payload")
-    }
-
-    /// Decode an address only for the caller-selected network and validation profile.
-    pub fn decode(
-        encoded: &str,
-        expected_network: Network,
-        expected_profile: [u8; 32],
-    ) -> Result<Self, Error> {
-        if encoded.is_empty() || encoded.len() > MAX_ADDRESS_LEN || !encoded.is_ascii() {
-            return Err(Error::Encoding);
-        }
-        let checked = CheckedHrpstring::new::<Bech32m>(encoded).map_err(|_| Error::Encoding)?;
-        checked
-            .validate_segwit_padding()
-            .map_err(|_| Error::Encoding)?;
-        if checked.hrp() != expected_network.hrp() || expected_profile == [0; 32] {
-            return Err(Error::InvalidReceiver);
-        }
-        if checked.byte_iter().len() != ADDRESS_BYTES {
-            return Err(Error::Encoding);
-        }
-        let mut payload = [0; ADDRESS_BYTES];
-        for (out, byte) in payload.iter_mut().zip(checked.byte_iter()) {
-            *out = byte;
-        }
-        if payload[0] != ADDRESS_VERSION
-            || payload[1..17] != profile_tag(expected_profile)
-            || payload[17..] == [0; 32]
-        {
-            return Err(Error::InvalidReceiver);
-        }
-        Ok(Self {
-            network: expected_network,
-            profile_tag: payload[1..17].try_into().map_err(|_| Error::Encoding)?,
-            key_commitment: payload[17..].try_into().map_err(|_| Error::Encoding)?,
-        })
+fn network_code(network: Network) -> u8 {
+    match network {
+        Network::Main => 0,
+        Network::Test => 1,
+        Network::Regtest => 2,
     }
 }
 
@@ -158,7 +55,7 @@ pub fn derive_key(
 
     let mut mac = Hmac::<Sha512>::new_from_slice(KEY_DERIVATION_DOMAIN)
         .expect("HMAC accepts arbitrary key lengths");
-    mac.update(&[network.code()]);
+    mac.update(&[network_code(network)]);
     mac.update(&profile);
     mac.update(&account.to_be_bytes());
     mac.update(&index.to_be_bytes());
@@ -174,20 +71,12 @@ pub fn derive_key(
     let key_commitment =
         crate::transaction_auth::Authorization::key_commitment(public_key.as_slice())
             .map_err(|_| Error::InvalidReceiver)?;
-    let address = PqAddress::new(network, profile, key_commitment)?;
+    let address =
+        PqAddress::new(network, profile, key_commitment).map_err(|_| Error::InvalidReceiver)?;
     Ok(DerivedKey {
         signing_key,
         address,
     })
-}
-
-fn profile_tag(profile: [u8; 32]) -> [u8; 16] {
-    let mut hash = Sha256::new();
-    hash.update(PROFILE_TAG_DOMAIN);
-    hash.update(profile);
-    hash.finalize()[..16]
-        .try_into()
-        .expect("fixed digest width")
 }
 
 /// Prototype derivation and receiver errors.
@@ -243,18 +132,18 @@ mod tests {
             .unwrap()
             .address();
         let encoded = address.encode();
-        assert!(encoded.len() <= MAX_ADDRESS_LEN);
+        assert!(encoded.len() <= monario_address::MAX_ADDRESS_LEN);
         assert_eq!(
             PqAddress::decode(&encoded, Network::Test, [0x63; 32]),
             Ok(address)
         );
         assert_eq!(
             PqAddress::decode(&encoded, Network::Main, [0x63; 32]),
-            Err(Error::InvalidReceiver)
+            Err(monario_address::AddressError::InvalidReceiver)
         );
         assert_eq!(
             PqAddress::decode(&encoded, Network::Test, [0x64; 32]),
-            Err(Error::InvalidReceiver)
+            Err(monario_address::AddressError::InvalidReceiver)
         );
         let mut altered = encoded.into_bytes();
         altered[10] = if altered[10] == b'q' { b'p' } else { b'q' };

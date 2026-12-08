@@ -7,8 +7,8 @@ publish = false
 [workspace]
 
 [dependencies]
-bech32 = "=0.11.1"
 monario-chain = { path = "../../crates/chain" }
+monario-address = { path = "../../crates/address" }
 monario-monetary = { path = "../.." }
 getrandom = "=0.4.4"
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-shake-128s"] }

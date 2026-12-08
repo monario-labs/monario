@@ -2294,6 +2294,7 @@ version = "0.1.0"
 dependencies = [
  "bech32",
  "orchard",
+ "sha2 0.11.1",
  "zcash_script",
  "zcash_transparent",
 ]
@@ -2395,6 +2396,7 @@ dependencies = [
  "chacha20poly1305 0.11.0",
  "getrandom 0.4.3",
  "hmac",
+ "ml-dsa",
  "monario-address",
  "orchard",
  "ripemd 0.2.0",
