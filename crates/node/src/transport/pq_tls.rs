@@ -899,4 +899,63 @@ mod tests {
         }
         server.join().unwrap();
     }
+
+    #[test]
+    fn pq_transport_rejects_a_classical_only_tls_peer() {
+        let identity = PqIdentity::generate().unwrap();
+        let certificate = CertificateDer::from(identity.certificate().unwrap().to_vec());
+        let private = identity.private_key_der().unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(private.to_vec()));
+        let provider = CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap();
+        let server_config = Arc::new(server_config);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+                .unwrap();
+            let mut connection = rustls::ServerConnection::new(server_config).unwrap();
+            while connection.is_handshaking() {
+                if connection.complete_io(&mut socket).is_err() {
+                    return;
+                }
+            }
+            panic!("classical-only TLS peer unexpectedly completed the handshake");
+        });
+
+        let socket = TcpStream::connect(address).unwrap();
+        let mut stream = PqTlsStream::initiator(
+            socket,
+            &identity,
+            identity.peer_id(),
+            certificate_fingerprint(&identity).unwrap(),
+            [7; 32],
+            transport_profile([7; 32]),
+        )
+        .unwrap();
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut byte = [0; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Err(error) if is_blocked(&error) => thread::yield_now(),
+                Err(_) => break,
+                Ok(_) => panic!("classical-only TLS peer passed PQ transport auth"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "classical-only TLS peer was not rejected"
+            );
+        }
+        server.join().unwrap();
+    }
 }
