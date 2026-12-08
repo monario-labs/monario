@@ -512,5 +512,5 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [RFC 9958: Post-Quantum Cryptography for Engineers](https://www.rfc-editor.org/rfc/rfc9958.html)
 - [RandomX design rationale](https://github.com/tevador/RandomX/blob/master/doc/design.md)
 - [RandomX v2.0.1 specification](https://github.com/tevador/RandomX/blob/master/doc/specs.md)
-- [Quantum advantage on proof of work (Blockchain: Research and Applications, 2023)](https://doi.org/10.1016/j.array.2022.100225)
+- [Quantum advantage on proof of work (Array, 2022)](https://doi.org/10.1016/j.array.2022.100225)
 - [On the insecurity of quantum Bitcoin mining (International Journal of Information Security, 2020)](https://doi.org/10.1007/s10207-020-00493-9)
