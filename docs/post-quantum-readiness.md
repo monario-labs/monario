@@ -356,12 +356,13 @@ solo mining operator now accepts verifier-specific coinbase construction; a
 PQ-feature test confirms it builds an ML-DSA-locked work packet under the PQ
 verifier. The opt-in `pq-testnet` node CLI selects this verifier for `run` and
 solo `mine` when the chain manifest names `pq-testnet-transparent-v1`; the
-default V6 profile remains unchanged. The node also has an integration test
-that launches two separate OS processes with
-independent encrypted peer identities and persistent chains. One mines a PQ
-coinbase block and the second receives, validates, and persists it over the
-pinned PQ-only transport; both report the shared tip and stop cleanly. This is
-a test harness, not a production deployment qualification. The wallet scanner
+default V6 profile remains unchanged. The node also has a two-node integration
+test using separate node drivers, loopback TCP, generated PQ identities, and
+independent persistent chain databases. One mines a PQ coinbase block and the
+second receives, validates, and persists it over the pinned PQ-only transport.
+This runs both node drivers in threads inside one test process; separate OS
+process interoperability remains an explicit uncompleted test gate. This is a
+test harness, not a production deployment qualification. The wallet scanner
 now supports these transparent PQ coinbase/spend encodings only under the same
 opt-in feature. It can incrementally scan and build a locally verified payment
 from mature outputs, including an internal change output. Input claims are

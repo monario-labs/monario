@@ -225,9 +225,17 @@ mod tests {
         let internal = seed
             .pq_shielded_testnet_key(Network::Test, profile, 3, Scope::Internal, 7)
             .unwrap();
+        let other_account = seed
+            .pq_shielded_testnet_key(Network::Test, profile, 4, Scope::External, 7)
+            .unwrap();
+        let other_network = seed
+            .pq_shielded_testnet_key(Network::Regtest, profile, 3, Scope::External, 7)
+            .unwrap();
         assert_eq!(key.public_key_bytes().len(), 1184);
         assert_eq!(key.public_key_bytes(), repeated.public_key_bytes());
         assert_ne!(key.public_key_bytes(), internal.public_key_bytes());
+        assert_ne!(key.public_key_bytes(), other_account.public_key_bytes());
+        assert_ne!(key.public_key_bytes(), other_network.public_key_bytes());
         assert_eq!(key.network(), Network::Test);
         assert_eq!(key.profile(), profile);
         assert!(matches!(
@@ -278,6 +286,22 @@ mod tests {
             .unwrap();
         assert!(matches!(
             other_key.open_note(9, &commitment, &encapsulated_key, &ciphertext),
+            Err(Error::Crypto)
+        ));
+
+        let other_account_key = seed
+            .pq_shielded_testnet_key(Network::Test, profile, 4, Scope::External, 7)
+            .unwrap();
+        assert!(matches!(
+            other_account_key.open_note(9, &commitment, &encapsulated_key, &ciphertext),
+            Err(Error::Crypto)
+        ));
+
+        let other_network_key = seed
+            .pq_shielded_testnet_key(Network::Regtest, profile, 3, Scope::External, 7)
+            .unwrap();
+        assert!(matches!(
+            other_network_key.open_note(9, &commitment, &encapsulated_key, &ciphertext),
             Err(Error::Crypto)
         ));
 
