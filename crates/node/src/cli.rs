@@ -1944,8 +1944,7 @@ fn execute_with_pool(
             return Err(Error::Configuration);
         }
         let root_id = manifest.root.id;
-        let file = manifest.file;
-        let path = root.join(&file);
+        let path = root.join(&manifest.file);
         let mut create = std::fs::OpenOptions::new();
         create.write(true).create_new(true);
         #[cfg(unix)]
@@ -1959,24 +1958,18 @@ fn execute_with_pool(
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Runtime)?
             .as_secs();
-        let chain = DurableChain::open(&path, manifest.config, manifest.root, V6Verifier, now)
-            .map_err(|_| Error::Storage)?;
-        let state = chain.chain().map_err(|_| Error::Storage)?;
-        if state.height() != 0 || state.tip() != root_id {
-            return Err(Error::Storage);
-        }
-        let profile = state.validation_profile();
-        drop(chain);
+        let profile = manifest::initialize(&path, &manifest, now)?;
         return report(
             &serde_json::json!({
                 "operation": "chain-init",
+                "consensus": manifest.consensus.name(),
                 "profile": hex(&profile),
                 "root_id": hex(&root_id),
                 "height": 0,
                 "phase": "height-zero",
                 "block_created": false,
                 "network_started": false,
-                "chain_file": file,
+                "chain_file": manifest.file,
             }),
             output,
         );
@@ -2020,6 +2013,9 @@ fn execute_with_pool(
         | Action::CheckpointPrune
         | Action::Prune => {
             let manifest = manifest.ok_or(Error::Configuration)?;
+            if manifest.consensus != manifest::Consensus::V6 {
+                return Err(Error::Configuration);
+            }
             let path = root.join(&manifest.file);
             regular(&path)?;
             for suffix in ["-wal", "-shm", "-journal"] {

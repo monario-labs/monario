@@ -1,11 +1,30 @@
 use super::*;
-use monario_chain::{Chain, Config, Root, consensus};
+use monario_chain::{Chain, Config, Root, consensus, transactions::TransactionVerifier};
 use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Consensus {
+    #[default]
+    V6,
+    PqTestnetTransparentV1,
+}
+
+impl Consensus {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::V6 => "v6",
+            Self::PqTestnetTransparentV1 => "pq-testnet-transparent-v1",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u8,
+    #[serde(default)]
+    consensus: Consensus,
     chain_file: String,
     chain_id: String,
     root_id: String,
@@ -30,6 +49,7 @@ struct Document {
     script_bytes: usize,
 }
 pub struct Manifest {
+    pub consensus: Consensus,
     pub file: String,
     pub config: Config,
     pub root: Root,
@@ -137,11 +157,30 @@ fn build(bytes: &[u8]) -> Result<([u8; 32], Manifest), Error> {
             script_bytes: doc.script_bytes,
         },
     };
-    let chain = Chain::new(config.clone(), root, V6Verifier).map_err(|_| Error::Configuration)?;
-    let profile = chain.validation_profile();
+    let profile = match doc.consensus {
+        Consensus::V6 => Chain::new(config.clone(), root, V6Verifier)
+            .map_err(|_| Error::Configuration)?
+            .validation_profile(),
+        Consensus::PqTestnetTransparentV1 => {
+            #[cfg(feature = "pq-testnet")]
+            {
+                let verifier =
+                    monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32])
+                        .map_err(|_| Error::Configuration)?;
+                Chain::new(config.clone(), root, verifier)
+                    .map_err(|_| Error::Configuration)?
+                    .validation_profile()
+            }
+            #[cfg(not(feature = "pq-testnet"))]
+            {
+                return Err(Error::Configuration);
+            }
+        }
+    };
     Ok((
         profile,
         Manifest {
+            consensus: doc.consensus,
             file: name(&doc.chain_file)?,
             config,
             root,
@@ -150,12 +189,55 @@ fn build(bytes: &[u8]) -> Result<([u8; 32], Manifest), Error> {
     ))
 }
 
+/// Initialize and validate the ceremony-committed height-zero database using
+/// exactly the verifier selected by the manifest.
+pub fn initialize(path: &Path, manifest: &Manifest, now: u64) -> Result<[u8; 32], Error> {
+    match manifest.consensus {
+        Consensus::V6 => initialize_with_verifier(path, manifest, now, V6Verifier),
+        Consensus::PqTestnetTransparentV1 => {
+            #[cfg(feature = "pq-testnet")]
+            {
+                let placeholder =
+                    monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32])
+                        .map_err(|_| Error::Configuration)?;
+                let profile = Chain::new(manifest.config.clone(), manifest.root, placeholder)
+                    .map_err(|_| Error::Configuration)?
+                    .validation_profile();
+                let verifier =
+                    monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile)
+                        .map_err(|_| Error::Configuration)?;
+                initialize_with_verifier(path, manifest, now, verifier)
+            }
+            #[cfg(not(feature = "pq-testnet"))]
+            {
+                Err(Error::Configuration)
+            }
+        }
+    }
+}
+
+fn initialize_with_verifier<V: TransactionVerifier>(
+    path: &Path,
+    manifest: &Manifest,
+    now: u64,
+    verifier: V,
+) -> Result<[u8; 32], Error> {
+    let chain = DurableChain::open(path, manifest.config.clone(), manifest.root, verifier, now)
+        .map_err(|_| Error::Storage)?;
+    let state = chain.chain().map_err(|_| Error::Storage)?;
+    if state.height() != 0 || state.tip() != manifest.root.id {
+        return Err(Error::Storage);
+    }
+    Ok(state.validation_profile())
+}
+
 /// Emit a manifest template populated with the recommended consensus values.
 /// The chain id, root fields and timestamp must be replaced from the launch
 /// ceremony; this function never creates a root or genesis.
 pub fn template() -> Result<String, Error> {
     let doc = serde_json::json!({
         "version": 1,
+        "consensus": "v6",
         "chain_file": "chain.sqlite",
         "chain_id": PLACEHOLDER_CHAIN_ID,
         "root_id": PLACEHOLDER_ROOT_ID,
@@ -184,6 +266,7 @@ mod launch_tests {
     fn template_substitutes_into_a_valid_profile() {
         let template = template().unwrap();
         assert!(template.contains(PLACEHOLDER_CHAIN_ID));
+        assert!(template.contains("\"consensus\": \"v6\""));
         // Unedited placeholders must never parse.
         assert!(profile(template.as_bytes()).is_err());
         let filled = template
@@ -193,6 +276,7 @@ mod launch_tests {
         let (profile_id, manifest) = profile(filled.as_bytes()).unwrap();
         assert_ne!(profile_id, [0; 32]);
         assert_eq!(manifest.config.chain_id, [0x11; 32]);
+        assert_eq!(manifest.consensus, Consensus::V6);
         assert_eq!(manifest.root.id, [0x22; 32]);
         assert!(recommended_mismatches(&manifest).is_empty());
         assert_eq!(
@@ -217,5 +301,48 @@ mod launch_tests {
         );
         let (_, altered) = profile(altered.as_bytes()).unwrap();
         assert_eq!(recommended_mismatches(&altered), ["half_life_seconds"]);
+    }
+
+    #[cfg(feature = "pq-testnet")]
+    #[test]
+    fn pq_manifest_profile_and_chain_init_use_the_pq_verifier() {
+        let template = template()
+            .unwrap()
+            .replace(PLACEHOLDER_CHAIN_ID, &"11".repeat(32))
+            .replace(PLACEHOLDER_ROOT_ID, &"22".repeat(32))
+            .replace(PLACEHOLDER_ROOT_COMMITMENT, &"33".repeat(32))
+            .replace(
+                "\"consensus\": \"v6\"",
+                "\"consensus\": \"pq-testnet-transparent-v1\"",
+            );
+        let (pq_profile, manifest) = profile(template.as_bytes()).unwrap();
+        assert_eq!(manifest.consensus, Consensus::PqTestnetTransparentV1);
+        assert_ne!(pq_profile, [0; 32]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(&manifest.file);
+        std::fs::File::create(&path).unwrap();
+        assert_eq!(initialize(&path, &manifest, 1_000_000).unwrap(), pq_profile);
+
+        let verifier =
+            monario_pq_consensus::transaction_auth::TestnetVerifier::new(pq_profile).unwrap();
+        let chain =
+            DurableChain::open(&path, manifest.config, manifest.root, verifier, 1_000_000).unwrap();
+        assert_eq!(chain.chain().unwrap().validation_profile(), pq_profile);
+    }
+
+    #[cfg(not(feature = "pq-testnet"))]
+    #[test]
+    fn pq_manifest_is_rejected_by_the_default_build() {
+        let template = template()
+            .unwrap()
+            .replace(PLACEHOLDER_CHAIN_ID, &"11".repeat(32))
+            .replace(PLACEHOLDER_ROOT_ID, &"22".repeat(32))
+            .replace(PLACEHOLDER_ROOT_COMMITMENT, &"33".repeat(32))
+            .replace(
+                "\"consensus\": \"v6\"",
+                "\"consensus\": \"pq-testnet-transparent-v1\"",
+            );
+        assert!(profile(template.as_bytes()).is_err());
     }
 }

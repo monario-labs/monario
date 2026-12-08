@@ -1071,6 +1071,67 @@ fn chain_init_creates_only_a_height_zero_database_and_never_overwrites() {
     assert_eq!(checked["profile"], hex(&identity.profile));
 }
 
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn cli_chain_init_uses_the_manifest_selected_pq_consensus() {
+    let dir = private_tempdir();
+    let mut document: serde_json::Value =
+        serde_json::from_str(&manifest::template().unwrap()).unwrap();
+    let chain_id = [0x11; 32];
+    let root_timestamp = 1_700_000_000_u64;
+    let root_commitment = [0x33; 32];
+    let root_id = root::derive(&chain_id, root_timestamp, &root_commitment);
+    document["consensus"] = "pq-testnet-transparent-v1".into();
+    document["chain_id"] = hex(&chain_id).into();
+    document["root_timestamp"] = root_timestamp.into();
+    document["root_commitment"] = hex(&root_commitment).into();
+    document["root_id"] = hex(&root_id).into();
+    let manifest_bytes = serde_json::to_vec(&document).unwrap();
+    let (profile, pq_manifest) = manifest::profile(&manifest_bytes).unwrap();
+    fs::write(dir.path().join("node.json"), &manifest_bytes).unwrap();
+    fs::write(
+        dir.path().join("root.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": root::VERSION,
+            "chain_id": hex(&chain_id),
+            "root_timestamp": root_timestamp,
+            "root_commitment": hex(&root_commitment),
+            "root_id": hex(&root_id),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("peers.json"),
+        TrustedPeers::empty(profile).document().unwrap(),
+    )
+    .unwrap();
+    let initial = Checkpoint {
+        profile,
+        public_key: [0; 32],
+        revision: 0,
+    };
+    let identity = cp(&invoke("identity-create", dir.path(), initial, frame(OLD)).unwrap());
+
+    let output = invoke("chain-init", dir.path(), identity, frame(OLD)).unwrap();
+    let receipt: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(receipt["consensus"], "pq-testnet-transparent-v1");
+    assert_eq!(receipt["profile"], hex(&profile));
+    assert_eq!(receipt["height"], 0);
+    assert_eq!(receipt["network_started"], false);
+
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+    let chain = DurableChain::open(
+        &dir.path().join(&pq_manifest.file),
+        pq_manifest.config,
+        pq_manifest.root,
+        verifier,
+        1_700_000_000,
+    )
+    .unwrap();
+    assert_eq!(chain.chain().unwrap().validation_profile(), profile);
+}
+
 #[test]
 fn history_blocks_is_an_explicit_optional_manifest_choice() {
     let dir = private_tempdir();

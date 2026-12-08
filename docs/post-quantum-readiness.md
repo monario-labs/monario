@@ -300,9 +300,14 @@ responsible for enforcing coinbase placement and the maximum reward. The test
 builds a coinbase-only chain template through the real chain engine and confirms
 that an overclaimed payout is rejected. Other checks cover height, key-lock
 output, malformed framing, and invalid commitments.
-This is still isolated from the shipped node: the prototype derivation is not
-used by the wallet or miner, and there is no persistent verifier selection or
-network activation.
+The node's `pq-testnet` build now accepts an explicit
+`pq-testnet-transparent-v1` manifest consensus and `chain-init` creates a
+height-zero database with the matching profile-bound verifier. The default
+build rejects that manifest, and the generic `check`, `run`, and `mine` paths
+fail closed for it. A node integration test mines a PQ coinbase, admits and
+mines an ML-DSA-authenticated transparent spend, and checks the resulting UTXO
+transition. This does not yet provide a runnable PQ node, peer sync, wallet
+scanning/signing, shielded proofs, or network activation.
 It is not a complete full-block PQ verifier, a consensus rule, or a migration
 transaction. A production format must specify those semantics and budget for
 multi-input signatures while preserving strict canonical parsing and domain
