@@ -336,6 +336,7 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
     let mut config = crate::tests::config();
     config.initial_bits = 0x207f_ffff;
     config.pow_limit_bits = 0x207f_ffff;
+    config.coinbase_maturity = 1;
     let placeholder =
         monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
     let initialized =
@@ -383,6 +384,15 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let left_stop = Arc::clone(&stop);
     let right_stop = Arc::clone(&stop);
+    let spend_signing_key =
+        ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa::Seed::from([0x33; 32]));
+    let receiver_commitment =
+        monario_pq_consensus::transaction_auth::Authorization::key_commitment(
+            spend_signing_key.verifying_key().encode().as_slice(),
+        )
+        .unwrap();
+    let right_caught_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let left_right_caught_up = Arc::clone(&right_caught_up);
     let left_config = config.clone();
     let left_thread = thread::spawn(move || {
         let verifier =
@@ -391,22 +401,20 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
             DurableChain::open(&left_path, left_config, root(), verifier, 1_000_000).unwrap();
         let left_node = Node::new(store, limits.clone(), pool_limits.clone()).unwrap();
         let mut node = left_node;
-        let mut mined = false;
+        let mut spent_transaction = None;
         let result = left_driver.run_with(&mut node, &left_identity, &left_stop, |node, clock| {
-            if !mined
-                && node
-                    .source()
-                    .chain()
-                    .map_err(|_| crate::Error::Storage)?
-                    .height()
-                    == 0
-            {
+            let height = node
+                .source()
+                .chain()
+                .map_err(|_| crate::Error::Storage)?
+                .height();
+            if height == 0 {
                 let work = node
                     .prepare_work_with_coinbase(clock.unix_seconds, clock, 0, |plan| {
                         monario_pq_consensus::transaction_auth::encode_coinbase(
                             plan.height,
                             plan.miner_maximum.atoms(),
-                            [0x95; 32],
+                            receiver_commitment,
                         )
                         .map_err(|_| monario_chain::Error::Coinbase)
                     })
@@ -427,12 +435,104 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
                 };
                 node.submit_work(&work, nonce, clock)
                     .map_err(|_| crate::Error::Mining)?;
-                mined = true;
+            } else if height == 1
+                && spent_transaction.is_none()
+                && left_right_caught_up.load(Ordering::Acquire)
+            {
+                use monario_chain::transactions::{TransactionContext, TransactionVerifier};
+                let chain = node.source().chain().map_err(|_| crate::Error::Storage)?;
+                let tip = chain.tip();
+                let block = node
+                    .source()
+                    .stored_block(tip)
+                    .map_err(|_| crate::Error::Storage)?;
+                let coinbase = block.transactions.first().ok_or(crate::Error::Mining)?;
+                let verifier =
+                    monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile)
+                        .map_err(|_| crate::Error::Mining)?;
+                let verified = verifier
+                    .verify(
+                        coinbase,
+                        TransactionContext {
+                            height: 1,
+                            median_time_past: chain.median_time_past(),
+                            state: chain.ledger(),
+                        },
+                    )
+                    .map_err(|_| crate::Error::Mining)?;
+                let previous_value = verified
+                    .outputs
+                    .first()
+                    .ok_or(crate::Error::Mining)?
+                    .value
+                    .atoms();
+                let effects = monario_pq_consensus::transaction_auth::TransactionEffects::new(
+                    vec![monario_pq_consensus::transaction_auth::Output {
+                        key_commitment: [0x96; 32],
+                        value_atoms: previous_value
+                            .checked_sub(100)
+                            .ok_or(crate::Error::Mining)?,
+                    }],
+                    100,
+                    10,
+                )
+                .map_err(|_| crate::Error::Mining)?;
+                let authorization = monario_pq_consensus::transaction_auth::Authorization::sign(
+                    &spend_signing_key,
+                    profile,
+                    verified.id,
+                    0,
+                    &effects,
+                )
+                .map_err(|_| crate::Error::Mining)?;
+                let transaction = monario_pq_consensus::transaction_auth::SpendTransaction::new(
+                    vec![monario_pq_consensus::transaction_auth::SpendInput {
+                        previous_transaction: verified.id,
+                        previous_index: 0,
+                        authorization,
+                    }],
+                    effects,
+                )
+                .map_err(|_| crate::Error::Mining)?;
+                let transaction = transaction.encode().map_err(|_| crate::Error::Mining)?;
+                let transaction_id =
+                    monario_pq_consensus::transaction_auth::SpendTransaction::decode(&transaction)
+                        .and_then(|transaction| transaction.id())
+                        .map_err(|_| crate::Error::Mining)?;
+                node.submit_transaction(transaction, clock)
+                    .map_err(|_| crate::Error::Mining)?;
+                let work = node
+                    .prepare_work_with_coinbase(clock.unix_seconds, clock, 0, |plan| {
+                        monario_pq_consensus::transaction_auth::encode_coinbase(
+                            plan.height,
+                            plan.miner_maximum.atoms(),
+                            receiver_commitment,
+                        )
+                        .map_err(|_| monario_chain::Error::Coinbase)
+                    })
+                    .map_err(|_| crate::Error::Mining)?
+                    .work;
+                let verifier = monario_randomx::Verifier::new(&work.seed())
+                    .map_err(|_| crate::Error::Mining)?;
+                let mut miner = cpu::Miner::with_verifier(&work, 0, 4096, verifier)
+                    .map_err(|_| crate::Error::Mining)?;
+                let nonce = match miner
+                    .search_batch(4096, &left_stop)
+                    .map_err(|_| crate::Error::Mining)?
+                {
+                    cpu::Batch::Found(solution) => solution.nonce,
+                    cpu::Batch::Exhausted | cpu::Batch::Pending | cpu::Batch::Cancelled => {
+                        return Err(crate::Error::Mining);
+                    }
+                };
+                node.submit_work(&work, nonce, clock)
+                    .map_err(|_| crate::Error::Mining)?;
+                spent_transaction = Some(transaction_id);
             }
             Ok(())
         });
         let height = node.source().chain().unwrap().height();
-        result.map(|()| height)
+        result.map(|()| (height, spent_transaction))
     });
     let right_thread = thread::spawn(move || {
         let verifier =
@@ -441,22 +541,44 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
         let right_node = Node::new(store, limits, pool_limits).unwrap();
         let mut node = right_node;
         let result = right_driver.run_with(&mut node, &right_identity, &right_stop, |node, _| {
-            if node
-                .source()
-                .chain()
-                .map_err(|_| crate::Error::Storage)?
-                .height()
-                >= 1
-            {
+            let chain = node.source().chain().map_err(|_| crate::Error::Storage)?;
+            if chain.height() >= 1 {
+                right_caught_up.store(true, Ordering::Release);
+            }
+            if chain.height() >= 2 {
                 right_stop.store(true, Ordering::Release);
             }
             Ok(())
         });
         let height = node.source().chain().unwrap().height();
-        result.map(|()| height)
+        let chain = node.source().chain().unwrap();
+        let block = node.source().stored_block(chain.tip()).unwrap();
+        let received = block
+            .transactions
+            .iter()
+            .find(|raw| raw.starts_with(b"MPST"))
+            .and_then(|raw| {
+                monario_pq_consensus::transaction_auth::SpendTransaction::decode(raw)
+                    .and_then(|transaction| transaction.id())
+                    .ok()
+            })
+            .and_then(|transaction| {
+                chain.ledger().coin(&monario_chain::ledger::OutPoint {
+                    transaction,
+                    index: 0,
+                })
+            })
+            .is_some_and(|coin| {
+                coin.value.atoms() > 0 && coin.script == [b"MPQO".as_slice(), &[0x96; 32]].concat()
+            });
+        result.map(|()| (height, received))
     });
-    assert_eq!(left_thread.join().unwrap().unwrap(), 1);
-    assert_eq!(right_thread.join().unwrap().unwrap(), 1);
+    let (left_height, spent_transaction) = left_thread.join().unwrap().unwrap();
+    let (right_height, received) = right_thread.join().unwrap().unwrap();
+    assert_eq!(left_height, 2);
+    assert_eq!(right_height, 2);
+    assert!(spent_transaction.is_some());
+    assert!(received, "peer did not persist the relayed PQ spend output");
 }
 
 #[test]
