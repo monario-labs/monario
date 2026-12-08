@@ -3,6 +3,7 @@ name = "monario-pq-shielded-prototype"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "monario-pq-shielded-prototype"
 
 [workspace]
 
