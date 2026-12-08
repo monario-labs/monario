@@ -179,17 +179,20 @@ caller-provided trusted UTXO lookup, checks each ML-DSA authorization against
 the locked output's public-key commitment, rejects duplicate or missing
 outpoints and expired transactions, and enforces input value = outputs + fee
 with checked arithmetic. Tests cover canonical encode/decode, identifier
-stability, malformed framing, and those spend checks. The separate
-`tools/pq-prototype/src/wallet_keys.rs` module now prototypes deterministic
-ML-DSA-65 derivation from a 32- or 64-byte seed and profile/network/account/
-address index, plus a bounded Bech32m receiver format. It has deterministic
-round-trip and separation tests. This remains a standalone prototype: neither
-module is integrated with the wallet, mempool, block verifier, reorg behavior,
-or live chain; the wire format, derivation, and address are not production
-consensus choices.
+stability, malformed framing, and those spend checks. The profile-bound PQ
+Bech32m receiver codec is now in `crates/address`, and
+`monario-wallet` exposes matching deterministic ML-DSA-65 derivation only under
+its opt-in `pq-testnet` feature; that method rejects mainnet. A prototype test
+now mines a low-difficulty RandomX block paying the experimental PQ coinbase
+lock and submits the same block to two independent persistent chain databases.
+These address, wallet, transaction, and block tests remain research code: the
+production wallet scanner, mempool, shipped node, and production block verifier
+do not support the prototype transaction or coinbase encodings. None of these
+wire formats or derivation rules is a production consensus choice.
 
-Verification on 7 December 2026: the isolated prototype suite passed (10/10
-regular tests). Its release-only SLH-DSA-SHAKE-128s test also passed, including
+Verification on 8 December 2026: the isolated prototype suite passed (16/16
+regular tests; one release-only test remains ignored). Its release-only
+SLH-DSA-SHAKE-128s test also passed, including
 tampered-message, context, and signature rejection. The regular suite includes
 transparent UTXO lookup/value-conservation checks, actual loopback TCP use of
 the transport API, X25519MLKEM768-only

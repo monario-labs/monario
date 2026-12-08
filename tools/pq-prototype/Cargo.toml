@@ -10,6 +10,8 @@ publish = false
 monario-chain = { path = "../../crates/chain" }
 monario-address = { path = "../../crates/address" }
 monario-monetary = { path = "../.." }
+monario-pow = { path = "../../crates/pow" }
+monario-randomx = { path = "../../crates/randomx" }
 getrandom = "=0.4.4"
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-shake-128s"] }
 hmac = "=0.13.0"
@@ -23,4 +25,5 @@ zeroize = "=1.9.2"
 
 [dev-dependencies]
 rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "crypto", "ring"] }
+tempfile = "=3.27.0"
 

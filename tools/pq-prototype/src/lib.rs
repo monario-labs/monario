@@ -1372,6 +1372,126 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn mined_pq_coinbase_block_is_accepted_by_two_persistent_chains() {
+        use super::transaction_auth::{TestnetVerifier, encode_coinbase};
+        use monario_chain::{
+            Chain, Root, consensus,
+            ledger::OutPoint,
+            storage::DurableChain,
+            transactions::{TransactionContext, TransactionVerifier},
+        };
+        use monario_pow::Target;
+
+        let profile = [0x91; 32];
+        let config = consensus::candidate_config(profile, 0x207f_ffff, 0x207f_ffff);
+        let root = Root {
+            id: [0x92; 32],
+            timestamp: 1_000,
+            commitment: [0x93; 32],
+        };
+        let receiver_commitment = [0x94; 32];
+        let verifier = TestnetVerifier::new(profile).unwrap();
+        let template = Chain::new(config.clone(), root, verifier)
+            .unwrap()
+            .build_template(root.id, 1_010, 1_010, Vec::new(), |plan| {
+                encode_coinbase(plan.height, plan.miner_maximum.atoms(), receiver_commitment)
+                    .map_err(|_| monario_chain::Error::Coinbase)
+            })
+            .unwrap();
+
+        let target = Target::from_compact(template.block.header.bits).unwrap();
+        let mut randomx = monario_randomx::Verifier::new(&template.pow_seed).unwrap();
+        let mut mined = template.block;
+        for candidate in 0_u64..4_096 {
+            mined.header.nonce[..8].copy_from_slice(&candidate.to_le_bytes());
+            let digest = randomx.hash(&mined.header.pow_preimage(&profile)).unwrap();
+            if target.accepts(&digest) {
+                break;
+            }
+            assert_ne!(candidate, 4_095, "easy-target prototype mining exhausted");
+        }
+        drop(randomx);
+
+        let block_id = mined.header.id(&profile);
+        let coinbase_id = {
+            let state =
+                Chain::new(config.clone(), root, TestnetVerifier::new(profile).unwrap()).unwrap();
+            let verified = TestnetVerifier::new(profile)
+                .unwrap()
+                .verify(
+                    &mined.transactions[0],
+                    TransactionContext {
+                        height: 1,
+                        median_time_past: root.timestamp,
+                        state: state.ledger(),
+                    },
+                )
+                .unwrap();
+            verified.id
+        };
+        let encoded = monario_chain::wire::encode(
+            &mined,
+            &config.limits,
+            &TestnetVerifier::new(profile).unwrap(),
+        )
+        .unwrap();
+
+        let first_dir = tempfile::tempdir().unwrap();
+        let first_path = first_dir.path().join("first.sqlite");
+        let mut first = DurableChain::open(
+            &first_path,
+            config.clone(),
+            root,
+            TestnetVerifier::new(profile).unwrap(),
+            1_010,
+        )
+        .unwrap();
+        first.submit_encoded(&encoded, 1_010).unwrap();
+        let found = first
+            .chain()
+            .unwrap()
+            .ledger()
+            .coin(&OutPoint {
+                transaction: coinbase_id,
+                index: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            found.script,
+            [b"MPQO".as_slice(), &receiver_commitment].concat()
+        );
+        assert_eq!(first.chain().unwrap().tip(), block_id);
+        drop(first);
+
+        let second_dir = tempfile::tempdir().unwrap();
+        let second_path = second_dir.path().join("second.sqlite");
+        let mut second = DurableChain::open(
+            &second_path,
+            config,
+            root,
+            TestnetVerifier::new(profile).unwrap(),
+            1_010,
+        )
+        .unwrap();
+        second.submit_encoded(&encoded, 1_010).unwrap();
+        assert_eq!(second.chain().unwrap().height(), 1);
+        assert_eq!(second.chain().unwrap().tip(), block_id);
+        let found = second
+            .chain()
+            .unwrap()
+            .ledger()
+            .coin(&OutPoint {
+                transaction: coinbase_id,
+                index: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            found.script,
+            [b"MPQO".as_slice(), &receiver_commitment].concat()
+        );
+    }
+
     fn tls_pair() -> (rustls::ClientConfig, rustls::server::ServerConfig, String) {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let params = rcgen::CertificateParams::new(["localhost".to_string()]).unwrap();
