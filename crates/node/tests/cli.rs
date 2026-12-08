@@ -7,6 +7,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 #[cfg(feature = "pq-testnet")]
+use monario_node::transport::persistent::Checkpoint;
+#[cfg(feature = "pq-testnet")]
 use monario_node::transport::persistent::{IdentityDirectory, IdentityStore, Password};
 #[cfg(feature = "pq-testnet")]
 use monario_node::transport::{PqPeerTarget, PqTcpConfig, pq_tls};
@@ -355,6 +357,334 @@ fn separate_pq_node_processes_connect_and_mining_stays_active() {
         }
     }
 }
+
+#[cfg(feature = "pq-testnet")]
+fn pq_consensus_config() -> (monario_chain::Config, monario_chain::Root) {
+    (
+        monario_chain::Config {
+            chain_id: [2; 32],
+            initial_bits: 0x207f_ffff,
+            pow_limit_bits: 0x207f_ffff,
+            half_life_seconds: 3600,
+            asert_from_first_block: false,
+            seed_interval: 1 << 20,
+            seed_lag: 2,
+            coinbase_maturity: 2,
+            max_future_seconds: 120,
+            retained_blocks: 1000,
+            limits: monario_chain::Limits {
+                block_bytes: 100_000,
+                transaction_bytes: 100_000,
+                transactions: 100,
+                inputs_per_transaction: 100,
+                outputs_per_transaction: 100,
+                script_bytes: 1000,
+            },
+        },
+        monario_chain::Root {
+            id: [3; 32],
+            timestamp: 1000,
+            commitment: [4; 32],
+        },
+    )
+}
+
+#[cfg(feature = "pq-testnet")]
+fn run_pq_consensus_child() {
+    use monario_node::{
+        Node,
+        mining::{self, cpu},
+        transport::{PqTcpConfig, persistent::*},
+    };
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let role = std::env::var("MONARIO_PQ_CONSENSUS_ROLE").unwrap();
+    let root_path = PathBuf::from(std::env::var_os("MONARIO_PQ_CONSENSUS_DIR").unwrap());
+    let profile = hex_bytes(&std::env::var("MONARIO_PQ_CONSENSUS_PROFILE").unwrap());
+    let checkpoint = Checkpoint {
+        profile,
+        public_key: hex_bytes(&std::env::var("MONARIO_PQ_CONSENSUS_PUBLIC_KEY").unwrap()),
+        revision: std::env::var("MONARIO_PQ_CONSENSUS_REVISION")
+            .unwrap()
+            .parse()
+            .unwrap(),
+    };
+    let directory = IdentityDirectory::open(&root_path).unwrap();
+    let password = Password::from_bytes(SECRET).unwrap();
+    let identity = IdentityStore::open(&directory, "node", &password, checkpoint).unwrap();
+    let transport = PqTcpConfig::parse(
+        &std::fs::read(root_path.join("pq-peers.json")).unwrap(),
+        profile,
+    )
+    .unwrap();
+    let driver = identity.into_pq_driver(transport).unwrap();
+    let (config, root) = pq_consensus_config();
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let store = monario_chain::storage::DurableChain::open(
+        &root_path.join("chain.sqlite"),
+        config,
+        root,
+        verifier,
+        now,
+    )
+    .unwrap();
+    let mut node = Node::new(
+        store,
+        monario_node::Limits {
+            peers: 4,
+            receive_bytes: 500_000,
+            send_bytes: 300_000,
+            messages_per_window: 128,
+            bytes_per_window: 200_000,
+            tx_checks_per_window: 16,
+        },
+        monario_chain::mempool::Limits {
+            transactions: 100,
+            bytes: 1_000_000,
+            inputs: 1000,
+            minimum_fee: monario_monetary::Amount::ZERO,
+        },
+    )
+    .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let tick_stop = Arc::clone(&stop);
+    let status_path = root_path.join("pq-status.json");
+    let stop_path = root_path.join("stop.stop");
+    let mut mined = false;
+    driver
+        .run_with(&mut node, &stop, |node, clock| {
+            let height = node
+                .source()
+                .chain()
+                .map_err(|_| monario_node::Error::Storage)?
+                .height();
+            if role == "miner" && !mined && height == 0 {
+                let work = node
+                    .prepare_work_with_coinbase(clock.unix_seconds, clock, 0, |plan| {
+                        monario_pq_consensus::transaction_auth::encode_coinbase(
+                            plan.height,
+                            plan.miner_maximum.atoms(),
+                            [0x95; 32],
+                        )
+                        .map_err(|_| monario_chain::Error::Coinbase)
+                    })
+                    .map_err(|_| monario_node::Error::Mining)?
+                    .work;
+                let mut miner = cpu::Miner::new(
+                    &work,
+                    0,
+                    4096,
+                    monario_randomx::Mode::Interpreter,
+                )
+                .map_err(|_| monario_node::Error::Mining)?;
+                let nonce = match miner
+                    .search_batch(4096, &tick_stop)
+                    .map_err(|_| monario_node::Error::Mining)?
+                {
+                    mining::cpu::Batch::Found(solution) => solution.nonce,
+                    mining::cpu::Batch::Exhausted
+                    | mining::cpu::Batch::Pending
+                    | mining::cpu::Batch::Cancelled => return Err(monario_node::Error::Mining),
+                };
+                node.submit_work(&work, nonce, clock)
+                    .map_err(|_| monario_node::Error::Mining)?;
+                mined = true;
+            }
+            let height = node
+                .source()
+                .chain()
+                .map_err(|_| monario_node::Error::Storage)?
+                .height();
+            let status = serde_json::to_vec(&serde_json::json!({
+                "profile": encode_hex(&profile),
+                "height": height,
+                "peers": node.peer_count(),
+                "mined": mined,
+            }))
+            .map_err(|_| monario_node::Error::Io)?;
+            std::fs::write(&status_path, status).map_err(|_| monario_node::Error::Io)?;
+            if stop_path.is_file() {
+                tick_stop.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn separate_pq_consensus_processes_sync_a_mined_block() {
+    use monario_node::transport::{PqPeerTarget, PqTcpConfig, pq_tls};
+    use std::{
+        process::{Child, Stdio},
+        time::{Duration, Instant},
+    };
+
+    if std::env::var_os("MONARIO_PQ_CONSENSUS_ROLE").is_some() {
+        run_pq_consensus_child();
+        return;
+    }
+
+    let left_dir = private_tempdir();
+    let right_dir = private_tempdir();
+    let (config, root) = pq_consensus_config();
+    let mut profile = None;
+    for directory in [left_dir.path(), right_dir.path()] {
+        let placeholder =
+            monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+        let chain = monario_chain::storage::DurableChain::open(
+            &directory.join("chain.sqlite"),
+            config.clone(),
+            root,
+            placeholder,
+            1_000_000,
+        )
+        .unwrap();
+        let current = chain.chain().unwrap().validation_profile();
+        assert!(profile.is_none_or(|profile| profile == current));
+        profile = Some(current);
+        drop(chain);
+    }
+    let profile = profile.unwrap();
+    let mut checkpoints = Vec::new();
+    let mut peer_pins = Vec::new();
+    for directory in [left_dir.path(), right_dir.path()] {
+        let identity_directory = IdentityDirectory::open(directory).unwrap();
+        let password = Password::from_bytes(SECRET).unwrap();
+        let identity = IdentityStore::create(
+            &identity_directory,
+            "node",
+            &password,
+            TrustedPeers::empty(profile),
+        )
+        .unwrap();
+        let checkpoint = identity.checkpoint().unwrap();
+        let pq_identity = identity.pq_identity().unwrap();
+        peer_pins.push((
+            pq_identity.peer_id(),
+            pq_tls::certificate_fingerprint(pq_identity).unwrap(),
+        ));
+        checkpoints.push(checkpoint);
+    }
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = reservation.local_addr().unwrap();
+    drop(reservation);
+    std::fs::write(
+        left_dir.path().join("pq-peers.json"),
+        PqTcpConfig {
+            consensus_profile: profile,
+            listen: Some(listen),
+            connect: Vec::new(),
+        }
+        .document()
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        right_dir.path().join("pq-peers.json"),
+        PqTcpConfig {
+            consensus_profile: profile,
+            listen: None,
+            connect: vec![PqPeerTarget {
+                address: listen,
+                peer_id: peer_pins[0].0,
+                certificate_fingerprint: peer_pins[0].1,
+            }],
+        }
+        .document()
+        .unwrap(),
+    )
+    .unwrap();
+
+    fn spawn(role: &str, directory: &Path, checkpoint: Checkpoint) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "separate_pq_consensus_processes_sync_a_mined_block",
+                "--nocapture",
+            ])
+            .env("MONARIO_PQ_CONSENSUS_ROLE", role)
+            .env("MONARIO_PQ_CONSENSUS_DIR", directory)
+            .env(
+                "MONARIO_PQ_CONSENSUS_PROFILE",
+                encode_hex(&checkpoint.profile),
+            )
+            .env(
+                "MONARIO_PQ_CONSENSUS_PUBLIC_KEY",
+                encode_hex(&checkpoint.public_key),
+            )
+            .env(
+                "MONARIO_PQ_CONSENSUS_REVISION",
+                checkpoint.revision.to_string(),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+    let mut left = NodeProcess(spawn("listener", left_dir.path(), checkpoints[0]));
+    let mut right = NodeProcess(spawn("miner", right_dir.path(), checkpoints[1]));
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let ready = loop {
+        for process in [&mut left.0, &mut right.0] {
+            if let Some(status) = process.try_wait().unwrap() {
+                panic!("PQ consensus child exited early: {status}");
+            }
+        }
+        let read = |directory: &Path| {
+            std::fs::read(directory.join("pq-status.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        };
+        let left_status = read(left_dir.path());
+        let right_status = read(right_dir.path());
+        if let (Some(left_status), Some(right_status)) = (&left_status, &right_status)
+            && left_status["height"].as_u64() == Some(1)
+            && right_status["height"].as_u64() == Some(1)
+            && left_status["peers"].as_u64() == Some(1)
+            && right_status["peers"].as_u64() == Some(1)
+            && right_status["mined"].as_bool() == Some(true)
+        {
+            break (left_status.clone(), right_status.clone());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "separate PQ consensus nodes did not converge: left={left_status:?}, right={right_status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(ready.0["profile"], encode_hex(&profile));
+    assert_eq!(ready.1["profile"], encode_hex(&profile));
+    std::fs::write(left_dir.path().join("stop.stop"), b"stop").unwrap();
+    std::fs::write(right_dir.path().join("stop.stop"), b"stop").unwrap();
+    for process in [&mut left.0, &mut right.0] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = process.try_wait().unwrap() {
+                assert!(status.success(), "PQ consensus child failed: {status}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PQ consensus child did not stop cleanly"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 #[test]
 fn executable_offline_identity_receipt_reopens_without_exposing_secrets() {
     let dir = private_tempdir();

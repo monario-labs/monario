@@ -225,6 +225,147 @@ fn pq_testnet_verifier_builds_and_mines_a_node_block() {
         .unwrap();
     assert_eq!(coin.script, [b"MPQO".as_slice(), &receiver_commitment].concat());
 }
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
+    use crate::transport::{PqIdentity, PqPeerTarget, PqTcpConfig, PqTcpDriver, pq_tls};
+    use std::{
+        net::{SocketAddr, TcpListener},
+        sync::{Arc, atomic::Ordering},
+        thread,
+    };
+
+    let _guard = REAL.lock().unwrap();
+    let left_dir = crate::tests::private_tempdir();
+    let right_dir = crate::tests::private_tempdir();
+    let left_path = left_dir.path().join("pq-testnet.sqlite");
+    let right_path = right_dir.path().join("pq-testnet.sqlite");
+    let mut config = crate::tests::config();
+    config.initial_bits = 0x207f_ffff;
+    config.pow_limit_bits = 0x207f_ffff;
+    let placeholder =
+        monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+    let initialized =
+        DurableChain::open(&left_path, config.clone(), root(), placeholder, 1_000_000).unwrap();
+    let profile = initialized.chain().unwrap().validation_profile();
+    drop(initialized);
+    let placeholder =
+        monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+    drop(DurableChain::open(&right_path, config.clone(), root(), placeholder, 1_000_000).unwrap());
+    let limits = crate::Limits {
+        peers: 4,
+        receive_bytes: 1_000_000,
+        send_bytes: 1_000_000,
+        messages_per_window: 128,
+        bytes_per_window: 2_000_000,
+        tx_checks_per_window: 16,
+    };
+    let pool_limits = mempool::Limits {
+        transactions: 100,
+        bytes: 1_000_000,
+        inputs: 1000,
+        minimum_fee: monario_monetary::Amount::ZERO,
+    };
+    let left_identity = PqIdentity::generate().unwrap();
+    let right_identity = PqIdentity::generate().unwrap();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen: SocketAddr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let left_driver = PqTcpDriver::new(PqTcpConfig {
+        consensus_profile: profile,
+        listen: Some(listen),
+        connect: Vec::new(),
+    })
+    .unwrap();
+    let right_driver = PqTcpDriver::new(PqTcpConfig {
+        consensus_profile: profile,
+        listen: None,
+        connect: vec![PqPeerTarget {
+            address: listen,
+            peer_id: left_identity.peer_id(),
+            certificate_fingerprint: pq_tls::certificate_fingerprint(&left_identity).unwrap(),
+        }],
+    })
+    .unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let left_stop = Arc::clone(&stop);
+    let right_stop = Arc::clone(&stop);
+    let left_config = config.clone();
+    let left_thread = thread::spawn(move || {
+        let verifier =
+            monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+        let store =
+            DurableChain::open(&left_path, left_config, root(), verifier, 1_000_000).unwrap();
+        let left_node = Node::new(store, limits.clone(), pool_limits.clone()).unwrap();
+        let mut node = left_node;
+        let mut mined = false;
+        let result = left_driver.run_with(&mut node, &left_identity, &left_stop, |node, clock| {
+            if !mined
+                && node
+                    .source()
+                    .chain()
+                    .map_err(|_| crate::Error::Storage)?
+                    .height()
+                    == 0
+            {
+                let work = node
+                    .prepare_work_with_coinbase(clock.unix_seconds, clock, 0, |plan| {
+                        monario_pq_consensus::transaction_auth::encode_coinbase(
+                            plan.height,
+                            plan.miner_maximum.atoms(),
+                            [0x95; 32],
+                        )
+                        .map_err(|_| monario_chain::Error::Coinbase)
+                    })
+                    .map_err(|_| crate::Error::Mining)?
+                    .work;
+                let verifier = monario_randomx::Verifier::new(&work.seed())
+                    .map_err(|_| crate::Error::Mining)?;
+                let mut miner = cpu::Miner::with_verifier(&work, 0, 4096, verifier)
+                    .map_err(|_| crate::Error::Mining)?;
+                let nonce = match miner
+                    .search_batch(4096, &left_stop)
+                    .map_err(|_| crate::Error::Mining)?
+                {
+                    cpu::Batch::Found(solution) => solution.nonce,
+                    cpu::Batch::Exhausted | cpu::Batch::Pending | cpu::Batch::Cancelled => {
+                        return Err(crate::Error::Mining);
+                    }
+                };
+                node.submit_work(&work, nonce, clock)
+                    .map_err(|_| crate::Error::Mining)?;
+                mined = true;
+            }
+            Ok(())
+        });
+        let height = node.source().chain().unwrap().height();
+        result.map(|()| height)
+    });
+    let right_thread = thread::spawn(move || {
+        let verifier =
+            monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+        let store = DurableChain::open(&right_path, config, root(), verifier, 1_000_000).unwrap();
+        let right_node = Node::new(store, limits, pool_limits).unwrap();
+        let mut node = right_node;
+        let result = right_driver.run_with(&mut node, &right_identity, &right_stop, |node, _| {
+            if node
+                .source()
+                .chain()
+                .map_err(|_| crate::Error::Storage)?
+                .height()
+                >= 1
+            {
+                right_stop.store(true, Ordering::Release);
+            }
+            Ok(())
+        });
+        let height = node.source().chain().unwrap().height();
+        result.map(|()| height)
+    });
+    assert_eq!(left_thread.join().unwrap().unwrap(), 1);
+    assert_eq!(right_thread.join().unwrap().unwrap(), 1);
+}
+
 #[test]
 fn fixed_nonce_insufficient_work_does_not_change_chain_or_mempool() {
     let _guard = REAL.lock().unwrap();

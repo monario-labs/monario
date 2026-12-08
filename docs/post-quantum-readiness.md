@@ -188,10 +188,14 @@ node's non-default `pq-testnet` build. A node regression test constructs work,
 mines a low-difficulty RandomX block paying its experimental PQ coinbase lock,
 and submits it through the node's generic mining path. The prototype also
 submits a mined block to two independent persistent chain databases. The node
-CLI does not yet select this verifier for `run` or `mine`, and the production
-wallet scanner has no support for these transaction or coinbase encodings.
-These wire formats and derivation rules remain research code, not a production
-consensus choice.
+now has an integration test that launches two separate OS processes with
+independent encrypted peer identities and persistent chains. One mines a PQ
+coinbase block and the second receives, validates, and persists it over the
+pinned PQ-only transport; both report the shared tip and stop cleanly. This is
+a test harness, not a production CLI mode. The node CLI does not yet select
+this verifier for `run` or `mine`, and the production wallet scanner has no
+support for these transaction or coinbase encodings. These wire formats and
+derivation rules remain research code, not a production consensus choice.
 
 Verification on 8 December 2026: the isolated prototype suite passed (16/16
 regular tests; one release-only test remains ignored). Its release-only
