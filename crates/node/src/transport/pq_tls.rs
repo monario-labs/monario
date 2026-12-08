@@ -689,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_consensus_profile_fails_before_application_data() {
+    fn pq_mismatched_consensus_profile_fails_before_application_data() {
         let server_identity = PqIdentity::generate().unwrap();
         let client_identity = PqIdentity::generate().unwrap();
         let fingerprint: [u8; 32] = Sha256::digest(server_identity.certificate().unwrap()).into();
