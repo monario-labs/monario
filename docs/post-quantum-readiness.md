@@ -179,10 +179,14 @@ caller-provided trusted UTXO lookup, checks each ML-DSA authorization against
 the locked output's public-key commitment, rejects duplicate or missing
 outpoints and expired transactions, and enforces input value = outputs + fee
 with checked arithmetic. Tests cover canonical encode/decode, identifier
-stability, malformed framing, and those spend checks. This remains a standalone
-prototype: it has no wallet key derivation/address format, mempool integration,
-block verifier, reorg behavior, or live chain activation; its wire format and
-identifier are not production consensus choices.
+stability, malformed framing, and those spend checks. The separate
+`tools/pq-prototype/src/wallet_keys.rs` module now prototypes deterministic
+ML-DSA-65 derivation from a 32- or 64-byte seed and profile/network/account/
+address index, plus a bounded Bech32m receiver format. It has deterministic
+round-trip and separation tests. This remains a standalone prototype: neither
+module is integrated with the wallet, mempool, block verifier, reorg behavior,
+or live chain; the wire format, derivation, and address are not production
+consensus choices.
 
 Verification on 7 December 2026: the isolated prototype suite passed (10/10
 regular tests). Its release-only SLH-DSA-SHAKE-128s test also passed, including
@@ -282,8 +286,9 @@ responsible for enforcing coinbase placement and the maximum reward. The test
 builds a coinbase-only chain template through the real chain engine and confirms
 that an overclaimed payout is rejected. Other checks cover height, key-lock
 output, malformed framing, and invalid commitments.
-This is still isolated from the shipped node: it has no mining-key derivation,
-wallet/address support, persistent verifier selection, or network activation.
+This is still isolated from the shipped node: the prototype derivation is not
+used by the wallet or miner, and there is no persistent verifier selection or
+network activation.
 It is not a complete full-block PQ verifier, a consensus rule, or a migration
 transaction. A production format must specify those semantics and budget for
 multi-input signatures while preserving strict canonical parsing and domain
@@ -293,7 +298,7 @@ On the Windows 11 x64 host noted above, the release benchmark measured 1,055 μs
 one-sample key generation, 2,204 μs median authorization signing, and 503 μs
 median decoding plus verification across 101 operations. These values describe
 the complete toy envelope and are not directly comparable with the primitive
-only measurements above. The isolated suite now passes 12 tests (one release-
+only measurements above. The isolated suite now passes 15 tests (one release-
 only test is ignored by default), including chain-verifier spend and coinbase
 adapter checks. None of this activates or changes consensus.
 

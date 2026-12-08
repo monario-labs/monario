@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod transport;
+pub mod wallet_keys;
 
 /// Experimental transparent-spend authorization using ML-DSA-65.
 ///

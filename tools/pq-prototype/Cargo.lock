@@ -398,6 +398,7 @@ dependencies = [
  "block-buffer 0.12.2",
  "const-oid",
  "crypto-common 0.2.2",
+ "ctutils",
  "zeroize",
 ]
 
@@ -476,7 +477,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a5a5dcc490a93ad15deabf0534af8b2b6e9d20e01e8066f6fcba4da7e316100"
 dependencies = [
  "rand_core 0.6.4",
- "sha2",
+ "sha2 0.10.9",
  "sha3 0.10.9",
  "zeroize",
 ]
@@ -592,6 +593,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -784,7 +794,7 @@ dependencies = [
  "ripemd",
  "rusqlite",
  "secp256k1",
- "sha2",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -803,8 +813,10 @@ dependencies = [
 name = "monario-pq-signature-prototype"
 version = "0.1.0"
 dependencies = [
+ "bech32",
  "fips205",
  "getrandom 0.4.4",
+ "hmac",
  "ml-dsa",
  "ml-kem",
  "monario-chain",
@@ -812,7 +824,8 @@ dependencies = [
  "rcgen",
  "rustls",
  "secp256k1",
- "sha2",
+ "sha2 0.10.9",
+ "sha2 0.11.1",
  "zeroize",
 ]
 
@@ -1244,6 +1257,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
 ]
 
 [[package]]
