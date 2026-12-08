@@ -47,12 +47,19 @@ pub struct TransactionContext<'a> {
     pub state: &'a dyn LedgerView,
 }
 
-/// Implementations MUST validate canonical v6 encoding, exact consumption,
-/// network signing domain, expiry/locktime, scripts/signatures, and every proof
-/// before returning effects. IDs and authorization digests must be derived from
-/// those same bytes. Do not implement this trait using caller-supplied effects.
-/// Calls must be deterministic and must not mutate external consensus state.
+/// Implementations MUST validate canonical transaction encoding, exact byte
+/// consumption, selected network signing domain, expiry/locktime, scripts,
+/// signatures, and every proof before returning effects. IDs and authorization
+/// digests must be derived from those same bytes. Do not implement this trait
+/// using caller-supplied effects. Calls must be deterministic and must not
+/// mutate external consensus state.
 pub trait TransactionVerifier {
+    /// Stable identifier for transaction and commitment rules selected by this
+    /// verifier. Zero preserves the historical V6 profile identity; new
+    /// production verifiers must return a nonzero identifier.
+    fn consensus_id(&self) -> Hash {
+        [0; 32]
+    }
     /// Frame exactly the first transaction in a bounded byte prefix. This MUST
     /// check structural lengths/canonical count encodings without proof/signature
     /// verification or allocations based on unchecked counts. It grants no validity.

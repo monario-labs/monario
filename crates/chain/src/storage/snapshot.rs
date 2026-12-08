@@ -214,7 +214,7 @@ fn create_inner<V: TransactionVerifier>(
         )?;
     }
     let m = Manifest {
-        profile: identity(&c.config, c.root),
+        profile: c.validation_profile(),
         records,
         tip,
         entries,
@@ -289,7 +289,7 @@ pub(super) fn restore<V: TransactionVerifier>(
     let (generation,version,profile,records,tip,entries,pref,floor):(i64,i64,Hash,i64,Hash,i64,Hash,i64)=db.query_row("SELECT generation,version,profile,records,tip,entries,prefix,floor FROM state_checkpoints WHERE commitment=?1",params![trusted.0.as_slice()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))?;
     let floor = u64::try_from(floor).map_err(corrupt)?;
     if version != 4
-        || profile != identity(&c.config, c.root)
+        || profile != c.validation_profile()
         || records < 0
         || entries < 1
         || entries as u64 > limits.max_entries
@@ -1674,7 +1674,7 @@ mod tests {
         let mut d = open(&path);
         let one = append(&mut d, root().id, 1045, &[1]);
         let m = Manifest {
-            profile: identity(&config(), root()),
+            profile: identity(&config(), root(), [0; 32]),
             records: 1,
             tip: one,
             entries: 0,

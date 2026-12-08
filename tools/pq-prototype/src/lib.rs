@@ -504,6 +504,10 @@ pub mod transaction_auth {
     }
 
     impl monario_chain::transactions::TransactionVerifier for TestnetVerifier {
+        fn consensus_id(&self) -> [u8; 32] {
+            chain_hash(b"Monario/PQ-testnet-transparent-consensus/v1\0", &[])
+        }
+
         fn transaction_length(
             &self,
             bytes: &[u8],
@@ -1417,6 +1421,17 @@ mod tests {
         };
         let receiver_commitment = [0x94; 32];
         let verifier = TestnetVerifier::new(profile).unwrap();
+        let pq_profile = Chain::new(config.clone(), root, TestnetVerifier::new(profile).unwrap())
+            .unwrap()
+            .validation_profile();
+        let v6_profile = Chain::new(
+            config.clone(),
+            root,
+            monario_chain::transactions::UnavailableV6,
+        )
+        .unwrap()
+        .validation_profile();
+        assert_ne!(pq_profile, v6_profile);
         let template = Chain::new(config.clone(), root, verifier)
             .unwrap()
             .build_template(root.id, 1_010, 1_010, Vec::new(), |plan| {
@@ -1488,6 +1503,17 @@ mod tests {
         );
         assert_eq!(first.chain().unwrap().tip(), block_id);
         drop(first);
+
+        assert!(matches!(
+            DurableChain::open(
+                &first_path,
+                config.clone(),
+                root,
+                monario_chain::transactions::UnavailableV6,
+                1_010,
+            ),
+            Err(monario_chain::storage::StorageError::Identity)
+        ));
 
         let second_dir = tempfile::tempdir().unwrap();
         let second_path = second_dir.path().join("second.sqlite");

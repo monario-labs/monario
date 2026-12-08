@@ -177,7 +177,11 @@ mod tests {
             0xee, 0x92, 0x9b, 0xcb,
         ];
         assert_eq!(rules_hash(), RULES);
-        assert_eq!(crate::storage::identity(&config(), root()), PROFILE);
+        assert_eq!(crate::storage::identity(&config(), root(), [0; 32]), PROFILE);
+        assert_ne!(
+            crate::storage::identity(&config(), root(), [0; 32]),
+            crate::storage::identity(&config(), root(), [1; 32])
+        );
     }
 
     #[test]

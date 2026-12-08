@@ -2,7 +2,7 @@
 use crate::{
     Chain, Error as ChainError, Hash, LedgerView, Overlay,
     ledger::{OutPoint, OverlayState},
-    storage::{self, DurableChain},
+    storage::DurableChain,
     transactions::{TransactionContext, TransactionVerifier},
 };
 use monario_monetary::Amount;
@@ -112,7 +112,7 @@ impl Mempool {
         }
         Ok(Self {
             limits,
-            profile: storage::identity(&chain.config, chain.root),
+            profile: chain.validation_profile(),
             tip: chain.tip(),
             entries: Vec::new(),
             bytes: 0,
@@ -127,7 +127,7 @@ impl Mempool {
     fn current<V: TransactionVerifier>(&self, c: &Chain<V>) -> Result<(), Error> {
         if self.poisoned
             || self.tip != c.tip()
-            || self.profile != storage::identity(&c.config, c.root)
+            || self.profile != c.validation_profile()
         {
             Err(Error::Stale)
         } else {
@@ -349,7 +349,7 @@ impl Mempool {
         extra: Vec<Vec<u8>>,
         remove: Option<Hash>,
     ) -> Result<Reconciled, Error> {
-        if self.profile != storage::identity(&c.config, c.root) {
+        if self.profile != c.validation_profile() {
             return Err(Error::Stale);
         }
         let mut next = Self::new(c, self.limits)?;
@@ -416,7 +416,7 @@ impl Mempool {
         source: &DurableChain<V>,
     ) -> Result<Reconciled, Error> {
         let c = source.chain().map_err(|_| Error::Storage)?;
-        if self.profile != storage::identity(&c.config, c.root) || !c.nodes.contains_key(&self.tip)
+        if self.profile != c.validation_profile() || !c.nodes.contains_key(&self.tip)
         {
             return Err(Error::Stale);
         }

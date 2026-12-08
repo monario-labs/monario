@@ -287,7 +287,7 @@ impl<V: TransactionVerifier> DurableChain<V> {
                 db.query_row("SELECT identity FROM metadata WHERE singleton=1", [], |r| {
                     r.get(0)
                 })?;
-            if stored != identity(&config, root) {
+            if stored != chain.validation_profile() {
                 return Err(StorageError::Identity);
             }
         }
@@ -299,7 +299,7 @@ impl<V: TransactionVerifier> DurableChain<V> {
         if mode != "wal" || (!read_only && sync != 2) {
             return Err(StorageError::UnsupportedEngine);
         }
-        let identity = identity(&config, root);
+        let identity = chain.validation_profile();
         if tables == 0 {
             let t = db.transaction()?;
             t.execute_batch("CREATE TABLE metadata(singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity BLOB NOT NULL CHECK(length(identity)=32), tip BLOB NOT NULL CHECK(length(tip)=32), records INTEGER NOT NULL CHECK(records>=0)); CREATE TABLE blocks(seq INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE CHECK(length(id)=32), data BLOB NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32)); PRAGMA application_id=1297042993; PRAGMA user_version=1;")?;
@@ -488,7 +488,7 @@ impl<V: TransactionVerifier> DurableChain<V> {
     /// Bind derived indexes to the complete selected consensus profile and root.
     pub fn profile_id(&self) -> Result<Hash, StorageError> {
         self.chain()?;
-        Ok(identity(&self.chain.config, self.chain.root))
+        Ok(self.chain.validation_profile())
     }
     /// Maturity used when checking a spend in the next block.
     pub fn coinbase_maturity(&self) -> Result<u64, StorageError> {
@@ -1221,7 +1221,7 @@ fn persist(
     Ok(())
 }
 
-pub(crate) fn identity(c: &Config, r: Root) -> Hash {
+pub(crate) fn identity(c: &Config, r: Root, verifier_id: Hash) -> Hash {
     let mut b = Vec::new();
     // Binary-enforced rules first: a different consensus version or any changed
     // hard-coded rule must produce a different network identity.
@@ -1251,7 +1251,15 @@ pub(crate) fn identity(c: &Config, r: Root) -> Hash {
     if c.asert_from_first_block {
         b.extend(b"Monario/asert-first-block/v1\0");
     }
-    hash_domain(b"Monario/storage-profile/v6\0", &[&b])
+    let legacy = hash_domain(b"Monario/storage-profile/v6\0", &[&b]);
+    if verifier_id == [0; 32] {
+        legacy
+    } else {
+        hash_domain(
+            b"Monario/storage-profile/transaction-verifier/v1\0",
+            &[&legacy, &verifier_id],
+        )
+    }
 }
 fn encoded_limit(c: &Config) -> Result<usize, StorageError> {
     c.limits

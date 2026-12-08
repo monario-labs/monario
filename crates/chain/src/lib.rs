@@ -339,7 +339,7 @@ impl<V: TransactionVerifier> Chain<V> {
         })
     }
     pub fn validation_profile(&self) -> Hash {
-        storage::identity(&self.config, self.root)
+        storage::identity(&self.config, self.root, self.verifier.consensus_id())
     }
 
     /// Consensus verifier selected when this chain was constructed.
