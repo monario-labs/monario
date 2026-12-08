@@ -31,3 +31,30 @@ times are a local feasibility measurement from the development profile on one
 Windows x64 host; they are not security parameters or production performance
 claims. Review [the project-wide PQ assessment](../../docs/post-quantum-readiness.md)
 before using these results.
+
+## Spend authorization and membership slice
+
+The `spend-membership` binary separately proves knowledge of a spend secret,
+opens a note commitment to its hidden amount, derives a deterministic
+nullifier, and proves inclusion under a public SHA-256 Merkle root. The
+prototype tree depth is four solely to keep this experiment bounded; it does not
+match Monario's current tree or a production tree. On the same host/profile, a
+valid run measured about 0.86 s setup, 1.07 s proving, 1.70 s verification, a
+370,640-byte proof, 24 public words, and 4,723 AND constraints.
+
+```powershell
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership
+```
+
+These negative witnesses must fail before proof generation:
+
+```powershell
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --wrong-secret
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --invalid-membership
+```
+
+This is not linked to the separate balance circuit and does not establish
+nullifier uniqueness in chain state, recipient/transaction binding, note
+encryption or scanning, reorg behavior, a production-depth tree, or security
+against malicious circuits. The constructions are independent toy relations,
+not a transaction proof. No Monario consensus or wallet code uses them.

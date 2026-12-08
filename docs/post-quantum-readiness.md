@@ -169,6 +169,36 @@ default workspace or activate a chain profile until the complete relation,
 soundness margin, quantum random-oracle assumptions, verifier cost, and
 implementation receive independent cryptographic review.
 
+### Research update (8 December 2026): linked spend-witness slice
+
+A second isolated Binius64 circuit now links a private spend secret to a
+committed note, derives a deterministic nullifier from the note key material,
+and proves the note commitment lies under a public SHA-256 Merkle root. The
+test tree is only four levels deep. Its valid proof measured setup 0.86 s,
+proving 1.07 s, verification 1.70 s, and 370,640 bytes on the same Windows x64
+development host. Mutating the secret or a Merkle sibling was rejected by the
+circuit constraints. Reproduction commands and limitations are recorded in
+`tools/pq-shielded-prototype/README.md`.
+
+This second circuit is not composed with the balance circuit. It does not prove
+global nullifier uniqueness (which is a consensus state transition), recipient
+or transaction-digest binding, encrypted note recovery, chain reorg behavior,
+or a production-depth tree. The current Monario private pool still uses the
+Orchard/Ironwood proof system; the separate ML-DSA testnet profile is
+transparent-only and does not make those existing private spends
+post-quantum-resistant.
+
+The public Zcash PQ design book describes related preimage-based authorization,
+nullifier derivation, note-opening and lineage approaches, but says no design
+has been adopted and identifies unresolved design questions. Its own Zoodles
+chapter explicitly marks key-chain and lineage details open. Therefore these
+small circuit timings are not comparable to its modeled full transactions and
+do not establish that Monario can meet user-facing latency. The immediate
+engineering step is to define one canonical transaction statement that binds
+the full balance, spend authorization, note membership, nullifiers, recipient,
+fee, expiry and profile, then test stateful duplicate-nullifier and reorg
+behavior against the actual ledger before evaluating a consensus upgrade.
+
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
 crate also has a non-default `pq-testnet` feature that stores an independently
 generated ML-DSA-65 peer identity inside the existing encrypted identity
@@ -592,6 +622,9 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Lether (ACM CCS 2026)](https://doi.org/10.1145/3830454.3832716)
 - [Shielded Labs: Introducing Epoch](https://shieldedlabs.net/epoch-post-quantum-shielded-pool/)
 - [Post-Quantum Zcash design repository](https://zcash.github.io/pqzcash/)
+- [Post-Quantum Zcash design status and adoption caveat](https://zcash.github.io/pqzcash/)
+- [Zoodles spend authorization, nullifiers, lineage, costs, and open status](https://zcash.github.io/pqzcash/zoodles.html)
+- [Orchard nullifier uniqueness design background](https://zcash.github.io/orchard/design/nullifiers.html)
 - [RustCrypto ML-DSA 0.1.2 security notice](https://docs.rs/ml-dsa/0.1.2/ml_dsa/)
 - [RFC 9958: Post-Quantum Cryptography for Engineers](https://www.rfc-editor.org/rfc/rfc9958.html)
 - [RandomX design rationale](https://github.com/tevador/RandomX/blob/master/doc/design.md)

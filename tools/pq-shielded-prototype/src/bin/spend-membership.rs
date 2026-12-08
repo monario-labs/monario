@@ -1,0 +1,228 @@
+use std::{error::Error, time::Instant};
+
+use binius_circuits::sha256::sha256_fixed;
+use binius_core::word::Word;
+use binius_frontend::{CircuitBuilder, Wire};
+use binius_hash::sha256::Sha256HashSuite;
+use binius_prover::{OptimalPackedB128, zk_config::ZKProver};
+use binius_transcript::ProverTranscript;
+use binius_verifier::{
+    config::StdChallenger, transcript::VerifierTranscript, zk_config::ZKVerifier,
+};
+use sha2::{Digest, Sha256};
+
+const TREE_DEPTH: usize = 4;
+const KEY_DOMAIN: [u8; 4] = *b"MNK1";
+const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
+const NULLIFIER_DOMAIN: [u8; 4] = *b"MNF1";
+const TREE_DOMAIN: [u8; 4] = *b"MNT1";
+
+#[derive(Clone)]
+struct SpendWitness {
+    amount: u64,
+    secret: [u8; 32],
+    rho: [u8; 32],
+    siblings: [[u8; 32]; TREE_DEPTH],
+    directions: [u8; TREE_DEPTH],
+}
+
+fn bytes_to_words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_be_bytes(chunk.try_into().expect("four-byte chunk")))
+        .collect()
+}
+
+fn hash(domain: [u8; 4], parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+fn hash_wires(
+    builder: &CircuitBuilder,
+    domain: [u8; 4],
+    parts: &[Wire],
+    len_bytes: usize,
+) -> [Wire; 8] {
+    let mut preimage = Vec::with_capacity(1 + parts.len());
+    preimage.push(builder.add_constant_64(u32::from_be_bytes(domain) as u64));
+    preimage.extend_from_slice(parts);
+    sha256_fixed(builder, &preimage, len_bytes)
+}
+
+fn public_digest(builder: &CircuitBuilder) -> [Wire; 8] {
+    std::array::from_fn(|_| builder.add_inout())
+}
+
+fn assert_digest(builder: &CircuitBuilder, name: &str, expected: [Wire; 8], public: [Wire; 8]) {
+    for (index, (computed, supplied)) in expected.into_iter().zip(public).enumerate() {
+        builder.assert_eq(format!("{name}_{index}"), computed, supplied);
+    }
+}
+
+fn add_membership(builder: &CircuitBuilder, leaf: [Wire; 8]) -> ([Wire; 8], Vec<Wire>, Vec<Wire>) {
+    let mut current = leaf;
+    let mut siblings = Vec::with_capacity(TREE_DEPTH * 8);
+    let mut directions = Vec::with_capacity(TREE_DEPTH);
+    for level in 0..TREE_DEPTH {
+        let direction = builder.add_witness();
+        builder.assert_eq(
+            format!("direction_{level}_is_boolean_msb"),
+            direction,
+            builder.band(direction, builder.add_constant_64(1_u64 << 63)),
+        );
+        let sibling: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
+        let left: [Wire; 8] =
+            std::array::from_fn(|index| builder.select(direction, sibling[index], current[index]));
+        let right: [Wire; 8] =
+            std::array::from_fn(|index| builder.select(direction, current[index], sibling[index]));
+        let mut pair = Vec::with_capacity(16);
+        pair.extend(left);
+        pair.extend(right);
+        current = hash_wires(builder, TREE_DOMAIN, &pair, 68);
+        siblings.extend(sibling);
+        directions.push(direction);
+    }
+    (current, siblings, directions)
+}
+
+fn fill_digest(
+    wires: [Wire; 8],
+    digest: [u8; 32],
+    witness: &mut binius_frontend::WitnessFiller<'_>,
+) {
+    for (wire, word) in wires.into_iter().zip(bytes_to_words(&digest)) {
+        witness[wire] = Word(word as u64);
+    }
+}
+
+fn fill_words(wires: &[Wire], bytes: &[u8], witness: &mut binius_frontend::WitnessFiller<'_>) {
+    for (wire, word) in wires.iter().zip(bytes_to_words(bytes)) {
+        witness[*wire] = Word(word as u64);
+    }
+}
+
+fn root_for(leaf: [u8; 32], path: &SpendWitness) -> [u8; 32] {
+    path.siblings
+        .iter()
+        .zip(path.directions)
+        .fold(leaf, |current, (sibling, direction)| {
+            if direction == 0 {
+                hash(TREE_DOMAIN, &[&current, sibling])
+            } else {
+                hash(TREE_DOMAIN, &[sibling, &current])
+            }
+        })
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = std::env::args().collect();
+    let invalid_membership = args.iter().any(|arg| arg == "--invalid-membership");
+    let wrong_secret = args.iter().any(|arg| arg == "--wrong-secret");
+    let builder = CircuitBuilder::new();
+    let amount = builder.add_witness();
+    let secret: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
+    let rho: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
+    let amount_hi = builder.shr(amount, 32);
+    let amount_lo = builder.band(amount, builder.add_constant_64(u32::MAX as u64));
+
+    let key_hash = hash_wires(&builder, KEY_DOMAIN, &secret, 36);
+    let commitment = public_digest(&builder);
+    let mut note_parts = Vec::with_capacity(18);
+    note_parts.extend([amount_hi, amount_lo]);
+    note_parts.extend(key_hash);
+    note_parts.extend(rho);
+    assert_digest(
+        &builder,
+        "note_commitment",
+        hash_wires(&builder, NOTE_DOMAIN, &note_parts, 76),
+        commitment,
+    );
+
+    let nullifier = public_digest(&builder);
+    let mut nullifier_parts = Vec::with_capacity(16);
+    nullifier_parts.extend(key_hash);
+    nullifier_parts.extend(rho);
+    assert_digest(
+        &builder,
+        "nullifier",
+        hash_wires(&builder, NULLIFIER_DOMAIN, &nullifier_parts, 68),
+        nullifier,
+    );
+
+    let root = public_digest(&builder);
+    let (computed_root, siblings, directions) = add_membership(&builder, commitment);
+    assert_digest(&builder, "membership_root", computed_root, root);
+
+    let circuit = builder.build();
+    let mut path = SpendWitness {
+        amount: 42,
+        secret: [17; 32],
+        rho: [29; 32],
+        siblings: [[0; 32]; TREE_DEPTH],
+        directions: [0, 1, 0, 1],
+    };
+    for sibling in &mut path.siblings {
+        getrandom::fill(sibling)?;
+    }
+    let nk = hash(KEY_DOMAIN, &[&path.secret]);
+    let commitment_value = hash(NOTE_DOMAIN, &[&path.amount.to_be_bytes(), &nk, &path.rho]);
+    let nullifier_value = hash(NULLIFIER_DOMAIN, &[&nk, &path.rho]);
+    let root_value = root_for(commitment_value, &path);
+    let mut secret_witness = path.secret;
+    if wrong_secret {
+        secret_witness[0] ^= 1;
+    }
+    let mut siblings_witness = path.siblings;
+    if invalid_membership {
+        siblings_witness[0][0] ^= 1;
+    }
+
+    let mut witness = circuit.new_witness_filler();
+    witness[amount] = Word(path.amount);
+    fill_words(&secret, &secret_witness, &mut witness);
+    fill_words(&rho, &path.rho, &mut witness);
+    fill_digest(commitment, commitment_value, &mut witness);
+    fill_digest(nullifier, nullifier_value, &mut witness);
+    fill_digest(root, root_value, &mut witness);
+    fill_words(&siblings, &siblings_witness.concat(), &mut witness);
+    for (wire, direction) in directions.into_iter().zip(path.directions) {
+        witness[wire] = Word(u64::from(direction) << 63);
+    }
+
+    circuit.populate_wire_witness(&mut witness)?;
+    let witness = witness.into_value_vec();
+    let constraint_system = circuit.constraint_system();
+    constraint_system.verify(&witness)?;
+
+    let setup_started = Instant::now();
+    let verifier = ZKVerifier::<Sha256HashSuite>::setup(constraint_system.clone(), 1)?;
+    let prover = ZKProver::<OptimalPackedB128, Sha256HashSuite>::setup(&verifier)?;
+    let setup_time = setup_started.elapsed();
+    let prove_started = Instant::now();
+    let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
+    prover.prove(&witness, rand::rng(), &mut prover_transcript)?;
+    let proof = prover_transcript.finalize();
+    let prove_time = prove_started.elapsed();
+    let verify_started = Instant::now();
+    let mut verifier_transcript = VerifierTranscript::new(StdChallenger::default(), proof.clone());
+    verifier.verify(witness.inout(), &mut verifier_transcript)?;
+    verifier_transcript.finalize()?;
+    let verify_time = verify_started.elapsed();
+
+    println!("Binius64 pinned revision: 487127b4af96f5d0c0bf2c960fcd0c706ef13b11");
+    println!(
+        "Proof accepted: spend-secret, nullifier, and depth-{TREE_DEPTH} membership are linked"
+    );
+    println!("Setup: {setup_time:?}");
+    println!("Prove: {prove_time:?}");
+    println!("Verify: {verify_time:?}");
+    println!("Proof bytes: {}", proof.len());
+    println!("Public words: {}", witness.inout().len());
+    println!("AND constraints: {}", constraint_system.n_and_constraints());
+    Ok(())
+}
