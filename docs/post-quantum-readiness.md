@@ -513,6 +513,25 @@ one in code.
 
 ### 3. Private funds
 
+#### Isolated wallet note-recovery path (8 December 2026)
+
+The wallet now has an opt-in `pq-shielded-testnet` feature that derives a
+deterministic ML-KEM-768 receiver key from the existing wallet seed, profile,
+network, account, scope, and address index. The feature rejects mainnet. It can
+open a fixed-width experimental note encrypted with the prototype's HPKE
+ML-KEM profile, authenticates profile/index/commitment as associated data, and
+checks the decrypted note against its commitment. Private key and note-secret
+buffers use zeroizing storage. Tests cover stable/scoped derivation, testnet
+only, wrong account/index/profile/key, and commitment mismatch.
+
+This does **not** derive a production shielded address, scan chain outputs,
+prove that consensus-encrypted bytes contain the committed note, or integrate
+with transaction construction, node, mining, or consensus. The selected HPKE
+ML-KEM identifiers follow an IETF draft and the pinned crate documents that it
+has not received a paid audit. Treat this as local testnet research only; do
+not use it to receive or protect funds. Run it explicitly with
+`cargo +1.99.1 test --manifest-path Cargo.toml -p monario-wallet --features pq-shielded-testnet`.
+
 Keep the Ironwood v3 note recoverability property as a migration input. Design a
 new shielded pool whose authorization, key agreement/note encryption,
 commitments, nullifiers, and zero-knowledge proof soundness all have explicitly

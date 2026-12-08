@@ -1,6 +1,8 @@
 //! Version-1 deterministic wallet derivation and encrypted storage. No network services.
 //! Seeds must be high-entropy bytes, not passwords. Secret exports are explicit.
 mod bip32_key;
+#[cfg(feature = "pq-shielded-testnet")]
+pub mod pq_shielded;
 pub mod storage;
 use hmac::{Hmac, KeyInit, Mac};
 pub use monario_address::{Address, Network};
@@ -289,6 +291,8 @@ pub enum Error {
     Index,
     /// A master/child scalar or upstream private derivation was invalid.
     Derivation,
+    /// A post-quantum note could not be decrypted or failed opening validation.
+    Crypto,
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
