@@ -11,7 +11,10 @@
 //! No socket, listener, node, chain database or wallet is created here.
 
 use crate::{Error, Hash};
-use monario_chain::{Block, Limits, archive::MAX_BLOCK_BYTES, storage::DurableChain, wire};
+use monario_chain::{
+    Block, Limits, archive::MAX_BLOCK_BYTES, storage::DurableChain,
+    transactions::TransactionVerifier, wire,
+};
 use monario_v6::V6Verifier;
 use sha2::{Digest, Sha256};
 
@@ -56,8 +59,8 @@ impl Page {
     /// `max_bytes` are returned; the page is shortened rather than oversized. A
     /// single block that cannot fit returns [`Error::Capacity`]. Pruned or
     /// non-retained history fails closed.
-    pub fn from_chain(
-        source: &DurableChain<V6Verifier>,
+    pub fn from_chain<V: TransactionVerifier>(
+        source: &DurableChain<V>,
         start_height: u64,
         max_blocks: usize,
         max_bytes: usize,
@@ -235,6 +238,30 @@ impl Page {
         expected_parent: Hash,
         limits: &Limits,
     ) -> Result<Vec<Block>, Error> {
+        self.verify_with_verifier(
+            chain_id,
+            expected_profile,
+            expected_root,
+            expected_start,
+            expected_parent,
+            limits,
+            &V6Verifier,
+        )
+    }
+
+    /// Verify canonical encoding using the verifier for the explicitly selected
+    /// chain profile. This remains structural validation; the caller must submit
+    /// returned blocks to its validating chain before trusting their state.
+    pub fn verify_with_verifier<V: TransactionVerifier>(
+        &self,
+        chain_id: &Hash,
+        expected_profile: &Hash,
+        expected_root: &Hash,
+        expected_start: u64,
+        expected_parent: Hash,
+        limits: &Limits,
+        verifier: &V,
+    ) -> Result<Vec<Block>, Error> {
         self.check_shape()?;
         if self.profile != *expected_profile
             || self.root != *expected_root
@@ -252,7 +279,7 @@ impl Page {
                 return Err(Error::InvalidBody);
             }
             let block =
-                wire::decode(&entry.bytes, limits, &V6Verifier).map_err(|_| Error::InvalidBody)?;
+                wire::decode(&entry.bytes, limits, verifier).map_err(|_| Error::InvalidBody)?;
             if block.header.id(chain_id) != entry.id || block.header.parent != parent {
                 return Err(Error::InvalidBody);
             }
@@ -308,7 +335,7 @@ impl Page {
 /// Accepting pages does not validate consensus. The caller must submit the
 /// returned blocks to a validating chain or scan them under an explicit trust
 /// model before using their state.
-pub struct Cursor {
+pub struct Cursor<V: TransactionVerifier = V6Verifier> {
     chain_id: Hash,
     profile: Hash,
     root: Hash,
@@ -316,9 +343,10 @@ pub struct Cursor {
     next_height: u64,
     parent: Hash,
     accepted: u64,
+    verifier: V,
 }
 
-impl Cursor {
+impl Cursor<V6Verifier> {
     pub fn new(
         chain_id: Hash,
         profile: Hash,
@@ -326,6 +354,31 @@ impl Cursor {
         start_height: u64,
         parent: Hash,
         limits: Limits,
+    ) -> Result<Self, Error> {
+        Self::with_verifier(
+            chain_id,
+            profile,
+            root,
+            start_height,
+            parent,
+            limits,
+            V6Verifier,
+        )
+    }
+}
+
+impl<V: TransactionVerifier> Cursor<V> {
+    /// Create a cursor for a non-default consensus profile with its matching
+    /// transaction verifier. The caller must use a validating chain with the
+    /// same verifier when committing returned blocks.
+    pub fn with_verifier(
+        chain_id: Hash,
+        profile: Hash,
+        root: Hash,
+        start_height: u64,
+        parent: Hash,
+        limits: Limits,
+        verifier: V,
     ) -> Result<Self, Error> {
         if chain_id == [0; 32]
             || profile == [0; 32]
@@ -343,6 +396,7 @@ impl Cursor {
             next_height: start_height,
             parent,
             accepted: 0,
+            verifier,
         })
     }
 
@@ -358,13 +412,14 @@ impl Cursor {
         if page.start_height != self.next_height {
             return Err(Error::InvalidBody);
         }
-        page.verify(
+        page.verify_with_verifier(
             &self.chain_id,
             &self.profile,
             &self.root,
             self.next_height,
             self.parent,
             &self.limits,
+            &self.verifier,
         )
     }
 
@@ -433,10 +488,10 @@ pub struct Pulled {
 /// cannot be committed atomically by the current single-block durable API, and a
 /// partial commit must never advance the scan cursor. Larger pages remain valid
 /// for other consumers of [`Page`].
-pub fn pull(
+pub fn pull<V: TransactionVerifier>(
     source: &mut impl PageSource,
-    cursor: &mut Cursor,
-    chain: &mut DurableChain<V6Verifier>,
+    cursor: &mut Cursor<V>,
+    chain: &mut DurableChain<V>,
     blocks: usize,
     now: u64,
 ) -> Result<Pulled, Error> {

@@ -13,8 +13,7 @@
 
 use super::{MAX_BLOCKS, MAX_PAGE_BYTES, Page, PageSource};
 use crate::Error;
-use monario_chain::storage::DurableChain;
-use monario_v6::V6Verifier;
+use monario_chain::{storage::DurableChain, transactions::TransactionVerifier};
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -318,8 +317,8 @@ impl PageSource for TcpPageSource {
 
 /// Assemble a response from a validated chain. This is a pure request handler so
 /// a nonblocking server can call it after framing a request. Errors are generic.
-pub fn handle_page_request(
-    chain: &DurableChain<V6Verifier>,
+pub fn handle_page_request<V: TransactionVerifier>(
+    chain: &DurableChain<V>,
     request: Request,
     max_page_bytes: usize,
 ) -> Response {
@@ -348,9 +347,9 @@ pub fn handle_page_request(
 /// Blocking server helper for a caller that already owns a stream. It reads and
 /// authenticates one token, then serves at most `max_requests` bounded requests.
 /// The node runtime must use its own nonblocking state machine.
-pub fn serve<S: Read + Write>(
+pub fn serve<S: Read + Write, V: TransactionVerifier>(
     stream: &mut S,
-    chain: &DurableChain<V6Verifier>,
+    chain: &DurableChain<V>,
     token: &[u8; TOKEN_BYTES],
     max_page_bytes: usize,
     max_requests: usize,

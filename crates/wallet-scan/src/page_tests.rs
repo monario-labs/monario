@@ -285,6 +285,33 @@ fn cursor_accepts_only_contiguous_verified_pages() {
     );
 }
 
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn explicit_pq_cursor_does_not_decode_pages_as_v6() {
+    let dir = temp();
+    let source = chain_with(dir.path(), 1);
+    let page = Page::from_chain(&source, 1, 1, MAX_PAGE_BYTES).unwrap();
+    let verifier =
+        monario_pq_consensus::transaction_auth::TestnetVerifier::new(page.profile).unwrap();
+    let mut cursor = Cursor::with_verifier(
+        config().chain_id,
+        page.profile,
+        page.root,
+        1,
+        root().id,
+        config().limits,
+        verifier,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        cursor.accept(&page.encode().unwrap()),
+        Err(Error::InvalidBody)
+    ));
+    assert_eq!(cursor.next_height(), 1);
+    assert_eq!(cursor.accepted_blocks(), 0);
+}
+
 #[test]
 fn pull_validates_and_commits_pages_then_scans_locally() {
     let remote_dir = temp();
