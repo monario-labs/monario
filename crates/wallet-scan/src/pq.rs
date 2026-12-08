@@ -13,7 +13,10 @@ use monario_monetary::Amount;
 use monario_pq_consensus::transaction_auth::{
     Authorization, Output, SpendInput, SpendTransaction, TestnetVerifier, TransactionEffects,
 };
-use monario_wallet::{Network, Scope, Seed};
+use monario_wallet::{
+    Network, Scope, Seed,
+    storage::{StorageError, WalletCheckpoint, WalletStore},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One account's explicitly bounded set of already-issued PQ receive addresses.
@@ -275,39 +278,30 @@ impl Scanner {
         Ok(&self.state.owned)
     }
 
-    /// Build and locally verify a transparent PQ testnet payment using only this
-    /// account's mature outputs. The caller supplies a fresh, already-issued
-    /// internal address index; this method does not reserve wallet inputs.
+    /// Build, durably reserve, sign, verify and bind a transparent PQ testnet
+    /// payment using only this account's mature, unreserved outputs.
     pub fn construct_payment(
-        &self,
+        &mut self,
         source: &DurableChain<TestnetVerifier>,
-        seed: &Seed,
+        wallet: &mut WalletStore,
         account: u32,
         recipient: &str,
-        change_index: u32,
         amount_atoms: u64,
         fee_atoms: u64,
         expiry_height: u64,
     ) -> Result<ConstructedPayment, BuildError> {
         self.current(source).map_err(BuildError::Scan)?;
+        if wallet.checkpoint().map_err(BuildError::Wallet)?.network != self.network {
+            return Err(BuildError::Key);
+        }
         if amount_atoms == 0 {
             return Err(BuildError::Amount);
         }
         let recipient = PqAddress::decode(recipient, self.network, self.profile)
             .map_err(|_| BuildError::Recipient)?;
-        let change_key = seed
-            .pq_testnet_key(
-                self.network,
-                self.profile,
-                account,
-                Scope::Internal,
-                change_index,
-            )
-            .map_err(|_| BuildError::Key)?;
-        let change_commitment = change_key.address().key_commitment();
         let chain = source
             .chain()
-            .map_err(|_| BuildError::Scan(Error::WrongChain))?;
+            .map_err(|error| BuildError::Scan(Error::from(error)))?;
         let next_height = chain.height().checked_add(1).ok_or(BuildError::Amount)?;
         if expiry_height <= next_height
             || expiry_height > next_height.checked_add(100).ok_or(BuildError::Expiry)?
@@ -319,7 +313,22 @@ impl Scanner {
             .ok_or(BuildError::Amount)?;
         let maturity = source
             .coinbase_maturity()
-            .map_err(|_| BuildError::Scan(Error::WrongChain))?;
+            .map_err(|error| BuildError::Scan(Error::from(error)))?;
+        let reservations = wallet.reservations().map_err(BuildError::Wallet)?;
+        let reserved: BTreeSet<_> = reservations
+            .values()
+            .flat_map(|reservation| reservation.inputs.iter())
+            .filter_map(|input| match input {
+                monario_wallet::storage::pending::Input::Transparent { transaction, index } => {
+                    Some(OutPoint {
+                        transaction: *transaction,
+                        index: *index,
+                    })
+                }
+                monario_wallet::storage::pending::Input::Private { .. } => None,
+            })
+            .collect();
+        let seed = wallet.expose_seed().map_err(BuildError::Wallet)?;
         let mut candidates = Vec::new();
         for owned in self
             .state
@@ -327,6 +336,9 @@ impl Scanner {
             .values()
             .filter(|coin| coin.account == account)
         {
+            if reserved.contains(&owned.outpoint) {
+                continue;
+            }
             if owned.coin.coinbase
                 && next_height
                     .checked_sub(owned.coin.created_height)
@@ -398,11 +410,57 @@ impl Scanner {
             return Err(BuildError::TooManyInputs);
         }
         let change = total - required;
+        let change_address = if change > 0 {
+            let change_index = wallet
+                .account_progress()
+                .map_err(BuildError::Wallet)?
+                .get(&account)
+                .map_or(0, |progress| progress.pq_internal);
+            let change_index = u32::try_from(change_index).map_err(|_| BuildError::Key)?;
+            let change_key = seed
+                .pq_testnet_key(
+                    self.network,
+                    self.profile,
+                    account,
+                    Scope::Internal,
+                    change_index,
+                )
+                .map_err(|_| BuildError::Key)?;
+            let commitment = change_key.address().key_commitment();
+            if self.watched.get(&commitment) != Some(&(account, Scope::Internal, change_index)) {
+                return Err(BuildError::ChangeNotWatched);
+            }
+            let issued = wallet
+                .next_pq_address(account, Scope::Internal, self.profile)
+                .map_err(BuildError::Wallet)?;
+            if issued.index != change_index || issued.address.key_commitment() != commitment {
+                return Err(BuildError::Key);
+            }
+            Some((commitment, issued.checkpoint))
+        } else {
+            None
+        };
+        let reservation = wallet
+            .reserve_inputs(
+                self.profile,
+                self.state.tip,
+                expiry_height,
+                selected
+                    .iter()
+                    .map(
+                        |(owned, _)| monario_wallet::storage::pending::Input::Transparent {
+                            transaction: owned.outpoint.transaction,
+                            index: owned.outpoint.index,
+                        },
+                    )
+                    .collect(),
+            )
+            .map_err(BuildError::Wallet)?;
         let mut outputs = vec![Output {
             key_commitment: recipient.key_commitment(),
             value_atoms: amount_atoms,
         }];
-        if change > 0 {
+        if let Some((change_commitment, _)) = change_address {
             outputs.push(Output {
                 key_commitment: change_commitment,
                 value_atoms: change,
@@ -441,11 +499,16 @@ impl Scanner {
                 },
             )
             .map_err(|_| BuildError::Verification)?;
+        let checkpoint = wallet
+            .bind_reservation(reservation, id, &bytes)
+            .map_err(BuildError::Wallet)?;
         Ok(ConstructedPayment {
             bytes,
             id,
             fee_atoms,
             change_atoms: change,
+            reservation,
+            checkpoint,
         })
     }
 
@@ -566,6 +629,10 @@ pub struct ConstructedPayment {
     pub fee_atoms: u64,
     /// Change sent to the caller-provided internal key commitment.
     pub change_atoms: u64,
+    /// Durable encrypted-wallet claim retained across restarts and reorgs.
+    pub reservation: [u8; 16],
+    /// Fresh rollback receipt after binding the signed transaction.
+    pub checkpoint: WalletCheckpoint,
 }
 
 impl ConstructedPayment {
@@ -585,15 +652,23 @@ impl core::fmt::Debug for ConstructedPayment {
 #[derive(Debug)]
 pub enum BuildError {
     Scan(Error),
+    Wallet(StorageError),
     Amount,
     Recipient,
     Key,
+    ChangeNotWatched,
     Expiry,
     InsufficientFunds,
     TooManyInputs,
     Signing,
     Encoding,
     Verification,
+}
+
+impl From<StorageError> for BuildError {
+    fn from(error: StorageError) -> Self {
+        Self::Wallet(error)
+    }
 }
 
 struct ScanLedger<'a> {

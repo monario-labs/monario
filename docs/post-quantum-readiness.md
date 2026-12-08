@@ -218,13 +218,16 @@ pinned PQ-only transport; both report the shared tip and stop cleanly. This is
 a test harness, not a production deployment qualification. The wallet scanner
 now supports these transparent PQ coinbase/spend encodings only under the same
 opt-in feature. It can incrementally scan and build a locally verified payment
-from mature outputs, including an internal change output. A node regression
-exercises the wallet-derived scanner, signed send, node admission, mining, and
-resulting balance. This API is in-memory and does not yet durably reserve
-inputs/change indices or integrate with the desktop wallet; it is not suitable
-for user funds. Shielded scanning/proofs are still absent. These wire formats
-and derivation rules remain experimental and are not a final production
-consensus choice.
+from mature outputs, including an internal change output. Input claims are
+committed to the encrypted wallet before signing, and the exact signed bytes
+and transaction ID are committed before the payment is returned. Change
+indices are durably issued, and subsequent sends exclude claimed inputs. A node
+regression exercises reservation persistence across wallet reopen, signed
+send, node admission, mining, and resulting balance. The scan projection
+remains in-memory and this path is not integrated with the desktop wallet; it
+is not suitable for user funds. Shielded scanning/proofs are still absent.
+These wire formats and derivation rules remain experimental and are not a final
+production consensus choice.
 
 Verification on 8 December 2026: the isolated prototype suite passed (16/16
 regular tests; one release-only test remains ignored). Its release-only

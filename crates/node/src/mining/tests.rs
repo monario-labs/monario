@@ -41,12 +41,7 @@ impl TransactionVerifier for ForwardingVerifier {
         transactions: &[([u8; 32], [u8; 32])],
         state_root: [u8; 32],
     ) -> Result<[u8; 32], TransactionError> {
-        V6Verifier.block_commitment_with_state(
-            parent_commitment,
-            height,
-            transactions,
-            state_root,
-        )
+        V6Verifier.block_commitment_with_state(parent_commitment, height, transactions, state_root)
     }
 }
 
@@ -175,7 +170,13 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
     .unwrap();
     let wallet_seed = monario_wallet::Seed::from_bytes(&[0x33; 32]).unwrap();
     let receive_key = wallet_seed
-        .pq_testnet_key(Network::Test, profile, 0, monario_wallet::Scope::External, 0)
+        .pq_testnet_key(
+            Network::Test,
+            profile,
+            0,
+            monario_wallet::Scope::External,
+            0,
+        )
         .unwrap();
     let receiver_commitment = receive_key.address().key_commitment();
     let prepared = node
@@ -256,17 +257,34 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
     )
     .unwrap();
     assert!(scanner.sync(node.source(), 10).unwrap().complete);
+    let password = monario_wallet::storage::Password::from_bytes(
+        b"public PQ transaction construction fixture password",
+    )
+    .unwrap();
+    let mut wallet = monario_wallet::storage::WalletStore::create(
+        &monario_wallet::storage::WalletDirectory::open(dir.path()).unwrap(),
+        "pq-wallet",
+        wallet_seed,
+        Network::Test,
+        &password,
+    )
+    .unwrap();
     let recipient_seed = monario_wallet::Seed::from_bytes(&[0x44; 32]).unwrap();
     let recipient = recipient_seed
-        .pq_testnet_key(Network::Test, profile, 0, monario_wallet::Scope::External, 0)
+        .pq_testnet_key(
+            Network::Test,
+            profile,
+            0,
+            monario_wallet::Scope::External,
+            0,
+        )
         .unwrap();
     let payment = scanner
         .construct_payment(
             node.source(),
-            &wallet_seed,
+            &mut wallet,
             0,
             &recipient.address().encode(),
-            0,
             previous_value - 1_000,
             100,
             10,
@@ -274,6 +292,37 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
         .unwrap();
     assert_eq!(payment.change_atoms, 900);
     let transaction_bytes = payment.expose_bytes().to_vec();
+    assert_eq!(
+        wallet.reservations().unwrap()[&payment.reservation].expose_transaction(),
+        Some(transaction_bytes.as_slice())
+    );
+    assert_eq!(wallet.account_progress().unwrap()[&0].pq_internal, 1);
+    assert!(matches!(
+        scanner.construct_payment(
+            node.source(),
+            &mut wallet,
+            0,
+            &recipient.address().encode(),
+            previous_value - 1_000,
+            100,
+            10,
+        ),
+        Err(monario_wallet_scan::pq::BuildError::InsufficientFunds)
+    ));
+    let wallet_checkpoint = payment.checkpoint;
+    drop(wallet);
+    let wallet_directory = monario_wallet::storage::WalletDirectory::open(dir.path()).unwrap();
+    let wallet = monario_wallet::storage::WalletStore::open(
+        &wallet_directory,
+        "pq-wallet",
+        &password,
+        wallet_checkpoint,
+    )
+    .unwrap();
+    assert_eq!(
+        wallet.reservations().unwrap()[&payment.reservation].expose_transaction(),
+        Some(transaction_bytes.as_slice())
+    );
     let transaction_id = node
         .submit_transaction(transaction_bytes.clone(), clock(1))
         .unwrap();
@@ -417,7 +466,13 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
     let right_stop = Arc::clone(&stop);
     let spend_seed = monario_wallet::Seed::from_bytes(&[0x33; 32]).unwrap();
     let spend_key = spend_seed
-        .pq_testnet_key(Network::Test, profile, 0, monario_wallet::Scope::External, 0)
+        .pq_testnet_key(
+            Network::Test,
+            profile,
+            0,
+            monario_wallet::Scope::External,
+            0,
+        )
         .unwrap();
     let receiver_commitment = spend_key.address().key_commitment();
     let right_caught_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
