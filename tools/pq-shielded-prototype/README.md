@@ -55,7 +55,13 @@ Each deliberately invalid witness must fail before proof generation:
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --wrong-secret
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --invalid-membership
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --invalid-balance
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-public-nullifier
 ```
+
+The public-claim mutation case generates a valid proof, changes one public
+nullifier word before verification, and requires the verifier to reject it.
+This exercises statement binding in the pinned library for this circuit; it is
+not a substitute for upstream review, cryptanalysis, or a consensus audit.
 
 The relation remains a prototype, not a valid transaction or selected
 cryptographic design. It does not establish global nullifier uniqueness in

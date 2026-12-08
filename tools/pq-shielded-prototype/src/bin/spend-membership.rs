@@ -196,6 +196,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let invalid_membership = args.iter().any(|arg| arg == "--invalid-membership");
     let wrong_secret = args.iter().any(|arg| arg == "--wrong-secret");
     let invalid_balance = args.iter().any(|arg| arg == "--invalid-balance");
+    let mutate_public_nullifier = args.iter().any(|arg| arg == "--mutate-public-nullifier");
     let builder = CircuitBuilder::new();
     let input = add_note(&builder, false);
     let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, true));
@@ -297,7 +298,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let prove_time = prove_started.elapsed();
     let verify_started = Instant::now();
     let mut verifier_transcript = VerifierTranscript::new(StdChallenger::default(), proof.clone());
-    verifier.verify(witness.inout(), &mut verifier_transcript)?;
+    let mut public = witness.inout().to_vec();
+    if mutate_public_nullifier {
+        public[17].0 ^= 1;
+    }
+    let verification = verifier.verify(&public, &mut verifier_transcript);
+    if mutate_public_nullifier {
+        assert!(
+            verification.is_err(),
+            "verifier accepted a mutated nullifier"
+        );
+        println!("Mutated public nullifier rejected by the verifier");
+        return Ok(());
+    }
+    verification?;
     verifier_transcript.finalize()?;
     let verify_time = verify_started.elapsed();
 
