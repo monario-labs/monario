@@ -182,6 +182,156 @@ impl PageSource for SecurePageSource {
     }
 }
 
+#[cfg(feature = "pq-testnet")]
+struct PqDriven<'a> {
+    stream: crate::transport::pq_tls::PqTlsStream<'a>,
+    timeout: Duration,
+}
+
+#[cfg(feature = "pq-testnet")]
+impl PqDriven<'_> {
+    fn check(&self, deadline: Instant) -> io::Result<()> {
+        if Instant::now() >= deadline {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn pump(&mut self, deadline: Instant) -> io::Result<()> {
+        loop {
+            self.check(deadline)?;
+            match self.stream.advance() {
+                Ok(true) => return Ok(()),
+                Ok(false) => std::thread::yield_now(),
+                Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pq-testnet")]
+impl Read for PqDriven<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            self.check(deadline)?;
+            self.pump(deadline)?;
+            match self.stream.read(out) {
+                Ok(read) => return Ok(read),
+                Err(error) if blocked(&error) => std::thread::yield_now(),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pq-testnet")]
+impl Write for PqDriven<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            self.check(deadline)?;
+            self.pump(deadline)?;
+            match self.stream.write(bytes) {
+                Ok(written) => return Ok(written),
+                Err(error) if blocked(&error) => std::thread::yield_now(),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match self.stream.flush() {
+                Ok(()) => return Ok(()),
+                Err(error) if blocked(&error) => self.pump(deadline)?,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pq-testnet")]
+impl Drop for PqDriven<'_> {
+    fn drop(&mut self) {
+        self.stream.close();
+    }
+}
+
+/// Page source for the experimental PQ testnet scan listener. The node's PQ
+/// identity pin and consensus profile must come from a trusted startup receipt.
+#[cfg(feature = "pq-testnet")]
+pub struct PqSecurePageSource<'a> {
+    client: Client<PqDriven<'a>>,
+    _identity: &'a crate::transport::PqIdentity,
+}
+
+#[cfg(feature = "pq-testnet")]
+impl<'a> PqSecurePageSource<'a> {
+    pub fn connect(
+        address: SocketAddr,
+        token: [u8; 32],
+        timeout: Duration,
+        identity: &'a crate::transport::PqIdentity,
+        peer_id: [u8; 32],
+        certificate_fingerprint: [u8; 32],
+        profile: [u8; 32],
+    ) -> Result<Self, ScanError> {
+        if address.port() == 0
+            || address.ip().is_unspecified()
+            || address.ip().is_multicast()
+            || token == [0; 32]
+            || timeout.is_zero()
+            || peer_id == [0; 32]
+            || certificate_fingerprint == [0; 32]
+            || profile == [0; 32]
+        {
+            return Err(ScanError::Configuration);
+        }
+        let socket =
+            TcpStream::connect_timeout(&address, timeout).map_err(|_| ScanError::Transport)?;
+        socket.set_nodelay(true).map_err(|_| ScanError::Transport)?;
+        let stream = crate::transport::pq_tls::PqTlsStream::scan_initiator(
+            socket,
+            identity,
+            peer_id,
+            certificate_fingerprint,
+            profile,
+            crate::transport::pq_tls::scan_transport_profile(profile),
+        )
+        .map_err(|_| ScanError::Transport)?;
+        let driven = PqDriven { stream, timeout };
+        Ok(Self {
+            client: Client::new(driven, token)?,
+            _identity: identity,
+        })
+    }
+}
+
+#[cfg(feature = "pq-testnet")]
+impl PageSource for PqSecurePageSource<'_> {
+    fn page(
+        &mut self,
+        start_height: u64,
+        max_blocks: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ScanError> {
+        if max_bytes == 0 || max_bytes > MAX_PAGE_BYTES {
+            return Err(ScanError::Configuration);
+        }
+        let request = Request::new(start_height, max_blocks)?;
+        self.client.request(request, max_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1121,24 +1121,39 @@ fn startup_receipt<V: TransactionVerifier>(
     node: &Node<V>,
     pin: Option<[u8; 32]>,
     scan_public_key: Option<[u8; 32]>,
+    pq_scan_identity: Option<&crate::transport::PqIdentity>,
     output: &mut impl Write,
 ) -> Result<(), Error> {
     let scan = scan_public_key.map(|key| hex(&key));
-    if let Some(pin) = pin {
+    #[cfg(feature = "pq-testnet")]
+    let pq_scan = pq_scan_identity
+        .map(|identity| {
+            Ok::<_, Error>(serde_json::json!({
+                "peer_id": hex(&identity.peer_id()),
+                "certificate_fingerprint": hex(&crate::transport::pq_tls::certificate_fingerprint(identity)
+                    .map_err(|_| Error::Configuration)?),
+                "transport_profile": hex(&crate::transport::pq_tls::scan_transport_profile(cp.profile)),
+            }))
+        })
+        .transpose()?;
+    #[cfg(not(feature = "pq-testnet"))]
+    let pq_scan: Option<serde_json::Value> = {
+        let _ = pq_scan_identity;
+        None
+    };
+    let mut receipt = if let Some(pin) = pin {
         let chain = node.source().chain().map_err(|_| Error::Storage)?;
-        report(
-            &serde_json::json!({"profile":hex(&cp.profile),"public_key":hex(&cp.public_key),"revision":cp.revision,
+        serde_json::json!({"profile":hex(&cp.profile),"public_key":hex(&cp.public_key),"revision":cp.revision,
             "chain_checkpoint":hex(&pin),"validated_tip":hex(&chain.tip()),"height":chain.height().to_string(),"full_chain_replay":false,
-            "scan_public_key":scan}),
-            output,
-        )
+            "scan_public_key":scan})
     } else {
-        report(
-            &serde_json::json!({"profile":hex(&cp.profile),"public_key":hex(&cp.public_key),"revision":cp.revision,
-            "scan_public_key":scan}),
-            output,
-        )
+        serde_json::json!({"profile":hex(&cp.profile),"public_key":hex(&cp.public_key),"revision":cp.revision,
+            "scan_public_key":scan})
+    };
+    if let Some(pq_scan) = pq_scan {
+        receipt["pq_scan"] = pq_scan;
     }
+    report(&receipt, output)
 }
 struct StatusWriter {
     path: PathBuf,
@@ -1696,7 +1711,6 @@ fn execute_pq_runtime(
                 .mining
                 .as_ref()
                 .is_none_or(|mining| mining.pool.is_some())
-        || command.scan.is_some()
         || command.rpc.as_ref().is_some_and(|rpc| rpc.allow_remote)
     {
         return Err(Error::Configuration);
@@ -1723,6 +1737,12 @@ fn execute_pq_runtime(
     )
     .map_err(|_| Error::Credentials)?;
     drop(old);
+
+    let pq_scan_identity = if command.scan.is_some() {
+        Some(store.pq_identity().ok_or(Error::Configuration)?.clone())
+    } else {
+        None
+    };
 
     let path = root.join(&manifest.file);
     regular(&path)?;
@@ -1890,7 +1910,31 @@ fn execute_pq_runtime(
     } else {
         None
     };
-    startup_receipt(checkpoint, &node, command.state_checkpoint, None, output)?;
+    let mut pq_scan = match (command.scan.as_ref(), pq_scan_identity.as_ref()) {
+        (Some(config), Some(identity)) if !stop.load(Ordering::Acquire) => {
+            let bytes = token_file(&root, &config.token_file)?;
+            let token = crate::rpc::parse_token(&bytes).map_err(|_| Error::Configuration)?;
+            Some(
+                crate::scan_server::PqServer::bind(crate::scan_server::PqConfig {
+                    bind: config.bind,
+                    token,
+                    allow_remote: config.allow_remote,
+                    identity,
+                    profile: command.profile,
+                })
+                .map_err(|_| Error::Configuration)?,
+            )
+        }
+        _ => None,
+    };
+    startup_receipt(
+        checkpoint,
+        &node,
+        command.state_checkpoint,
+        None,
+        pq_scan_identity.as_ref(),
+        output,
+    )?;
     if !stop.load(Ordering::Acquire) {
         install_signals(stop)?;
     }
@@ -1906,6 +1950,11 @@ fn execute_pq_runtime(
                 control.check(stop, clock.monotonic_ms);
             }
             if let Some(server) = rpc.as_mut() {
+                server
+                    .poll(node, clock.monotonic_ms)
+                    .map_err(|_| crate::Error::Io)?;
+            }
+            if let Some(server) = pq_scan.as_mut() {
                 server
                     .poll(node, clock.monotonic_ms)
                     .map_err(|_| crate::Error::Io)?;
@@ -1960,6 +2009,11 @@ fn execute_pq_runtime(
                         .poll(node, clock.monotonic_ms)
                         .map_err(|_| crate::Error::Io)?;
                 }
+                if let Some(server) = pq_scan.as_mut() {
+                    server
+                        .poll(node, clock.monotonic_ms)
+                        .map_err(|_| crate::Error::Io)?;
+                }
                 let tick = operator
                     .tick(node, clock)
                     .map_err(|_| crate::Error::Mining)?;
@@ -1982,6 +2036,11 @@ fn execute_pq_runtime(
                         control.check(stop, clock.monotonic_ms);
                     }
                     if let Some(server) = rpc.as_mut() {
+                        server.poll(node, clock.monotonic_ms).map_err(|_| {
+                            crate::mining::operator::Error::Node(crate::Error::Io)
+                        })?;
+                    }
+                    if let Some(server) = pq_scan.as_mut() {
                         server.poll(node, clock.monotonic_ms).map_err(|_| {
                             crate::mining::operator::Error::Node(crate::Error::Io)
                         })?;
@@ -2691,6 +2750,7 @@ fn execute_with_pool(
                     &node,
                     command.state_checkpoint,
                     scan_public_key,
+                    None,
                     output,
                 )?;
                 if !stop.load(Ordering::Acquire)
@@ -2767,6 +2827,7 @@ fn execute_with_pool(
                     store.checkpoint().map_err(|_| Error::Storage)?,
                     &node,
                     command.state_checkpoint,
+                    None,
                     None,
                     output,
                 )?;

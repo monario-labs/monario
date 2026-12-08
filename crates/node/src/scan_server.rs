@@ -10,6 +10,8 @@
 //! `Server::bind` is explicit activation. Tests use in-memory streams and never
 //! bind a listener.
 
+#[cfg(feature = "pq-testnet")]
+use crate::transport::{PqIdentity, pq_tls::PqTlsStream};
 use crate::{
     Error, Node,
     transport::{Identity, Role, SCAN_DOMAIN, SecureStream},
@@ -122,6 +124,89 @@ impl Server {
     }
 }
 
+/// PQ-authenticated scan listener for the experimental PQ testnet profile.
+/// It shares only the bounded page protocol with the Noise listener; its TLS
+/// exporter and ML-DSA transcript use a scan-specific transport profile.
+#[cfg(feature = "pq-testnet")]
+pub struct PqServer<'a> {
+    listener: TcpListener,
+    token: [u8; TOKEN_BYTES],
+    identity: &'a PqIdentity,
+    profile: [u8; 32],
+    connections: Vec<Connection<PqTlsStream<'a>>>,
+}
+
+#[cfg(feature = "pq-testnet")]
+pub struct PqConfig<'a> {
+    pub bind: SocketAddr,
+    pub token: [u8; TOKEN_BYTES],
+    pub allow_remote: bool,
+    pub identity: &'a PqIdentity,
+    pub profile: [u8; 32],
+}
+
+#[cfg(feature = "pq-testnet")]
+impl<'a> PqServer<'a> {
+    /// EXPLICIT BIND. Never called by library construction or tests.
+    pub fn bind(config: PqConfig<'a>) -> Result<Self, Error> {
+        if config.bind.port() == 0
+            || config.bind.ip().is_unspecified()
+            || config.bind.ip().is_multicast()
+            || config.token == [0; TOKEN_BYTES]
+            || config.profile == [0; 32]
+            || !config.allow_remote && !config.bind.ip().is_loopback()
+        {
+            return Err(Error::Configuration);
+        }
+        let listener = TcpListener::bind(config.bind).map_err(|_| Error::Configuration)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| Error::Configuration)?;
+        Ok(Self {
+            listener,
+            token: config.token,
+            identity: config.identity,
+            profile: config.profile,
+            connections: Vec::new(),
+        })
+    }
+
+    /// One bounded, nonblocking poll. Page responses are validated by the
+    /// verifier belonging to this node's durable chain.
+    pub fn poll<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if self.connections.len() >= MAX_CONNECTIONS
+                        || stream.set_nonblocking(true).is_err()
+                    {
+                        continue;
+                    }
+                    let secure = PqTlsStream::scan_responder(
+                        stream,
+                        self.identity,
+                        self.profile,
+                        crate::transport::pq_tls::scan_transport_profile(self.profile),
+                    );
+                    let Ok(secure) = secure else {
+                        continue;
+                    };
+                    self.connections.push(Connection::new(secure, now_ms));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(Error::Io),
+            }
+        }
+        self.connections
+            .retain_mut(|connection| connection.poll(node, &self.token, now_ms).is_ok());
+        Ok(())
+    }
+}
+
 /// The minimal transport a page connection needs. `SecureStream` drives a Noise
 /// handshake; the in-memory test transport is already plaintext and ready.
 trait Transport: Read + Write {
@@ -132,6 +217,13 @@ trait Transport: Read + Write {
 impl<S: Read + Write> Transport for SecureStream<S> {
     fn advance(&mut self, now: u64) -> Result<bool, ()> {
         SecureStream::advance(self, now).map_err(|_| ())
+    }
+}
+
+#[cfg(feature = "pq-testnet")]
+impl Transport for PqTlsStream<'_> {
+    fn advance(&mut self, _now: u64) -> Result<bool, ()> {
+        PqTlsStream::advance(self).map_err(|_| ())
     }
 }
 
@@ -264,10 +356,11 @@ fn constant_time_eq(a: &[u8; TOKEN_BYTES], b: &[u8; TOKEN_BYTES]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monario_wallet_scan::page::PageSource;
     use monario_wallet_scan::page::transport::{
         Status, TOKEN_BYTES as CLIENT_TOKEN_BYTES, read_response, write_request,
     };
-    use std::io::Cursor;
+    use std::{io::Cursor, time::Duration};
 
     struct Mock {
         input: Cursor<Vec<u8>>,
@@ -551,5 +644,108 @@ mod tests {
             .is_err()
         );
         assert_eq!(CLIENT_TOKEN_BYTES, TOKEN_BYTES);
+    }
+
+    #[cfg(feature = "pq-testnet")]
+    #[test]
+    fn pq_scan_listener_and_pinned_client_interoperate() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let client_identity = PqIdentity::generate().unwrap();
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = reservation.local_addr().unwrap();
+        drop(reservation);
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let dir = crate::tests::private_tempdir();
+            let path = dir.path().join("pq-scan.sqlite");
+            let mut chain_config = crate::tests::config();
+            chain_config.initial_bits = 0x207f_ffff;
+            chain_config.pow_limit_bits = 0x207f_ffff;
+            let placeholder =
+                monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+            let initialized = monario_chain::storage::DurableChain::open(
+                &path,
+                chain_config.clone(),
+                crate::tests::root(),
+                placeholder,
+                1_000_000,
+            )
+            .unwrap();
+            let profile = initialized.chain().unwrap().validation_profile();
+            drop(initialized);
+            let verifier =
+                monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+            let chain = monario_chain::storage::DurableChain::open(
+                &path,
+                chain_config,
+                crate::tests::root(),
+                verifier,
+                1_000_000,
+            )
+            .unwrap();
+            let node = Node::new(
+                chain,
+                crate::Limits {
+                    peers: 4,
+                    receive_bytes: 1_000_000,
+                    send_bytes: 1_000_000,
+                    messages_per_window: 128,
+                    bytes_per_window: 2_000_000,
+                    tx_checks_per_window: 16,
+                },
+                monario_chain::mempool::Limits {
+                    transactions: 100,
+                    bytes: 1_000_000,
+                    inputs: 1000,
+                    minimum_fee: monario_monetary::Amount::ZERO,
+                },
+            )
+            .unwrap();
+            let server_identity = PqIdentity::generate().unwrap();
+            ready_tx
+                .send((
+                    profile,
+                    server_identity.peer_id(),
+                    crate::transport::pq_tls::certificate_fingerprint(&server_identity).unwrap(),
+                ))
+                .unwrap();
+            let mut server = PqServer::bind(PqConfig {
+                bind,
+                token: token(),
+                allow_remote: false,
+                identity: &server_identity,
+                profile,
+            })
+            .unwrap();
+            let mut now = 0;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !server_stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                server.poll(&node, now).unwrap();
+                now += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (profile, server_peer_id, server_fingerprint) =
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut source = crate::scan_client::PqSecurePageSource::connect(
+            bind,
+            token(),
+            Duration::from_secs(5),
+            &client_identity,
+            server_peer_id,
+            server_fingerprint,
+            profile,
+        )
+        .unwrap();
+        assert!(source.page(1, 1, MAX_PAGE_BYTES).unwrap().is_none());
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
     }
 }

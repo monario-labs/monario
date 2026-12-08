@@ -19,6 +19,15 @@ pub struct PqIdentity {
     certificate: Vec<u8>,
 }
 
+#[cfg(feature = "pq-testnet")]
+impl Clone for PqIdentity {
+    fn clone(&self) -> Self {
+        let mut identity = Self::from_seed(Zeroizing::new(*self.seed));
+        identity.certificate.clone_from(&self.certificate);
+        identity
+    }
+}
+
 /// Placeholder type in ordinary builds so the persistent store can represent
 /// an old identity file without making PQ support part of the default binary.
 #[cfg(not(feature = "pq-testnet"))]

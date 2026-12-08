@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{io::{self, Read, Write}, net::TcpStream, sync::Arc, time::Instant};
 
 const ALPN: &[u8] = b"monario-pq-test-v2";
+const SCAN_ALPN: &[u8] = b"monario-pq-scan-test-v1";
 const AUTH_DOMAIN: &[u8] = b"Monario/PQ-peer-auth/test-v2\0";
 const PEER_ID_DOMAIN: &[u8] = b"Monario/p2p-peer-id/v2\0";
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-Monario-PQ-peer-auth-test-v2";
@@ -28,6 +29,15 @@ pub fn transport_profile(consensus_profile: [u8; 32]) -> [u8; 32] {
     digest.update(b"Monario/p2p-transport-profile/v2\0");
     digest.update(consensus_profile);
     digest.update(b"TLSv1.3\0X25519MLKEM768\0ML-DSA-65\0MONARIO-P2P-v2\0");
+    digest.finalize().into()
+}
+
+/// Domain-separated profile for the read-only wallet page protocol.
+pub fn scan_transport_profile(consensus_profile: [u8; 32]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"Monario/wallet-scan-transport-profile/v1\0");
+    digest.update(consensus_profile);
+    digest.update(b"TLSv1.3\0X25519MLKEM768\0ML-DSA-65\0MONARIO-SCAN-v1\0");
     digest.finalize().into()
 }
 
@@ -54,6 +64,13 @@ impl PqTlsServerCredentials {
 /// Use the certificate persisted with the ML-DSA identity; no key or certificate
 /// is generated at node start, so the peer's trust pin remains stable.
 pub fn server_credentials(identity: &PqIdentity) -> Result<PqTlsServerCredentials, Error> {
+    server_credentials_with_alpn(identity, ALPN)
+}
+
+fn server_credentials_with_alpn(
+    identity: &PqIdentity,
+    alpn: &'static [u8],
+) -> Result<PqTlsServerCredentials, Error> {
     let certificate = identity.certificate().ok_or(Error::Configuration)?;
     let certificate = CertificateDer::from(certificate.to_vec());
     let private = identity.private_key_der()?;
@@ -68,7 +85,7 @@ pub fn server_credentials(identity: &PqIdentity) -> Result<PqTlsServerCredential
         .with_no_client_auth()
         .with_single_cert(vec![certificate.clone()], key)
         .map_err(|_| Error::Configuration)?;
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     config.send_tls13_tickets = 0;
 
     Ok(PqTlsServerCredentials {
@@ -98,6 +115,13 @@ pub fn client_config(roots: RootCertStore) -> Result<ClientConfig, Error> {
 /// TLS 1.3 CertificateVerify is still checked by rustls; the signed PQ identity
 /// exchange below binds the session to the independently configured peer ID.
 pub fn client_config_for_peer(certificate_fingerprint: [u8; 32]) -> Result<ClientConfig, Error> {
+    client_config_for_peer_with_alpn(certificate_fingerprint, ALPN)
+}
+
+fn client_config_for_peer_with_alpn(
+    certificate_fingerprint: [u8; 32],
+    alpn: &'static [u8],
+) -> Result<ClientConfig, Error> {
     let provider = CryptoProvider {
         kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
         ..rustls::crypto::aws_lc_rs::default_provider()
@@ -112,7 +136,7 @@ pub fn client_config_for_peer(certificate_fingerprint: [u8; 32]) -> Result<Clien
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
 }
@@ -195,6 +219,7 @@ pub struct PqTlsStream<'a> {
     role: PqTlsRole,
     consensus_profile: [u8; 32],
     transport_profile: [u8; 32],
+    alpn: &'static [u8],
     started: Instant,
     state: AuthState,
     exporter: Option<[u8; 32]>,
@@ -209,6 +234,19 @@ pub struct PqTlsStream<'a> {
 }
 
 impl<'a> PqTlsStream<'a> {
+    /// Advance the TLS and ML-DSA authentication handshake without reading or
+    /// writing application data.
+    pub fn advance(&mut self) -> io::Result<bool> {
+        self.drive_auth()
+    }
+
+    pub fn close(&mut self) {
+        self.state = AuthState::Closed;
+        self.connection.send_close_notify();
+        let _ = self.connection.write_tls(&mut self.socket);
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+
     pub fn initiator(
         socket: TcpStream,
         identity: &'a PqIdentity,
@@ -217,11 +255,53 @@ impl<'a> PqTlsStream<'a> {
         consensus_profile: [u8; 32],
         transport_profile: [u8; 32],
     ) -> Result<Self, Error> {
-        let config = Arc::new(client_config_for_peer(certificate_fingerprint)?);
-        let server_name = ServerName::try_from(peer_server_name(&peer_id))
-            .map_err(|_| Error::Configuration)?;
-        let connection = rustls::ClientConnection::new(config, server_name)
-            .map_err(|_| Error::Configuration)?;
+        Self::initiator_with_alpn(
+            socket,
+            identity,
+            peer_id,
+            certificate_fingerprint,
+            consensus_profile,
+            transport_profile,
+            ALPN,
+        )
+    }
+
+    pub fn scan_initiator(
+        socket: TcpStream,
+        identity: &'a PqIdentity,
+        peer_id: [u8; 32],
+        certificate_fingerprint: [u8; 32],
+        consensus_profile: [u8; 32],
+        transport_profile: [u8; 32],
+    ) -> Result<Self, Error> {
+        Self::initiator_with_alpn(
+            socket,
+            identity,
+            peer_id,
+            certificate_fingerprint,
+            consensus_profile,
+            transport_profile,
+            SCAN_ALPN,
+        )
+    }
+
+    fn initiator_with_alpn(
+        socket: TcpStream,
+        identity: &'a PqIdentity,
+        peer_id: [u8; 32],
+        certificate_fingerprint: [u8; 32],
+        consensus_profile: [u8; 32],
+        transport_profile: [u8; 32],
+        alpn: &'static [u8],
+    ) -> Result<Self, Error> {
+        let config = Arc::new(client_config_for_peer_with_alpn(
+            certificate_fingerprint,
+            alpn,
+        )?);
+        let server_name =
+            ServerName::try_from(peer_server_name(&peer_id)).map_err(|_| Error::Configuration)?;
+        let connection =
+            rustls::ClientConnection::new(config, server_name).map_err(|_| Error::Configuration)?;
         Self::new(
             socket,
             rustls::Connection::Client(connection),
@@ -232,6 +312,7 @@ impl<'a> PqTlsStream<'a> {
             },
             consensus_profile,
             transport_profile,
+            alpn,
         )
     }
 
@@ -241,7 +322,32 @@ impl<'a> PqTlsStream<'a> {
         consensus_profile: [u8; 32],
         transport_profile: [u8; 32],
     ) -> Result<Self, Error> {
-        let credentials = server_credentials(identity)?;
+        Self::responder_with_alpn(socket, identity, consensus_profile, transport_profile, ALPN)
+    }
+
+    pub fn scan_responder(
+        socket: TcpStream,
+        identity: &'a PqIdentity,
+        consensus_profile: [u8; 32],
+        transport_profile: [u8; 32],
+    ) -> Result<Self, Error> {
+        Self::responder_with_alpn(
+            socket,
+            identity,
+            consensus_profile,
+            transport_profile,
+            SCAN_ALPN,
+        )
+    }
+
+    fn responder_with_alpn(
+        socket: TcpStream,
+        identity: &'a PqIdentity,
+        consensus_profile: [u8; 32],
+        transport_profile: [u8; 32],
+        alpn: &'static [u8],
+    ) -> Result<Self, Error> {
+        let credentials = server_credentials_with_alpn(identity, alpn)?;
         let connection = rustls::ServerConnection::new(credentials.config())
             .map_err(|_| Error::Configuration)?;
         Self::new(
@@ -251,6 +357,7 @@ impl<'a> PqTlsStream<'a> {
             PqTlsRole::Responder,
             consensus_profile,
             transport_profile,
+            alpn,
         )
     }
 
@@ -261,6 +368,7 @@ impl<'a> PqTlsStream<'a> {
         role: PqTlsRole,
         consensus_profile: [u8; 32],
         transport_profile: [u8; 32],
+        alpn: &'static [u8],
     ) -> Result<Self, Error> {
         socket.set_nonblocking(true).map_err(|_| Error::Io)?;
         let mut hello = Vec::with_capacity(HELLO_BYTES);
@@ -280,6 +388,7 @@ impl<'a> PqTlsStream<'a> {
             role,
             consensus_profile,
             transport_profile,
+            alpn,
             started: Instant::now(),
             state: AuthState::Tls,
             exporter: None,
@@ -328,7 +437,7 @@ impl<'a> PqTlsStream<'a> {
                     if self.connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
                         || self.connection.negotiated_key_exchange_group().map(|g| g.name())
                             != Some(rustls::NamedGroup::X25519MLKEM768)
-                        || self.connection.alpn_protocol() != Some(ALPN)
+                        || self.connection.alpn_protocol() != Some(self.alpn)
                     {
                         self.state = AuthState::Closed;
                         return Err(io::ErrorKind::PermissionDenied.into());
