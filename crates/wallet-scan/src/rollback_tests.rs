@@ -80,12 +80,27 @@ fn compact_delta_roundtrips_record_insert_delete_edit_and_descriptor_binding() {
     let mut after = before.clone();
     after.tip = model.parent;
     after.height = 1;
+    after.coins.insert(
+        OutPoint {
+            transaction: [200; 32],
+            index: 0,
+        },
+        (
+            0,
+            Coin {
+                value: Amount::from_atoms(1).unwrap(),
+                script,
+                created_height: 1,
+                coinbase: false,
+            },
+        ),
+    );
     let delta = s.encode_delta(&before, &after).unwrap();
     let other = Scanner::new(
         &source,
         Network::Main,
         vec![
-            WatchAccount::from_seed(&Seed::from_bytes(&[7; 32]).unwrap(), Network::Main, 0, 3, 2)
+            WatchAccount::from_seed(&Seed::from_bytes(&[8; 32]).unwrap(), Network::Main, 0, 3, 2)
                 .unwrap(),
         ],
         limits(),
