@@ -11,6 +11,9 @@ use binius_verifier::{
 };
 use sha2::{Digest, Sha256};
 
+#[path = "../note_encryption.rs"]
+mod note_encryption;
+
 const TREE_DEPTH: usize = 32;
 const KEY_DOMAIN: [u8; 4] = *b"MNK1";
 const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
@@ -296,10 +299,42 @@ fn main() -> Result<(), Box<dyn Error>> {
     verifier_transcript.finalize()?;
     let verify_time = verify_started.elapsed();
 
+    let receiver = note_encryption::ReceiverKey::generate();
+    let profile_id = [0x54; 32];
+    for index in 0..2 {
+        let output_note = note_encryption::NoteOpening {
+            amount: path.output_amounts[index],
+            secret: path.output_secrets[index],
+            rho: path.output_rhos[index],
+        };
+        let (recovered_commitment, ciphertext) = note_encryption::encrypt_note(
+            &receiver.public_bytes(),
+            &profile_id,
+            index as u32,
+            &output_note,
+        )?;
+        assert_eq!(
+            recovered_commitment,
+            note_commitment(output_note.amount, &output_note.secret, &output_note.rho)
+        );
+        assert_eq!(
+            note_encryption::decrypt_note(
+                &receiver,
+                &profile_id,
+                index as u32,
+                &recovered_commitment,
+                &ciphertext,
+            )
+            .expect("valid experimental output ciphertext and commitment"),
+            output_note
+        );
+    }
+
     println!("Binius64 pinned revision: 487127b4af96f5d0c0bf2c960fcd0c706ef13b11");
     println!(
         "Proof accepted: spend-secret, nullifier, and depth-{TREE_DEPTH} membership are linked"
     );
+    println!("Encrypted output recovery: both output openings match their commitments");
     println!("Setup: {setup_time:?}");
     println!("Prove: {prove_time:?}");
     println!("Verify: {verify_time:?}");

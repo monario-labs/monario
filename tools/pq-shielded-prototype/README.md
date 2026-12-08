@@ -67,19 +67,21 @@ Monario consensus or wallet code uses this circuit.
 
 ## Isolated encrypted-note recovery experiment
 
-`src/note_encryption.rs` adds a separate single-shot HPKE experiment using
-ML-KEM-768, SHAKE128, and ChaCha20-Poly1305. It encrypts opaque note bytes to a
-receiver public key. The profile id, output index, and note commitment are
-authenticated as associated data. The test checks receiver-key serialization,
-successful recovery, and rejection of a wrong key, wrong profile, wrong output
-index, changed commitment, and modified ciphertext.
+`src/note_encryption.rs` adds a single-shot HPKE experiment using ML-KEM-768,
+SHAKE128, and ChaCha20-Poly1305. Its fixed-width experimental note opening
+contains an amount, secret, and rho. The profile id, output index, and note
+commitment are authenticated as associated data; recovery recomputes and checks
+the commitment. The unit test rejects a wrong key, wrong profile, wrong output
+index, changed commitment, and modified ciphertext. The `spend-membership`
+demo also encrypts and recovers both actual output openings from its valid proof
+witness and checks they match the same commitment formula.
 
 ```powershell
 cargo +1.99.1 test --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml
 ```
 
-This is only an encryption primitive smoke test. It does not define a Monario
-address, bind ciphertexts to the Binius proof, support scanning or key
-derivation, or integrate with consensus. The selected HPKE ML-KEM extension and
-encoding are experimental and do not claim interoperability or protocol
-stability. Do not use these routines for real funds.
+This is only an encryption and local consistency experiment. It does not define
+a Monario address, prove to a verifier that a ciphertext encrypts the note
+committed by a transaction, support wallet scanning/key derivation, or integrate
+with consensus. The selected HPKE ML-KEM extension follows a draft and the crate
+has not received a paid audit. Do not use these routines for real funds.

@@ -1,11 +1,51 @@
 //! Isolated HPKE note-encryption experiment; not a wallet or consensus format.
 
+use std::{error::Error, fmt};
+
 use hpke::{
     Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
     kdf::KdfShake128, kem::MlKem768,
 };
+use sha2::{Digest, Sha256};
 
 const INFO: &[u8] = b"Monario/testnet/pq-note-encryption/v1";
+const KEY_DOMAIN: [u8; 4] = *b"MNK1";
+const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
+const NOTE_BYTES: usize = 72;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteOpening {
+    pub amount: u64,
+    pub secret: [u8; 32],
+    pub rho: [u8; 32],
+}
+
+#[derive(Debug)]
+pub enum NoteDecryptError {
+    Hpke(hpke::HpkeError),
+    InvalidEncoding,
+    CommitmentMismatch,
+}
+
+impl fmt::Display for NoteDecryptError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hpke(error) => write!(formatter, "HPKE note decryption failed: {error:?}"),
+            Self::InvalidEncoding => formatter.write_str("invalid experimental note encoding"),
+            Self::CommitmentMismatch => {
+                formatter.write_str("decrypted note does not match its commitment")
+            }
+        }
+    }
+}
+
+impl Error for NoteDecryptError {}
+
+impl From<hpke::HpkeError> for NoteDecryptError {
+    fn from(error: hpke::HpkeError) -> Self {
+        Self::Hpke(error)
+    }
+}
 
 pub struct ReceiverKey {
     private: <MlKem768 as KemTrait>::PrivateKey,
@@ -26,6 +66,77 @@ impl ReceiverKey {
 pub struct EncryptedNote {
     pub encapsulated_key: Vec<u8>,
     pub ciphertext: Vec<u8>,
+}
+
+pub fn note_commitment(note: &NoteOpening) -> [u8; 32] {
+    let mut key_hash = Sha256::new();
+    key_hash.update(KEY_DOMAIN);
+    key_hash.update(note.secret);
+    let mut commitment = Sha256::new();
+    commitment.update(NOTE_DOMAIN);
+    commitment.update(note.amount.to_be_bytes());
+    commitment.update(key_hash.finalize());
+    commitment.update(note.rho);
+    commitment.finalize().into()
+}
+
+fn encode_note(note: &NoteOpening) -> [u8; NOTE_BYTES] {
+    let mut bytes = [0; NOTE_BYTES];
+    bytes[..8].copy_from_slice(&note.amount.to_be_bytes());
+    bytes[8..40].copy_from_slice(&note.secret);
+    bytes[40..].copy_from_slice(&note.rho);
+    bytes
+}
+
+fn decode_note(bytes: &[u8]) -> Result<NoteOpening, NoteDecryptError> {
+    if bytes.len() != NOTE_BYTES {
+        return Err(NoteDecryptError::InvalidEncoding);
+    }
+    Ok(NoteOpening {
+        amount: u64::from_be_bytes(
+            bytes[..8]
+                .try_into()
+                .map_err(|_| NoteDecryptError::InvalidEncoding)?,
+        ),
+        secret: bytes[8..40]
+            .try_into()
+            .map_err(|_| NoteDecryptError::InvalidEncoding)?,
+        rho: bytes[40..]
+            .try_into()
+            .map_err(|_| NoteDecryptError::InvalidEncoding)?,
+    })
+}
+
+pub fn encrypt_note(
+    receiver_public: &[u8],
+    profile_id: &[u8; 32],
+    output_index: u32,
+    note: &NoteOpening,
+) -> Result<([u8; 32], EncryptedNote), hpke::HpkeError> {
+    let commitment = note_commitment(note);
+    let encrypted = encrypt(
+        receiver_public,
+        profile_id,
+        output_index,
+        &commitment,
+        &encode_note(note),
+    )?;
+    Ok((commitment, encrypted))
+}
+
+pub fn decrypt_note(
+    receiver: &ReceiverKey,
+    profile_id: &[u8; 32],
+    output_index: u32,
+    commitment: &[u8; 32],
+    encrypted: &EncryptedNote,
+) -> Result<NoteOpening, NoteDecryptError> {
+    let plaintext = decrypt(receiver, profile_id, output_index, commitment, encrypted)?;
+    let note = decode_note(&plaintext)?;
+    if note_commitment(&note) != *commitment {
+        return Err(NoteDecryptError::CommitmentMismatch);
+    }
+    Ok(note)
 }
 
 pub fn encrypt(
@@ -114,5 +225,24 @@ mod tests {
         };
         tampered.ciphertext[0] ^= 1;
         assert!(decrypt(&receiver, &profile, 7, &commitment, &tampered).is_err());
+    }
+
+    #[test]
+    fn note_recovery_checks_the_proof_commitment_opening() {
+        let receiver = ReceiverKey::generate();
+        let profile = [0x21; 32];
+        let note = NoteOpening {
+            amount: 42,
+            secret: [0x43; 32],
+            rho: [0x65; 32],
+        };
+        let (commitment, encrypted) =
+            encrypt_note(&receiver.public_bytes(), &profile, 1, &note).unwrap();
+
+        assert_eq!(
+            decrypt_note(&receiver, &profile, 1, &commitment, &encrypted).unwrap(),
+            note
+        );
+        assert!(decrypt_note(&receiver, &[0x22; 32], 1, &commitment, &encrypted).is_err());
     }
 }
