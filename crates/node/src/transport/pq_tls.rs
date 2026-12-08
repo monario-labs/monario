@@ -687,4 +687,64 @@ mod tests {
         assert_eq!(&response, b"pong");
         server.join().unwrap();
     }
+
+    #[test]
+    fn mismatched_consensus_profile_fails_before_application_data() {
+        let server_identity = PqIdentity::generate().unwrap();
+        let client_identity = PqIdentity::generate().unwrap();
+        let fingerprint: [u8; 32] = Sha256::digest(server_identity.certificate().unwrap()).into();
+        let server_peer_id = server_identity.peer_id();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut stream = PqTlsStream::responder(
+                socket,
+                &server_identity,
+                [7; 32],
+                [9; 32],
+            )
+            .unwrap();
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT * 2;
+            let mut application_data = [0; 1];
+            loop {
+                match stream.read(&mut application_data) {
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => break,
+                    Err(error) if is_blocked(&error) => {}
+                    result => panic!("mismatched profile unexpectedly exposed the stream: {result:?}"),
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "mismatched profile authentication timed out"
+                );
+                thread::yield_now();
+            }
+        });
+
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        let mut client = PqTlsStream::initiator(
+            socket,
+            &client_identity,
+            server_peer_id,
+            fingerprint,
+            [8; 32],
+            [9; 32],
+        )
+        .unwrap();
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT * 2;
+        loop {
+            match client.write(b"x") {
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => break,
+                Err(error) if is_blocked(&error) => {}
+                result => panic!("mismatched profile unexpectedly exposed the stream: {result:?}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mismatched profile authentication timed out"
+            );
+            thread::yield_now();
+        }
+        server.join().unwrap();
+    }
 }
