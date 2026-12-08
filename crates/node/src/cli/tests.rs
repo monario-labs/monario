@@ -1130,6 +1130,35 @@ fn cli_chain_init_uses_the_manifest_selected_pq_consensus() {
     )
     .unwrap();
     assert_eq!(chain.chain().unwrap().validation_profile(), profile);
+    drop(chain);
+
+    // Route the ordinary CLI runtime through the manifest-selected verifier and
+    // strict PQ transport. A pre-set stop flag proves startup/shutdown without
+    // opening sockets or leaving a background node in the test process.
+    fs::write(
+        dir.path().join("pq-peers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "consensus_profile": hex(&profile),
+            "transport_profile": hex(&crate::transport::pq_tls::transport_profile(profile)),
+            "listen": "off",
+            "peers": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut run_command = parse(args("run", dir.path(), identity));
+    run_command.pq_config = Some("pq-peers.json".into());
+    let mut runtime_output = Vec::new();
+    execute(
+        run_command,
+        &mut Cursor::new(frame(OLD)),
+        &mut runtime_output,
+        &Arc::new(AtomicBool::new(true)),
+    )
+    .unwrap();
+    let runtime_receipt: serde_json::Value = serde_json::from_slice(&runtime_output).unwrap();
+    assert_eq!(runtime_receipt["profile"], hex(&profile));
 }
 
 #[test]

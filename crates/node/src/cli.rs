@@ -34,6 +34,7 @@ use monario_address::Network;
 use monario_chain::{
     mempool,
     storage::{DurableChain, SnapshotLimits, StorageError, TrustedCheckpoint},
+    transactions::TransactionVerifier,
 };
 use monario_v6::V6Verifier;
 use serde::Serialize;
@@ -603,7 +604,7 @@ impl Command {
             if pool.is_none() {
                 // Decode the real address against the requested network before
                 // any node is opened, store unlocked or socket activated.
-                validate_solo_address(&address, network).map_err(|_| Error::Configuration)?;
+                validate_miner_address(&address, network, command.profile)?;
             }
             command.mining = Some(Mining {
                 address,
@@ -754,6 +755,23 @@ impl Command {
     pub fn is_mine(&self) -> bool {
         self.action == Action::Mine
     }
+}
+
+fn validate_miner_address(
+    address: &str,
+    network: Network,
+    profile: [u8; 32],
+) -> Result<(), Error> {
+    let lower = address.to_ascii_lowercase();
+    if lower.starts_with("tpq1") || lower.starts_with("rpq1") || lower.starts_with("mpq1") {
+        if network == Network::Main {
+            return Err(Error::Configuration);
+        }
+        monario_address::pq::PqAddress::decode(address, network, profile)
+            .map_err(|_| Error::Configuration)?;
+        return Ok(());
+    }
+    validate_solo_address(address, network).map_err(|_| Error::Configuration)
 }
 fn text(value: Option<OsString>) -> Result<String, Error> {
     value
@@ -1105,9 +1123,9 @@ fn report(value: &impl Serialize, output: &mut impl Write) -> Result<(), Error> 
         .and_then(|_| output.flush())
         .map_err(|_| Error::Output)
 }
-fn startup_receipt(
+fn startup_receipt<V: TransactionVerifier>(
     cp: Checkpoint,
-    node: &Node,
+    node: &Node<V>,
     pin: Option<[u8; 32]>,
     scan_public_key: Option<[u8; 32]>,
     output: &mut impl Write,
@@ -1179,17 +1197,27 @@ impl StatusWriter {
         })
     }
 
-    fn maybe(&mut self, node: &Node, now_ms: u64, mining: Option<&OperatorStatus>) {
+    fn maybe<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        now_ms: u64,
+        mining: Option<&OperatorStatus>,
+    ) {
         self.maybe_with(node, now_ms, mining, None);
     }
 
-    fn force(&mut self, node: &Node, now_ms: u64, mining: Option<&OperatorStatus>) {
+    fn force<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        now_ms: u64,
+        mining: Option<&OperatorStatus>,
+    ) {
         self.force_with(node, now_ms, mining, None);
     }
 
     /// Final snapshot that preserves a terminal pool phase such as a rejected
     /// credential, so the reader sees it after the process exits.
-    fn force_pool(&mut self, node: &Node, now_ms: u64, pool: &PoolStatus) {
+    fn force_pool<V: TransactionVerifier>(&mut self, node: &Node<V>, now_ms: u64, pool: &PoolStatus) {
         let synthetic = OperatorStatus {
             refreshed: pool.assigned,
             accepted: None,
@@ -1199,9 +1227,9 @@ impl StatusWriter {
         self.force_with(node, now_ms, Some(&synthetic), Some(pool));
     }
 
-    fn maybe_with(
+    fn maybe_with<V: TransactionVerifier>(
         &mut self,
-        node: &Node,
+        node: &Node<V>,
         now_ms: u64,
         mining: Option<&OperatorStatus>,
         pool: Option<&PoolStatus>,
@@ -1214,9 +1242,9 @@ impl StatusWriter {
         }
     }
 
-    fn force_with(
+    fn force_with<V: TransactionVerifier>(
         &mut self,
-        node: &Node,
+        node: &Node<V>,
         now_ms: u64,
         mining: Option<&OperatorStatus>,
         pool: Option<&PoolStatus>,
@@ -1226,7 +1254,12 @@ impl StatusWriter {
 
     /// Pool ticks have no local accepted block; synthesize the shared worker view
     /// and attach pool-specific counters. Shares are not payouts or block receipts.
-    fn maybe_pool(&mut self, node: &Node, now_ms: u64, pool: &PoolStatus) {
+    fn maybe_pool<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        now_ms: u64,
+        pool: &PoolStatus,
+    ) {
         let synthetic = OperatorStatus {
             refreshed: pool.assigned,
             accepted: None,
@@ -1236,9 +1269,9 @@ impl StatusWriter {
         self.maybe_with(node, now_ms, Some(&synthetic), Some(pool));
     }
 
-    fn write(
+    fn write<V: TransactionVerifier>(
         &mut self,
-        node: &Node,
+        node: &Node<V>,
         now_ms: u64,
         mining: Option<&OperatorStatus>,
         pool: Option<&PoolStatus>,
@@ -1296,6 +1329,12 @@ pub fn execute(
     output: &mut impl Write,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), Error> {
+    let consensus = selected_consensus(&command)?;
+    if consensus == manifest::Consensus::PqTestnetTransparentV1
+        && matches!(command.action, Action::Run | Action::Mine)
+    {
+        return execute_pq_runtime(command, input, output, stop);
+    }
     let mining = command.mining.clone();
     if !stop.load(Ordering::Acquire)
         && mining
@@ -1625,6 +1664,362 @@ pub fn execute(
     }
     outcome
 }
+
+fn selected_consensus(command: &Command) -> Result<manifest::Consensus, Error> {
+    let consensus = if let Some(file) = command.manifest.as_deref() {
+        let _directory =
+            IdentityDirectory::open(&command.directory).map_err(|_| Error::Configuration)?;
+        let root = command
+            .directory
+            .canonicalize()
+            .map_err(|_| Error::Configuration)?;
+        manifest::parse(&bounded(&root, file, 16_384)?, command.profile)?.consensus
+    } else {
+        manifest::Consensus::V6
+    };
+    Ok(consensus)
+}
+
+#[cfg(feature = "pq-testnet")]
+fn execute_pq_runtime(
+    command: Command,
+    input: &mut impl Read,
+    output: &mut impl Write,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), Error> {
+    let (Action::Run | Action::Mine) = command.action else {
+        return Err(Error::Configuration);
+    };
+    let directory = IdentityDirectory::open(&command.directory).map_err(|_| Error::Configuration)?;
+    let root = command
+        .directory
+        .canonicalize()
+        .map_err(|_| Error::Configuration)?;
+    let file = command.manifest.as_deref().ok_or(Error::Configuration)?;
+    let manifest = manifest::parse(&bounded(&root, file, 16_384)?, command.profile)?;
+    if manifest.consensus != manifest::Consensus::PqTestnetTransparentV1
+        || command.action == Action::Mine
+            && command
+                .mining
+                .as_ref()
+                .is_none_or(|mining| mining.pool.is_some())
+        || command.scan.is_some()
+        || command.rpc.as_ref().is_some_and(|rpc| rpc.allow_remote)
+    {
+        return Err(Error::Configuration);
+    }
+    if !stop.load(Ordering::Acquire)
+        && command
+            .mining
+            .as_ref()
+            .is_some_and(|mining| mining.workers > monario_randomx::mining_worker_limit())
+    {
+        return Err(Error::MiningCapacity);
+    }
+
+    let old = password(input)?;
+    let mut extra = [0; 1];
+    if input.read(&mut extra).map_err(|_| Error::Credentials)? != 0 {
+        return Err(Error::Credentials);
+    }
+    let store = IdentityStore::open(
+        &directory,
+        "node",
+        &old,
+        command.checkpoint.ok_or(Error::Arguments)?,
+    )
+    .map_err(|_| Error::Credentials)?;
+    drop(old);
+
+    let path = root.join(&manifest.file);
+    regular(&path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => regular(Path::new(&sidecar))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::Configuration),
+        }
+    }
+    let probe = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| Error::Storage)?;
+    let app: i64 = probe
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(|_| Error::Storage)?;
+    let version: i64 = probe
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| Error::Storage)?;
+    let singleton: i64 = probe
+        .query_row("SELECT singleton FROM metadata WHERE singleton=1", [], |row| row.get(0))
+        .map_err(|_| Error::Storage)?;
+    drop(probe);
+    if app != 0x4d4f4e31 || version != 1 || singleton != 1 {
+        return Err(Error::Storage);
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Runtime)?
+        .as_secs();
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(command.profile)
+        .map_err(|_| Error::Configuration)?;
+    let mut chain = if let Some(commitment) = command.state_checkpoint {
+        DurableChain::open_with_checkpoint(
+            &path,
+            manifest.config,
+            manifest.root,
+            verifier,
+            now,
+            TrustedCheckpoint::from_commitment(commitment),
+            STATE_CHECKPOINT_LIMITS,
+        )
+    } else {
+        DurableChain::open(&path, manifest.config, manifest.root, verifier, now)
+    }
+    .map_err(|error| match error {
+        StorageError::CheckpointRequired | StorageError::Pruned => Error::Pruned,
+        _ => Error::Storage,
+    })?;
+
+    if let Some(policy) = finality_policy(&root, command.finality_pin.as_deref(), command.no_anchor)? {
+        chain
+            .set_finality(policy)
+            .map_err(|_| Error::Configuration)?;
+    }
+    if let Some(window) = manifest.history_blocks {
+        chain.enable_bounded_history(window).map_err(|error| match error {
+            StorageError::HistoryWindow | StorageError::Consensus(_) => Error::Configuration,
+            _ => Error::Storage,
+        })?;
+    }
+
+    let mut rpc = match command.rpc.as_ref() {
+        Some(config) if !stop.load(Ordering::Acquire) => {
+            let bytes = token_file(&root, &config.token_file)?;
+            let token = crate::rpc::parse_token(&bytes).map_err(|_| Error::Configuration)?;
+            Some(
+                crate::rpc::Server::bind(crate::rpc::Config {
+                    bind: config.bind,
+                    token,
+                    allow_remote: config.allow_remote,
+                })
+                .map_err(|_| Error::Configuration)?,
+            )
+        }
+        _ => None,
+    };
+    let mut status = command
+        .status_file
+        .as_deref()
+        .map(|file| StatusWriter::new(&root, file))
+        .transpose()?;
+    let mut stop_control = command
+        .stop_file
+        .as_deref()
+        .map(|file| StopControl::new(&root, file))
+        .transpose()?;
+
+    let created_checkpoint = if command.write_checkpoint && !stop.load(Ordering::Acquire) {
+        let pin = chain
+            .create_state_checkpoint(STATE_CHECKPOINT_LIMITS)
+            .map_err(|_| Error::Storage)?;
+        chain.checkpoint().map_err(|_| Error::Storage)?;
+        Some(pin.commitment())
+    } else {
+        None
+    };
+    if let Some(checkpoint) = created_checkpoint {
+        let state = chain.chain().map_err(|_| Error::Storage)?;
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "chain_checkpoint": hex(&checkpoint),
+            "validated_tip": hex(&state.tip()),
+            "height": state.height().to_string(),
+        }))
+        .map_err(|_| Error::Storage)?;
+        let path = root.join(SCAN_CHECKPOINT_FILE);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(Error::Configuration);
+        }
+        fs::write(&path, bytes).map_err(|_| Error::Storage)?;
+    }
+
+    let mut node = Node::new(
+        chain,
+        Limits {
+            peers: 32,
+            receive_bytes: 16 * 1024 * 1024,
+            send_bytes: 16 * 1024 * 1024,
+            messages_per_window: 128,
+            bytes_per_window: 8 * 1024 * 1024,
+            tx_checks_per_window: 16,
+        },
+        mempool::Limits {
+            transactions: 1024,
+            bytes: 8 * 1024 * 1024,
+            inputs: 131072,
+            minimum_fee: monario_monetary::Amount::ZERO,
+        },
+    )
+    .map_err(|_| Error::Configuration)?;
+    if let Some(name) = command.inbox.as_deref() {
+        let checkpoint = store.checkpoint().map_err(|_| Error::Storage)?;
+        node.attach_submission_inbox(crate::submission::Inbox::open(
+            &root,
+            name,
+            checkpoint.profile,
+            checkpoint.public_key,
+        )
+        .map_err(|_| Error::Storage)?)
+        .map_err(|_| Error::Storage)?;
+    }
+
+    let checkpoint = store.checkpoint().map_err(|_| Error::Storage)?;
+
+    // Mining without --enable-network is intentionally local-only. It still
+    // validates and mines against the selected PQ chain, but opens no peer socket.
+    let driver = if command.network {
+        let pq_file = command.pq_config.as_deref().ok_or(Error::Configuration)?;
+        let pq_bytes = bounded(&root, pq_file, 6_144)?;
+        let pq_config = crate::transport::PqTcpConfig::parse(&pq_bytes, command.profile)
+            .map_err(|_| Error::Configuration)?;
+        Some(
+            store
+                .into_pq_driver(pq_config)
+                .map_err(|_| Error::Storage)?,
+        )
+    } else {
+        None
+    };
+    startup_receipt(checkpoint, &node, command.state_checkpoint, None, output)?;
+    if !stop.load(Ordering::Acquire) {
+        install_signals(stop)?;
+    }
+    let result = if command.action == Action::Run {
+        if let Some(writer) = status.as_mut() {
+            writer.force(&node, 0, None);
+        }
+        driver
+            .as_ref()
+            .ok_or(Error::Configuration)?
+            .run_with(&mut node, stop, |node, clock| {
+            if let Some(control) = stop_control.as_mut() {
+                control.check(stop, clock.monotonic_ms);
+            }
+            if let Some(server) = rpc.as_mut() {
+                server
+                    .poll(node, clock.monotonic_ms)
+                    .map_err(|_| crate::Error::Io)?;
+            }
+            if let Some(writer) = status.as_mut() {
+                writer.maybe(node, clock.monotonic_ms, None);
+            }
+            Ok(())
+            })
+            .map_err(|_| Error::Runtime)
+    } else {
+        let mining = command.mining.as_ref().ok_or(Error::Configuration)?;
+        let receiver = monario_address::pq::PqAddress::decode(
+            &mining.address,
+            mining.network,
+            command.profile,
+        )
+        .map_err(|_| Error::Configuration)?;
+        if mining.network == Network::Main {
+            return Err(Error::Configuration);
+        }
+        let key_commitment = receiver.key_commitment();
+        let config = OperatorConfig {
+            network: mining.network,
+            workers: mining.workers,
+            poll_ms: 1_000,
+            timestamp_seconds: 60,
+            mode: mining.mode,
+        };
+        let mut operator = Operator::new_with_coinbase(config, 53, move |plan| {
+            monario_pq_consensus::transaction_auth::encode_coinbase(
+                plan.height,
+                plan.miner_maximum.atoms(),
+                key_commitment,
+            )
+            .map_err(|_| monario_chain::Error::Coinbase)
+        })
+        .map_err(|_| Error::Mining)?;
+        if let Some(writer) = status.as_mut() {
+            writer.force(&node, 0, None);
+        }
+        let result = if command.network {
+            driver
+                .as_ref()
+                .ok_or(Error::Configuration)?
+                .run_with(&mut node, stop, |node, clock| {
+                if let Some(control) = stop_control.as_mut() {
+                    control.check(stop, clock.monotonic_ms);
+                }
+                if let Some(server) = rpc.as_mut() {
+                    server
+                        .poll(node, clock.monotonic_ms)
+                        .map_err(|_| crate::Error::Io)?;
+                }
+                let tick = operator
+                    .tick(node, clock)
+                    .map_err(|_| crate::Error::Mining)?;
+                if let Some(writer) = status.as_mut() {
+                    writer.maybe(node, clock.monotonic_ms, Some(&tick));
+                }
+                Ok(())
+                })
+                .map_err(|error| {
+                    if error == crate::Error::Mining {
+                        Error::Mining
+                    } else {
+                        Error::Runtime
+                    }
+                })
+        } else {
+            operator
+                .run_with(&mut node, stop, |node, clock, tick| {
+                    if let Some(control) = stop_control.as_mut() {
+                        control.check(stop, clock.monotonic_ms);
+                    }
+                    if let Some(server) = rpc.as_mut() {
+                        server.poll(node, clock.monotonic_ms).map_err(|_| {
+                            crate::mining::operator::Error::Node(crate::Error::Io)
+                        })?;
+                    }
+                    if let Some(writer) = status.as_mut() {
+                        writer.maybe(node, clock.monotonic_ms, Some(&tick));
+                    }
+                    Ok(())
+                })
+                .map_err(|_| Error::Mining)
+        };
+        operator.shutdown();
+        result
+    };
+    let shutdown = node.shutdown().map_err(|_| Error::Runtime);
+    if let Some(writer) = status.as_mut() {
+        writer.force(&node, 0, None);
+    }
+    result.and(shutdown)
+}
+
+#[cfg(not(feature = "pq-testnet"))]
+fn execute_pq_runtime(
+    _command: Command,
+    _input: &mut impl Read,
+    _output: &mut impl Write,
+    _stop: &Arc<AtomicBool>,
+) -> Result<(), Error> {
+    Err(Error::Configuration)
+}
+
 /// Explicitly activated pool server. Binds one authenticated listener inside the
 /// caller's existing node loop, opens the durable share ledger and never mines.
 /// Before the listener is polled, unresolved block-candidate reservations are
@@ -1766,7 +2161,7 @@ fn execute_with_pool(
             )
             .replace(
                 "Run also requires: --enable-network;",
-                "Run also requires: --enable-network; optional --pq-config NAME.json selects the strict PQ-only testnet transport (build with --features pq-testnet). PQ config is versioned and bound to the consensus profile; obtain the peer_id and certificate_fingerprint from identity-info on each node and exchange them out of band. No Noise fallback occurs. The transport upgrade does not change consensus or wallet cryptography.",
+                "Run also requires: --enable-network; optional --pq-config NAME.json selects the strict PQ-only testnet transport (build with --features pq-testnet). PQ config is versioned and bound to the consensus profile; obtain the peer_id and certificate_fingerprint from identity-info on each node and exchange them out of band. No Noise fallback occurs. The separate pq-testnet-transparent-v1 manifest consensus is experimental; shielded transactions, the wallet scanner and proof of work are not post-quantum.",
             )
             .replace(
                 "Existing identity: --public-key HEX --revision N",

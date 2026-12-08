@@ -92,7 +92,25 @@ an adopted protocol: its own site says no design has been selected and Kishu is
 unimplemented. Its Ragu analysis also calls out open zero-knowledge/security
 obligations. Do not describe that work as a ready-to-deploy shielded pool.
 
-An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node crate also has a non-default `pq-testnet` feature that stores an independently generated ML-DSA-65 peer identity inside the existing encrypted identity envelope. It supports upgrading a legacy identity store and preserves the PQ key through configuration changes and password rotation. With explicit `--pq-config`, an opt-in PQ-only TLS transport path wraps the existing application P2P protocol and rejects fallback to Noise. This is an experimental testnet-only transport path; the default binary/path still uses Noise. Neither path changes transaction authorization, wallet keys, shielded proofs, or consensus. It is not a chain-wide PQ upgrade. The transport experiment tests
+An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
+crate also has a non-default `pq-testnet` feature that stores an independently
+generated ML-DSA-65 peer identity inside the existing encrypted identity
+envelope. It supports upgrading a legacy identity store and preserves the PQ
+key through configuration changes and password rotation. With explicit
+`--pq-config`, an opt-in PQ-only TLS transport path wraps the existing
+application P2P protocol and rejects fallback to Noise. This transport remains
+optional; the default V6 path still uses Noise.
+
+A separate manifest value, `pq-testnet-transparent-v1`, selects an experimental
+testnet consensus verifier for transparent transaction authorization and
+coinbase encoding. The node CLI now routes `run` and solo `mine` through that
+verifier, and the PQ test suite covers local mining, transaction validation,
+separate-process sync, and PQ-only peer transport. This is a prototype profile,
+not a chain-wide PQ upgrade: shielded transaction proofs and wallet scanning
+are not integrated, proof of work and hashing remain classical, and this must
+not be used for funds or mainnet. The PQ runtime rejects the classical scan
+endpoint and off-host RPC listener. The default V6 profile and binary remain
+unchanged. The tools prototype remains isolated from production code. It tests
 all three FIPS 204 parameter sets' key/signature sizes and signature round
 trips, plus ML-DSA-65 rejection of changed messages, wrong keys, and a mutated
 signature. It also tests ML-KEM-768 shared-secret agreement, encoded key and
@@ -107,9 +125,9 @@ pin, and a classical-only client connecting to a hybrid-only server. The
 callable blocking TCP transport API in `tools/pq-prototype/src/transport.rs`
 also has loopback tests of its versioned peer-ID/key exchange, mutual
 exporter-bound ML-DSA proofs, profile/pin rejection, and application-stream
-gating. This remains an isolated thread-level prototype with generated keys
-and certificates, not a two-process node test or a migration of Monario's
-Noise wire protocol. Both
+gating. This remains an isolated thread-level transport experiment with
+generated keys and certificates, separate from the PQ node runtime and not a
+migration of Monario's Noise wire protocol. Both
 RustCrypto `ml-dsa` 0.1.2 and `ml-kem` 0.3.4 document that they have not been
 independently audited. The FIPS 205 `fips205` 0.5.0 crate was added strictly as
 a comparative experiment; its documentation describes source-level constant-

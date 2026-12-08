@@ -1,10 +1,12 @@
 # PQ Testnet Operator Runbook
 
-This runbook describes the opt-in `pq-testnet` peer transport prototype. It is
-not a consensus, transaction-signature, mining proof, or wallet-shielding
-upgrade. The normal consensus profile and mining algorithm remain unchanged.
-The CLI accepts the transport only for the currently shipped testnet-v2
-consensus profile; all other profiles fail closed.
+This runbook covers two separate, opt-in testnet prototypes: a PQ-only peer
+transport selected with `--pq-config`, and the experimental
+`pq-testnet-transparent-v1` consensus selected by a chain manifest. The latter
+uses post-quantum authorization for transparent transactions and PQ coinbase
+encoding. It does not provide shielded transactions, a PQ wallet scanner, a
+post-quantum proof of work, or mainnet-ready consensus. Do not use it for funds.
+The normal V6 profile remains separate and unchanged.
 
 ## Build and provision
 
@@ -56,12 +58,19 @@ wrong profile pins, oversized files, and zero pins.
 
 ## Start
 
-Use the normal `run` or `mine` command, adding `--pq-config pq-peers.json` and
-the existing `--enable-network` / mining flags. The PQ transport is strict and
-does not fall back to Noise. Both the binary and every connecting peer must use
-the same build feature, profile, transport version, and out-of-band pins.
-Network access may require the operating system firewall to allow the selected
-listen port.
+Build with `--features pq-testnet`, initialize the chain from a manifest that
+explicitly selects `pq-testnet-transparent-v1`, then use the normal `run` or
+`mine` command. `run` requires `--pq-config pq-peers.json`; networked mining
+uses it with `--enable-network`. Local-only solo mining does not open a peer
+transport. The PQ transport is strict and does not fall back to Noise. Both the
+binary and every connecting peer must use the same consensus profile, transport
+version, and out-of-band pins. Network access may require the operating system
+firewall to allow the selected listen port.
+
+The PQ runtime currently rejects the classical wallet scan endpoint and
+off-host RPC listener. Loopback RPC remains available. Wallet scanning and
+shielded transaction construction are not integrated with this experimental
+consensus yet.
 
 Before any public testnet rollout, operators must test separate node processes
 with the intended firewall/NAT topology, confirm peer authentication and
