@@ -208,16 +208,17 @@ and submits it through the node's generic mining path. The prototype also
 submits a mined block to two independent persistent chain databases. The node
 solo mining operator now accepts verifier-specific coinbase construction; a
 PQ-feature test confirms it builds an ML-DSA-locked work packet under the PQ
-verifier. This makes the operator reusable for the prototype but does not wire
-the production CLI or release binary to that consensus profile. The node
-now has an integration test that launches two separate OS processes with
+verifier. The opt-in `pq-testnet` node CLI selects this verifier for `run` and
+solo `mine` when the chain manifest names `pq-testnet-transparent-v1`; the
+default V6 profile remains unchanged. The node also has an integration test
+that launches two separate OS processes with
 independent encrypted peer identities and persistent chains. One mines a PQ
 coinbase block and the second receives, validates, and persists it over the
 pinned PQ-only transport; both report the shared tip and stop cleanly. This is
-a test harness, not a production CLI mode. The node CLI does not yet select
-this verifier for `run` or `mine`, and the production wallet scanner has no
-support for these transaction or coinbase encodings. These wire formats and
-derivation rules remain research code, not a production consensus choice.
+a test harness, not a production deployment qualification. The production
+wallet scanner has no support for these transaction or coinbase encodings, so
+the profile is not suitable for user funds. These wire formats and derivation
+rules remain experimental and are not a final production consensus choice.
 
 Verification on 8 December 2026: the isolated prototype suite passed (16/16
 regular tests; one release-only test remains ignored). Its release-only
