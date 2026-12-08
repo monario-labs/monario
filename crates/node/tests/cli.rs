@@ -175,6 +175,104 @@ fn create_pq_node(
 }
 
 #[cfg(feature = "pq-testnet")]
+fn pq_runtime_manifest() -> Vec<u8> {
+    let mut document: serde_json::Value =
+        serde_json::from_str(&monario_node::cli::manifest::template().unwrap()).unwrap();
+    document["consensus"] = serde_json::json!("pq-testnet-transparent-v1");
+    document["chain_file"] = serde_json::json!("chain.sqlite");
+    document["chain_id"] = serde_json::json!("02".repeat(32));
+    document["root_id"] = serde_json::json!("03".repeat(32));
+    document["root_commitment"] = serde_json::json!("04".repeat(32));
+    document["root_timestamp"] = serde_json::json!(1_000);
+    document["initial_bits"] = serde_json::json!(0x2003_ffffu32);
+    document["pow_limit_bits"] = serde_json::json!(0x2003_ffffu32);
+    serde_json::to_vec(&document).unwrap()
+}
+
+#[cfg(feature = "pq-testnet")]
+fn create_pq_runtime_node(root: &Path, manifest_bytes: &[u8]) -> (Checkpoint, [u8; 32], [u8; 32]) {
+    let (profile, manifest) = monario_node::cli::manifest::profile(manifest_bytes).unwrap();
+    std::fs::write(root.join("node.json"), manifest_bytes).unwrap();
+    let directory = IdentityDirectory::open(root).unwrap();
+    let password = Password::from_bytes(SECRET).unwrap();
+    let identity =
+        IdentityStore::create(&directory, "node", &password, TrustedPeers::empty(profile)).unwrap();
+    let checkpoint = identity.checkpoint().unwrap();
+    let pq_identity = identity.pq_identity().unwrap();
+    let peer_id = pq_identity.peer_id();
+    let fingerprint = pq_tls::certificate_fingerprint(pq_identity).unwrap();
+    drop(identity);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let chain_profile =
+        monario_node::cli::manifest::initialize(&root.join(&manifest.file), &manifest, now)
+            .unwrap();
+    assert_eq!(chain_profile, profile);
+    (checkpoint, peer_id, fingerprint)
+}
+
+#[cfg(feature = "pq-testnet")]
+fn spawn_pq_runtime_process(
+    action: &str,
+    root: &Path,
+    checkpoint: Checkpoint,
+    mining_address: Option<&str>,
+) -> NodeProcess {
+    let profile = encode_hex(&checkpoint.profile);
+    let public_key = encode_hex(&checkpoint.public_key);
+    let revision = checkpoint.revision.to_string();
+    let mut args: Vec<std::ffi::OsString> = vec![
+        action.into(),
+        "--directory".into(),
+        root.as_os_str().to_owned(),
+        "--profile".into(),
+        profile.into(),
+        "--password-stdin".into(),
+        "--public-key".into(),
+        public_key.into(),
+        "--revision".into(),
+        revision.into(),
+        "--manifest".into(),
+        "node.json".into(),
+        "--enable-network".into(),
+        "--pq-config".into(),
+        "pq-peers.json".into(),
+        "--status-file".into(),
+        "status.json".into(),
+        "--stop-file".into(),
+        "stop.stop".into(),
+    ];
+    if let Some(address) = mining_address {
+        args.extend([
+            "--enable-mining".into(),
+            "--miner-address".into(),
+            address.into(),
+            "--miner-workers".into(),
+            "1".into(),
+            "--miner-network".into(),
+            "test".into(),
+        ]);
+    }
+    let mut child = Command::new(binary())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(root.join("stderr.log")).unwrap(),
+        ))
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(&(SECRET.len() as u16).to_le_bytes()).unwrap();
+    input.write_all(SECRET).unwrap();
+    drop(input);
+    NodeProcess(child)
+}
+
+#[cfg(feature = "pq-testnet")]
 fn hex_bytes(value: &str) -> [u8; 32] {
     let mut result = [0; 32];
     for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
@@ -353,6 +451,115 @@ fn separate_pq_node_processes_connect_and_mining_stays_active() {
                 break;
             }
             assert!(Instant::now() < deadline, "PQ node did not stop cleanly");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn executable_pq_consensus_processes_sync_a_mined_block_over_pq_transport() {
+    let manifest_bytes = pq_runtime_manifest();
+    let left_dir = private_tempdir();
+    let right_dir = private_tempdir();
+    let (left_checkpoint, left_peer, left_fingerprint) =
+        create_pq_runtime_node(left_dir.path(), &manifest_bytes);
+    let (right_checkpoint, _right_peer, _right_fingerprint) =
+        create_pq_runtime_node(right_dir.path(), &manifest_bytes);
+    let profile = left_checkpoint.profile;
+    assert_eq!(right_checkpoint.profile, profile);
+
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = reservation.local_addr().unwrap();
+    drop(reservation);
+    std::fs::write(
+        left_dir.path().join("pq-peers.json"),
+        PqTcpConfig {
+            consensus_profile: profile,
+            listen: Some(listen),
+            connect: Vec::new(),
+        }
+        .document()
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        right_dir.path().join("pq-peers.json"),
+        PqTcpConfig {
+            consensus_profile: profile,
+            listen: None,
+            connect: vec![PqPeerTarget {
+                address: listen,
+                peer_id: left_peer,
+                certificate_fingerprint: left_fingerprint,
+            }],
+        }
+        .document()
+        .unwrap(),
+    )
+    .unwrap();
+
+    let payout =
+        monario_address::pq::PqAddress::new(monario_address::Network::Test, profile, [0x95; 32])
+            .unwrap()
+            .encode();
+    let mut left = spawn_pq_runtime_process("run", left_dir.path(), left_checkpoint, None);
+    let mut right =
+        spawn_pq_runtime_process("mine", right_dir.path(), right_checkpoint, Some(&payout));
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let (left_status, right_status) = loop {
+        for (process, action, root) in [
+            (&mut left, "run", left_dir.path()),
+            (&mut right, "mine", right_dir.path()),
+        ] {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                let stderr = std::fs::read_to_string(root.join("stderr.log")).unwrap();
+                panic!("PQ executable {action} exited early ({status}): {stderr}");
+            }
+        }
+        let read_status = |root: &Path| {
+            std::fs::read(root.join("status.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        };
+        let left_status = read_status(left_dir.path());
+        let right_status = read_status(right_dir.path());
+        if let (Some(left_status), Some(right_status)) = (&left_status, &right_status)
+            && left_status["height"].as_str() == Some("1")
+            && right_status["height"].as_str() == Some("1")
+            && left_status["peers"].as_u64() == Some(1)
+            && right_status["peers"].as_u64() == Some(1)
+        {
+            break (left_status.clone(), right_status.clone());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PQ executable nodes did not converge: left={left_status:?}, right={right_status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(left_status["profile"], encode_hex(&profile));
+    assert_eq!(right_status["profile"], encode_hex(&profile));
+    assert_eq!(left_status["tip"], right_status["tip"]);
+    assert_eq!(right_status["mining"]["workers"].as_u64(), Some(1));
+
+    std::fs::write(left_dir.path().join("stop.stop"), b"stop").unwrap();
+    std::fs::write(right_dir.path().join("stop.stop"), b"stop").unwrap();
+    for process in [&mut left, &mut right] {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "PQ executable failed to stop cleanly: {status}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PQ executable did not stop cleanly"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }

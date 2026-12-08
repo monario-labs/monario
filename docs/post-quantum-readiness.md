@@ -249,9 +249,15 @@ optional; the default V6 path still uses Noise.
 
 A separate manifest value, `pq-testnet-transparent-v1`, selects an experimental
 testnet consensus verifier for transparent transaction authorization and
-coinbase encoding. The node CLI now routes `run` and solo `mine` through that
-verifier, and the PQ test suite covers local mining, transaction validation,
-separate-process sync, and PQ-only peer transport. This is a prototype profile,
+coinbase encoding. The node CLI routes `run` and solo `mine` through that
+verifier. The PQ test suite covers local mining, transaction validation,
+separate-process sync, and PQ-only peer transport. The executable CLI now also
+has a separate-process integration test that runs one node and one miner with a
+PQ consensus manifest and pinned PQ transport, verifies that both report the
+same mined height-one tip, and checks clean shutdown. PQ transport configuration
+is bound to the explicitly selected nonzero manifest profile rather than a
+single unrelated hard-coded profile; wrong profile pins still fail closed.
+This is a prototype profile,
 not a chain-wide PQ upgrade: shielded transaction proofs and wallet scanning
 are not integrated, proof of work and hashing remain classical, and this must
 not be used for funds or mainnet. The PQ runtime rejects the classical scan

@@ -56,13 +56,6 @@ use zeroize::Zeroizing;
 /// Public commitment written by `--write-checkpoint` for local wallet scans.
 pub const SCAN_CHECKPOINT_FILE: &str = "wallet-scan-checkpoint.json";
 
-/// The opt-in PQ transport is restricted to the currently shipped testnet
-/// consensus profile. A future PQ consensus profile must be added deliberately.
-const PQ_TESTNET_CONSENSUS_PROFILE: [u8; 32] = [
-    0xb9, 0x8e, 0x1a, 0x56, 0x97, 0x80, 0xfb, 0x47, 0xa7, 0xac, 0x68, 0xe2, 0x84, 0x52, 0x5d, 0xa4,
-    0x9e, 0x13, 0x26, 0x72, 0x24, 0xee, 0xc5, 0x02, 0x9b, 0x90, 0xa9, 0x97, 0x0d, 0x98, 0x9d, 0x18,
-];
-
 /// Local startup/cache limits, never consensus parameters.
 pub const STATE_CHECKPOINT_LIMITS: SnapshotLimits = SnapshotLimits {
     max_entries: 1_000_000,
@@ -415,7 +408,7 @@ impl Command {
             if !file.ends_with(".json") {
                 return Err(Error::Arguments);
             }
-            if command.profile != PQ_TESTNET_CONSENSUS_PROFILE {
+            if command.profile == [0; 32] {
                 return Err(Error::Configuration);
             }
             command.pq_config = Some(file);

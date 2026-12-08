@@ -165,7 +165,7 @@ fn arguments_fail_closed_without_secret_echo_or_implicit_network() {
     }
     let mut pq_run = args("run", dir.path(), cp);
     pq_run.extend(["--pq-config".into(), "pq-peers.json".into()]);
-    assert!(Command::parse(pq_run.into_iter().map(OsString::from)).is_err());
+    assert!(Command::parse(pq_run.into_iter().map(OsString::from)).is_ok());
     let testnet_checkpoint = Checkpoint {
         profile: hash("b98e1a569780fb47a7ac68e284525da49e13267224eec5029b90a9970d989d18")
             .unwrap(),
@@ -174,6 +174,13 @@ fn arguments_fail_closed_without_secret_echo_or_implicit_network() {
     let mut testnet_pq_run = args("run", dir.path(), testnet_checkpoint);
     testnet_pq_run.extend(["--pq-config".into(), "pq-peers.json".into()]);
     assert!(Command::parse(testnet_pq_run.into_iter().map(OsString::from)).is_ok());
+    let zero_profile = Checkpoint {
+        profile: [0; 32],
+        ..cp
+    };
+    let mut zero_profile_pq_run = args("run", dir.path(), zero_profile);
+    zero_profile_pq_run.extend(["--pq-config".into(), "pq-peers.json".into()]);
+    assert!(Command::parse(zero_profile_pq_run.into_iter().map(OsString::from)).is_err());
     let mut run = args("run", dir.path(), cp);
     run.pop();
     assert!(Command::parse(run.into_iter().map(OsString::from)).is_err());
