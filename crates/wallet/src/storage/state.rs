@@ -2,6 +2,7 @@ use super::*;
 pub(super) const MAX_ACCOUNTS: usize = 128;
 pub(super) const T_END: u64 = 1 << 31;
 pub(super) const P_END: u128 = 1 << 88;
+const PQ_PROGRESS: &[u8; 8] = b"MNRPQI1\0";
 pub(super) struct State {
     pub seed: Seed,
     pub accounts: BTreeMap<u32, AccountProgress>,
@@ -18,6 +19,8 @@ pub(super) fn valid(accounts: &BTreeMap<u32, AccountProgress>) -> Result<(), Sto
             || p.transparent_internal > T_END
             || p.private_external > P_END
             || p.private_internal > P_END
+            || p.pq_external > T_END
+            || p.pq_internal > T_END
         {
             return Err(StorageError::Invalid);
         }
@@ -51,6 +54,13 @@ pub(super) fn encode_pending(
         b.extend(p.private_internal.to_le_bytes());
     }
     pending::encode(pending, &mut b)?;
+    b.extend_from_slice(PQ_PROGRESS);
+    b.extend((accounts.len() as u16).to_le_bytes());
+    for (id, progress) in accounts {
+        b.extend(id.to_le_bytes());
+        b.extend(progress.pq_external.to_le_bytes());
+        b.extend(progress.pq_internal.to_le_bytes());
+    }
     if b.len() > crypto::PLAIN_LEN {
         return Err(StorageError::Capacity);
     }
@@ -100,6 +110,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<State, StorageError> {
                 private_internal: u128::from_le_bytes(
                     b[36..52].try_into().map_err(|_| StorageError::Invalid)?,
                 ),
+                ..AccountProgress::default()
             },
         );
     }
@@ -108,6 +119,43 @@ pub(super) fn decode(bytes: &[u8]) -> Result<State, StorageError> {
     } else {
         BTreeMap::new()
     };
+    if bytes[offset..].iter().any(|byte| *byte != 0) {
+        if bytes.get(offset..offset + PQ_PROGRESS.len()) != Some(PQ_PROGRESS.as_slice()) {
+            return Err(StorageError::Invalid);
+        }
+        offset += PQ_PROGRESS.len();
+        let count = u16::from_le_bytes(
+            bytes
+                .get(offset..offset + 2)
+                .ok_or(StorageError::Invalid)?
+                .try_into()
+                .map_err(|_| StorageError::Invalid)?,
+        ) as usize;
+        offset += 2;
+        if count != accounts.len() {
+            return Err(StorageError::Invalid);
+        }
+        for expected_id in accounts.keys().copied().collect::<Vec<_>>() {
+            let end = offset.checked_add(20).ok_or(StorageError::Invalid)?;
+            let record = bytes.get(offset..end).ok_or(StorageError::Invalid)?;
+            offset = end;
+            let id = u32::from_le_bytes(record[..4].try_into().map_err(|_| StorageError::Invalid)?);
+            if id != expected_id {
+                return Err(StorageError::Invalid);
+            }
+            let progress = accounts.get_mut(&id).ok_or(StorageError::Invalid)?;
+            progress.pq_external = u64::from_le_bytes(
+                record[4..12]
+                    .try_into()
+                    .map_err(|_| StorageError::Invalid)?,
+            );
+            progress.pq_internal = u64::from_le_bytes(
+                record[12..20]
+                    .try_into()
+                    .map_err(|_| StorageError::Invalid)?,
+            );
+        }
+    }
     if bytes[offset..].iter().any(|b| *b != 0) {
         return Err(StorageError::Invalid);
     }

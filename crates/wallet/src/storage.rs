@@ -56,6 +56,10 @@ pub struct AccountProgress {
     pub private_external: u128,
     /// Next private internal index, at most 2^88.
     pub private_internal: u128,
+    /// Next testnet-only PQ external index, at most 2^31.
+    pub pq_external: u64,
+    /// Next testnet-only PQ internal index, at most 2^31.
+    pub pq_internal: u64,
 }
 /// Explicit address family; private issuance never falls back to transparent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +75,16 @@ pub struct IssuedAddress {
     pub address: Address,
     /// Exact reserved index.
     pub index: u128,
+    /// Fresh public rollback receipt to save independently.
+    pub checkpoint: WalletCheckpoint,
+}
+/// Testnet-only PQ address committed before it is returned to the caller.
+#[cfg(feature = "pq-testnet")]
+pub struct IssuedPqAddress {
+    /// Profile- and network-bound experimental PQ receiver.
+    pub address: monario_address::pq::PqAddress,
+    /// Exact durably reserved index.
+    pub index: u32,
     /// Fresh public rollback receipt to save independently.
     pub checkpoint: WalletCheckpoint,
 }
@@ -262,6 +276,61 @@ impl WalletStore {
     ) -> Result<IssuedAddress, StorageError> {
         self.issue(account, scope, kind, |_| {})
     }
+    /// Reserve an ML-DSA-65 testnet receiver index and persist it before returning.
+    /// Mainnet is rejected and each profile has a separate address namespace.
+    #[cfg(feature = "pq-testnet")]
+    pub fn next_pq_address(
+        &mut self,
+        account: u32,
+        scope: Scope,
+        profile: [u8; 32],
+    ) -> Result<IssuedPqAddress, StorageError> {
+        self.ready()?;
+        if self.state.recovery {
+            return Err(StorageError::RecoveryRequired);
+        }
+        if account >= 1 << 31 || profile == [0; 32] {
+            return Err(StorageError::Invalid);
+        }
+        let network = self.header.checkpoint.network;
+        if network == Network::Main {
+            return Err(StorageError::Invalid);
+        }
+        let mut accounts = self.state.accounts.clone();
+        if !accounts.contains_key(&account) && accounts.len() >= state::MAX_ACCOUNTS {
+            return Err(StorageError::Capacity);
+        }
+        let progress = accounts.entry(account).or_default();
+        let counter = match scope {
+            Scope::External => &mut progress.pq_external,
+            Scope::Internal => &mut progress.pq_internal,
+        };
+        if *counter >= state::T_END {
+            return Err(StorageError::Exhausted);
+        }
+        let index = u32::try_from(*counter).map_err(|_| StorageError::Exhausted)?;
+        let address = self
+            .state
+            .seed
+            .pq_testnet_key(network, profile, account, index)
+            .map_err(|_| StorageError::Derivation)?
+            .address();
+        *counter += 1;
+        let mut header = self.header;
+        header.checkpoint.revision = header
+            .checkpoint
+            .revision
+            .checked_add(1)
+            .ok_or(StorageError::Capacity)?;
+        self.persist(&accounts, false, header, None, |_| {})?;
+        self.state.accounts = accounts;
+        self.header = header;
+        Ok(IssuedPqAddress {
+            address,
+            index,
+            checkpoint: header.checkpoint,
+        })
+    }
     fn issue(
         &mut self,
         account: u32,
@@ -451,6 +520,8 @@ impl WalletStore {
                 || p.transparent_internal < old.transparent_internal
                 || p.private_external < old.private_external
                 || p.private_internal < old.private_internal
+                || p.pq_external < old.pq_external
+                || p.pq_internal < old.pq_internal
             {
                 return Err(StorageError::Invalid);
             }

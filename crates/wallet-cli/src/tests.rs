@@ -55,10 +55,37 @@ fn args(action: &str, root: &Path, checkpoint: WalletCheckpoint) -> Vec<String> 
     if action == "address" {
         values.extend(["--type".into(), "private".into()]);
     }
+    if action == "pq-address" {
+        values.extend(["--profile".into(), "51".repeat(32)]);
+    }
     if matches!(action, "backup" | "recover") {
         values.extend(["--backup-name".into(), "snapshot".into()]);
     }
     values
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_address_cli_reserves_profile_bound_index_and_reopens() {
+    let (root, initial) = fixture();
+    let first = run("pq-address", root.path(), initial, &[OLD]).unwrap();
+    assert_eq!(first["index"], 0);
+    assert_eq!(first["address_type"], "pq-transparent-testnet");
+    let second = run("pq-address", root.path(), checkpoint(&first), &[OLD]).unwrap();
+    assert_eq!(second["index"], 1);
+    let directory = WalletDirectory::open(root.path()).unwrap();
+    let store = WalletStore::open(
+        &directory,
+        "wallet",
+        &password(OLD).unwrap(),
+        checkpoint(&second),
+    )
+    .unwrap();
+    assert_eq!(store.account_progress().unwrap()[&0].pq_external, 2);
+    assert_eq!(
+        store.account_progress().unwrap()[&0].transparent_external,
+        0
+    );
 }
 fn parse(args: Vec<String>) -> Command {
     Command::parse(args.into_iter().map(OsString::from)).unwrap()

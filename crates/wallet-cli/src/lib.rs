@@ -37,6 +37,7 @@ enum Action {
     Create,
     Info,
     Address,
+    PqAddress,
     Addresses,
     ServiceKey,
     ServiceStatus,
@@ -71,6 +72,7 @@ pub struct Command {
     backup: Option<String>,
     backup_directory: Option<PathBuf>,
     kind: Option<AddressKind>,
+    profile: Option<[u8; 32]>,
     account: u32,
     scan: Option<balance::Options>,
     discovery: Option<Discovery>,
@@ -158,6 +160,7 @@ impl Command {
             Some("create") => Action::Create,
             Some("info") => Action::Info,
             Some("address") => Action::Address,
+            Some("pq-address") => Action::PqAddress,
             Some("addresses") => Action::Addresses,
             Some("service-key") => Action::ServiceKey,
             Some("service-status") => Action::ServiceStatus,
@@ -263,6 +266,7 @@ impl Command {
             backup: None,
             backup_directory: None,
             kind: None,
+            profile: None,
             account: 0,
             scan: None,
             discovery: None,
@@ -326,9 +330,13 @@ impl Command {
                 _ => return Err(Error::Arguments),
             });
         }
+        if action == Action::PqAddress {
+            command.profile = Some(balance::hash(&text(options.remove("--profile"))?)?);
+        }
         if matches!(
             action,
             Action::Address
+                | Action::PqAddress
                 | Action::Addresses
                 | Action::ServiceKey
                 | Action::ServiceAuthorize
@@ -676,13 +684,30 @@ struct AddressOutput {
     address_type: &'static str,
     address: String,
 }
+#[derive(Serialize)]
+#[cfg(feature = "pq-testnet")]
+struct PqAddressOutput {
+    checkpoint: Receipt,
+    account: u32,
+    index: u32,
+    address_type: &'static str,
+    address: String,
+}
 pub fn execute(
     command: Command,
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<(), Error> {
     if command.action == Action::Help {
-        return output.write_all(HELP.as_bytes()).map_err(|_| Error::Output);
+        output
+            .write_all(HELP.as_bytes())
+            .and_then(|_| {
+                output.write_all(
+                    b"PQ testnet builds: pq-address --profile HEX [--account N; default 0] reserves an experimental ML-DSA-65 receiver. Standard wallet scanning and spending are not integrated yet.\n",
+                )
+            })
+            .map_err(|_| Error::Output)?;
+        return Ok(());
     }
     if command.action == Action::Version {
         return writeln!(output, "Monario wallet {}", env!("CARGO_PKG_VERSION"))
@@ -985,6 +1010,27 @@ pub fn execute(
     }
     if command.action == Action::Addresses {
         return report(&addresses::execute(&store, command.account)?, output);
+    }
+    if command.action == Action::PqAddress {
+        #[cfg(feature = "pq-testnet")]
+        {
+            let profile = command.profile.ok_or(Error::Arguments)?;
+            let issued = store
+                .next_pq_address(command.account, Scope::External, profile)
+                .map_err(storage)?;
+            return report(
+                &PqAddressOutput {
+                    checkpoint: receipt(issued.checkpoint, false),
+                    account: command.account,
+                    index: issued.index,
+                    address_type: "pq-transparent-testnet",
+                    address: issued.address.encode(),
+                },
+                output,
+            );
+        }
+        #[cfg(not(feature = "pq-testnet"))]
+        return Err(Error::Configuration);
     }
     if command.action == Action::Address {
         let kind = command.kind.ok_or(Error::Arguments)?;

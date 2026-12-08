@@ -462,6 +462,7 @@ impl Scanner {
                 transparent_internal: u64::from_le_bytes(bytes(r)?),
                 private_external: u128::from_le_bytes(bytes(r)?),
                 private_internal: u128::from_le_bytes(bytes(r)?),
+                ..AccountProgress::default()
             };
             if !self.accounts.iter().any(|a| a.id == id)
                 || p.transparent_external > 1 << 31

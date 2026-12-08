@@ -114,6 +114,57 @@ fn encrypted_roundtrip_reserves_all_types_before_return() {
         1
     );
 }
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_address_indices_are_profile_bound_and_persisted() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = WalletDirectory::open(temp.path()).unwrap();
+    let mut store =
+        WalletStore::create(&dir, "pq_wallet", seed(), Network::Test, &password()).unwrap();
+    let profile_a = [0x51; 32];
+    let profile_b = [0x52; 32];
+    for expected in 0..2 {
+        let issued = store
+            .next_pq_address(0, Scope::External, profile_a)
+            .unwrap();
+        assert_eq!(issued.index, expected);
+        assert!(
+            monario_address::pq::PqAddress::decode(
+                &issued.address.encode(),
+                Network::Test,
+                profile_a
+            )
+            .is_ok()
+        );
+    }
+    let issued = store
+        .next_pq_address(0, Scope::External, profile_b)
+        .unwrap();
+    assert_eq!(issued.index, 2);
+    assert!(
+        monario_address::pq::PqAddress::decode(&issued.address.encode(), Network::Test, profile_b)
+            .is_ok()
+    );
+    let checkpoint = issued.checkpoint;
+    drop(store);
+    let store = WalletStore::open(&dir, "pq_wallet", &password(), checkpoint).unwrap();
+    assert_eq!(store.account_progress().unwrap()[&0].pq_external, 3);
+    assert_eq!(
+        store.account_progress().unwrap()[&0].transparent_external,
+        0
+    );
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_address_issuance_rejects_mainnet_and_invalid_scope_state() {
+    let (_temp, _dir, mut store) = fixture();
+    assert_eq!(
+        store.next_pq_address(0, Scope::External, [0x51; 32]).err(),
+        Some(StorageError::Invalid)
+    );
+}
 #[test]
 fn passwords_identity_rollback_and_single_owner_fail_closed() {
     let (_temp, dir, mut store) = fixture();
@@ -262,7 +313,8 @@ fn independent_libsodium_envelope_and_64_byte_seed_roundtrip() {
             transparent_external: 3,
             transparent_internal: 1,
             private_external: 2,
-            private_internal: 4
+            private_internal: 4,
+            ..AccountProgress::default()
         })
     );
     assert!(!decoded.recovery);

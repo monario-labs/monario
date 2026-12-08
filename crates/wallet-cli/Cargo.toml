@@ -35,6 +35,10 @@ zcash_protocol = "=0.11.0"
 zcash_transparent = "=0.11.0"
 zcash_script = "=0.6.0"
 
+[features]
+default = []
+pq-testnet = ["monario-wallet/pq-testnet"]
+
 [lints.rust]
 unsafe_code = "forbid"
 
