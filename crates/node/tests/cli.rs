@@ -184,8 +184,8 @@ fn pq_runtime_manifest() -> Vec<u8> {
     document["root_id"] = serde_json::json!("03".repeat(32));
     document["root_commitment"] = serde_json::json!("04".repeat(32));
     document["root_timestamp"] = serde_json::json!(1_000);
-    document["initial_bits"] = serde_json::json!(0x2003_ffffu32);
-    document["pow_limit_bits"] = serde_json::json!(0x2003_ffffu32);
+    document["initial_bits"] = serde_json::json!(0x207f_ffffu32);
+    document["pow_limit_bits"] = serde_json::json!(0x207f_ffffu32);
     serde_json::to_vec(&document).unwrap()
 }
 
@@ -526,10 +526,17 @@ fn executable_pq_consensus_processes_sync_a_mined_block_over_pq_transport() {
         let left_status = read_status(left_dir.path());
         let right_status = read_status(right_dir.path());
         if let (Some(left_status), Some(right_status)) = (&left_status, &right_status)
-            && left_status["height"].as_str() == Some("1")
-            && right_status["height"].as_str() == Some("1")
+            && left_status["height"]
+                .as_str()
+                .and_then(|height| height.parse::<u64>().ok())
+                .is_some_and(|height| height >= 1)
+            && right_status["height"]
+                .as_str()
+                .and_then(|height| height.parse::<u64>().ok())
+                .is_some_and(|height| height >= 1)
             && left_status["peers"].as_u64() == Some(1)
             && right_status["peers"].as_u64() == Some(1)
+            && left_status["tip"] == right_status["tip"]
         {
             break (left_status.clone(), right_status.clone());
         }
