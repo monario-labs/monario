@@ -118,6 +118,45 @@ Monario's note-recovery, balance-conservation, nullifier, and reorg rules. Until
 that work exists, keep the private-pool protocol unchanged and do not claim it
 is quantum-resistant.
 
+### Research update (8 December 2026): Binius64 ZK feasibility run
+
+Binius64 is a maintained Rust proof-system implementation with explicit
+zero-knowledge prover/verifier APIs and example circuits. Its design uses
+transparent, hash-based commitments, which makes it a credible implementation
+candidate to evaluate for a shielded proof circuit. It is not selected for
+consensus: the upstream project is version 0.1, has no release series, and I
+could not verify an independent audit of the full proof system. A public
+client-side proving benchmark reports Binius64 configured at 96-bit security
+and unaudited; that is below the target for a new production chain and needs
+confirmation against the exact upstream revision and soundness model. The
+authors' post-quantum claim and benchmark configuration are not a security
+proof for Monario's eventual circuit.
+
+I built the current upstream example checkout with Rust 1.99.1 and ran its
+zero-knowledge XMSS multi-signature example with one signer. The example
+generated and verified a proof in about 5.8 seconds end-to-end, with a 376 KiB
+proof; the logged prove phase was 687 ms and the final verify phase 1.88 s.
+The run uses the example's fixed seed, SHA-256 Merkle hash suite, development
+profile with optimization level 1, no debug symbols, and no native PCLMUL
+optimization. Windows compilation needed a temporary, local-only cfg guard in
+the optional tracing profiler because it imports Unix-only `nix::sys` APIs; no
+Monario or upstream checkout source was changed for that workaround. A separate
+SHA-256 relation produced a 333 KiB proof. These are small example-circuit
+measurements on one Windows host, not a Monario payment benchmark. The XMSS
+relation demonstrates that this codebase can prove a hash-based signature
+check; it does not implement SLH-DSA, the transaction balance equation, note
+commitments, nullifiers, or wallet privacy rules.
+
+The next experiment is a standalone, non-consensus Monario payment circuit
+benchmark using the actual proposed public inputs and private witness: validate
+the selected PQ spend authorization, input/output/fee conservation, and
+nullifier uniqueness while hiding the input details. Measure circuit
+construction, proof and verification time, proof bytes, memory, and concrete
+soundness at reviewed parameters. Do not put Binius64 into the default
+workspace or activate a chain profile until the relation, soundness margin,
+quantum random-oracle assumptions, verifier cost, and implementation receive
+independent cryptographic review.
+
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
 crate also has a non-default `pq-testnet` feature that stores an independently
 generated ML-DSA-65 peer identity inside the existing encrypted identity
@@ -533,6 +572,9 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Post-Quantum Zcash: What Kishu Is Made Of](https://zcash.github.io/pqzcash/proof-systems/kishu/made-of.html)
 - [Akita PCS source and security status](https://github.com/LayerZero-Labs/akita)
 - [Akita announcement](https://layerzero.network/blog/introducing-akita)
+- [Binius64 source, example circuits, and ZK APIs](https://github.com/binius-zk/binius64)
+- [Binius64 client-side proving benchmark and reported security parameters](https://hackmd.io/@clientsideproving/Q2-2026-report)
+- [Irreducible's Binius64 announcement and stated roadmap](https://www.irreducible.com/posts/announcing-binius64)
 - [MatRiCT+ (IEEE S&P 2022)](https://doi.org/10.1109/SP46214.2022.9833655)
 - [Public MatRiCT/MatRiCT+ toy implementation and its limitations](https://github.com/GoldSaintEagle/RingCT_Implementation)
 - [Lether (ACM CCS 2026)](https://doi.org/10.1145/3830454.3832716)
