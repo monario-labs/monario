@@ -14,6 +14,7 @@ use crate::{
     Error, Node,
     transport::{Identity, Role, SCAN_DOMAIN, SecureStream},
 };
+use monario_chain::transactions::TransactionVerifier;
 use monario_wallet_scan::page::{
     MAX_PAGE_BYTES,
     transport::{self, Request},
@@ -84,7 +85,11 @@ impl Server {
 
     /// One bounded, nonblocking poll. A bad connection is dropped; listener
     /// failure is fatal to the caller's runtime.
-    pub fn poll(&mut self, node: &Node, now_ms: u64) -> Result<(), Error> {
+    pub fn poll<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
         loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -159,7 +164,12 @@ impl<S: Transport> Connection<S> {
         }
     }
 
-    fn poll(&mut self, node: &Node, expected: &[u8; TOKEN_BYTES], now: u64) -> Result<(), ()> {
+    fn poll<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        expected: &[u8; TOKEN_BYTES],
+        now: u64,
+    ) -> Result<(), ()> {
         if now.saturating_sub(self.last) > IDLE_MS || self.requests >= MAX_REQUESTS_PER_CONNECTION {
             return Err(());
         }
