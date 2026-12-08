@@ -136,6 +136,95 @@ fn verifier_generic_node_builds_and_submits_mined_work() {
     };
     assert_eq!(node.source().chain().unwrap().tip(), id);
 }
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_testnet_verifier_builds_and_mines_a_node_block() {
+    let _guard = REAL.lock().unwrap();
+    let dir = crate::tests::private_tempdir();
+    let path = dir.path().join("pq-testnet.sqlite");
+    let mut config = crate::tests::config();
+    config.initial_bits = 0x207f_ffff;
+    config.pow_limit_bits = 0x207f_ffff;
+    let placeholder = monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32])
+        .unwrap();
+    let initialized = DurableChain::open(&path, config.clone(), root(), placeholder, 1_000_000)
+        .unwrap();
+    let profile = initialized.chain().unwrap().validation_profile();
+    drop(initialized);
+    let verifier =
+        monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+    let store = DurableChain::open(&path, config, root(), verifier, 1_000_000).unwrap();
+    let mut node = Node::new(
+        store,
+        crate::Limits {
+            peers: 4,
+            receive_bytes: 1_000_000,
+            send_bytes: 1_000_000,
+            messages_per_window: 128,
+            bytes_per_window: 2_000_000,
+            tx_checks_per_window: 16,
+        },
+        mempool::Limits {
+            transactions: 100,
+            bytes: 1_000_000,
+            inputs: 1000,
+            minimum_fee: monario_monetary::Amount::ZERO,
+        },
+    )
+    .unwrap();
+    let receiver_commitment = [0x95; 32];
+    let prepared = node
+        .prepare_work_with_coinbase(1105, clock(0), 0, |plan| {
+            monario_pq_consensus::transaction_auth::encode_coinbase(
+                plan.height,
+                plan.miner_maximum.atoms(),
+                receiver_commitment,
+            )
+            .map_err(|_| monario_chain::Error::Coinbase)
+        })
+        .unwrap();
+    let work = prepared.work;
+    let randomx = monario_randomx::Verifier::new(&work.seed()).unwrap();
+    let mut miner = cpu::Miner::with_verifier(&work, 0, 4096, randomx).unwrap();
+    let nonce = match miner
+        .search_batch(4096, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap()
+    {
+        cpu::Batch::Found(solution) => solution.nonce,
+        cpu::Batch::Exhausted => panic!("easy target must produce a bounded fixture solution"),
+        cpu::Batch::Pending | cpu::Batch::Cancelled => {
+            panic!("bounded mining batch did not complete")
+        }
+    };
+    let accepted = node.submit_work(&work, nonce, clock(0)).unwrap();
+    let id = match accepted {
+        Submitted::Accepted(accepted) => accepted.id,
+        Submitted::AlreadyKnown(id) => id,
+    };
+    assert_eq!(node.source().chain().unwrap().tip(), id);
+    let block = node.source().stored_block(id).unwrap();
+    let chain = node.source().chain().unwrap();
+    let coinbase = chain
+        .verifier()
+        .verify(
+            &block.transactions[0],
+            TransactionContext {
+                height: 1,
+                median_time_past: root().timestamp,
+                state: chain.ledger(),
+            },
+        )
+        .unwrap();
+    let coin = chain
+        .ledger()
+        .coin(&monario_chain::ledger::OutPoint {
+            transaction: coinbase.id,
+            index: 0,
+        })
+        .unwrap();
+    assert_eq!(coin.script, [b"MPQO".as_slice(), &receiver_commitment].concat());
+}
 #[test]
 fn fixed_nonce_insufficient_work_does_not_change_chain_or_mempool() {
     let _guard = REAL.lock().unwrap();

@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = []
-pq-testnet = ["dep:ml-dsa", "dep:rcgen", "dep:rustls"]
+pq-testnet = ["dep:ml-dsa", "dep:monario-pq-consensus", "dep:rcgen", "dep:rustls"]
 
 [dependencies]
 monario-chain = { path = "../chain" }
@@ -16,6 +16,7 @@ getrandom = "=0.4.3"
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
 sha2 = "=0.10.9"
 ml-dsa = { version = "=0.1.2", optional = true, features = ["getrandom", "zeroize"] }
+monario-pq-consensus = { path = "../pq-consensus", optional = true }
 rcgen = { version = "=0.14.11", optional = true, default-features = false, features = ["aws_lc_rs", "crypto", "zeroize"] }
 rustls = { version = "=0.23.48", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 snow = { version = "=0.10.0", default-features = false, features = ["use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }

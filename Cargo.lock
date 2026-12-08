@@ -2335,6 +2335,7 @@ dependencies = [
  "monario-chain",
  "monario-monetary",
  "monario-pow",
+ "monario-pq-consensus",
  "monario-randomx",
  "monario-v6",
  "monario-wallet",
@@ -2361,6 +2362,17 @@ version = "0.1.0"
 dependencies = [
  "monario-randomx",
  "num-bigint 0.4.6",
+]
+
+[[package]]
+name = "monario-pq-consensus"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "ml-dsa",
+ "monario-chain",
+ "monario-monetary",
+ "sha2 0.10.9",
 ]
 
 [[package]]

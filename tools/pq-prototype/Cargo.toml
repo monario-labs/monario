@@ -12,7 +12,8 @@ monario-address = { path = "../../crates/address" }
 monario-monetary = { path = "../.." }
 monario-pow = { path = "../../crates/pow" }
 monario-randomx = { path = "../../crates/randomx" }
-getrandom = "=0.4.4"
+monario-pq-consensus = { path = "../../crates/pq-consensus" }
+getrandom = "=0.4.3"
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-shake-128s"] }
 hmac = "=0.13.0"
 ml-dsa = { version = "=0.1.2", features = ["getrandom", "zeroize"] }
@@ -21,7 +22,7 @@ secp256k1 = "=0.33.1"
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 sha2 = "=0.10.9"
 sha2-11 = { package = "sha2", version = "=0.11.1" }
-zeroize = "=1.9.2"
+zeroize = "=1.9.1"
 
 [dev-dependencies]
 rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "crypto", "ring"] }

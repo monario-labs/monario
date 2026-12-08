@@ -1,0 +1,16 @@
+[package]
+name = "monario-pq-consensus"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+getrandom = "=0.4.3"
+ml-dsa = { version = "=0.1.2", features = ["getrandom", "zeroize"] }
+monario-chain = { path = "../chain" }
+monario-monetary = { path = "../.." }
+sha2 = "=0.10.9"
+
+[lints.rust]
+unsafe_code = "forbid"

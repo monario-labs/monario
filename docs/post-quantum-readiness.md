@@ -182,13 +182,16 @@ with checked arithmetic. Tests cover canonical encode/decode, identifier
 stability, malformed framing, and those spend checks. The profile-bound PQ
 Bech32m receiver codec is now in `crates/address`, and
 `monario-wallet` exposes matching deterministic ML-DSA-65 derivation only under
-its opt-in `pq-testnet` feature; that method rejects mainnet. A prototype test
-now mines a low-difficulty RandomX block paying the experimental PQ coinbase
-lock and submits the same block to two independent persistent chain databases.
-These address, wallet, transaction, and block tests remain research code: the
-production wallet scanner, mempool, shipped node, and production block verifier
-do not support the prototype transaction or coinbase encodings. None of these
-wire formats or derivation rules is a production consensus choice.
+its opt-in `pq-testnet` feature; that method rejects mainnet. The verifier now
+lives in `crates/pq-consensus`, shared by the isolated prototype and the
+node's non-default `pq-testnet` build. A node regression test constructs work,
+mines a low-difficulty RandomX block paying its experimental PQ coinbase lock,
+and submits it through the node's generic mining path. The prototype also
+submits a mined block to two independent persistent chain databases. The node
+CLI does not yet select this verifier for `run` or `mine`, and the production
+wallet scanner has no support for these transaction or coinbase encodings.
+These wire formats and derivation rules remain research code, not a production
+consensus choice.
 
 Verification on 8 December 2026: the isolated prototype suite passed (16/16
 regular tests; one release-only test remains ignored). Its release-only
