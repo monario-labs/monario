@@ -573,7 +573,159 @@ mod tests {
     use super::*;
     use crate::transport::PqIdentity;
     use rustls::pki_types::ServerName;
-    use std::{net::TcpListener, thread};
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        process::{Command, Stdio},
+        thread,
+    };
+
+    const PROCESS_WORKER: &str = "transport::pq_tls::tests::pq_tls_process_server_worker";
+
+    fn process_read_exact(stream: &mut PqTlsStream<'_>, output: &mut [u8]) {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT * 2;
+        let mut read = 0;
+        while read < output.len() {
+            match stream.read(&mut output[read..]) {
+                Ok(0) => panic!("PQ process transport closed before the message completed"),
+                Ok(count) => read += count,
+                Err(error) if is_blocked(&error) => thread::yield_now(),
+                Err(error) => panic!("PQ process transport read failed: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PQ process transport read timed out"
+            );
+        }
+    }
+
+    fn process_write_all(stream: &mut PqTlsStream<'_>, input: &[u8]) {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT * 2;
+        let mut written = 0;
+        while written < input.len() {
+            match stream.write(&input[written..]) {
+                Ok(0) => panic!("PQ process transport returned a zero-length write"),
+                Ok(count) => written += count,
+                Err(error) if is_blocked(&error) => thread::yield_now(),
+                Err(error) => panic!("PQ process transport write failed: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PQ process transport write timed out"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_tls_process_server_worker() {
+        let Some(control_address) = std::env::var_os("MONARIO_PQ_TLS_PROCESS_WORKER") else {
+            return;
+        };
+        let identity = PqIdentity::generate().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let profile = [7; 32];
+        let transport = transport_profile(profile);
+        let control_address: std::net::SocketAddr =
+            control_address.to_str().unwrap().parse().unwrap();
+        let mut control = TcpStream::connect(control_address).unwrap();
+        writeln!(
+            control,
+            "{} {} {}",
+            listener.local_addr().unwrap(),
+            identity
+                .peer_id()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            certificate_fingerprint(&identity)
+                .unwrap()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+        .unwrap();
+        drop(control);
+        let (socket, _) = listener.accept().unwrap();
+        let mut stream = PqTlsStream::responder(socket, &identity, profile, transport).unwrap();
+        let mut request = [0; 4];
+        process_read_exact(&mut stream, &mut request);
+        assert_eq!(&request, b"PING");
+        process_write_all(&mut stream, b"PONG");
+    }
+
+    #[test]
+    fn pq_tls_authenticates_between_independent_processes() {
+        let control_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        control_listener.set_nonblocking(true).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", PROCESS_WORKER])
+            .env(
+                "MONARIO_PQ_TLS_PROCESS_WORKER",
+                control_listener.local_addr().unwrap().to_string(),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let result = (|| {
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            let mut control = loop {
+                match control_listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if is_blocked(&error) => {
+                        if Instant::now() >= deadline {
+                            return Err("PQ server process did not become ready".into());
+                        }
+                        thread::yield_now();
+                    }
+                    Err(error) => return Err(format!("PQ readiness channel failed: {error}")),
+                }
+            };
+            control.set_nonblocking(false).unwrap();
+            control.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+            let mut ready = String::new();
+            control.read_to_string(&mut ready).unwrap();
+            let mut fields = ready.split_whitespace();
+            let address: std::net::SocketAddr = fields.next().unwrap().parse().unwrap();
+            let peer_id = decode_hex_32(fields.next().unwrap());
+            let fingerprint = decode_hex_32(fields.next().unwrap());
+            assert!(fields.next().is_none());
+
+            let profile = [7; 32];
+            let identity = PqIdentity::generate().unwrap();
+            let socket = std::net::TcpStream::connect(address).unwrap();
+            let mut stream = PqTlsStream::initiator(
+                socket,
+                &identity,
+                peer_id,
+                fingerprint,
+                profile,
+                transport_profile(profile),
+            )
+            .unwrap();
+            process_write_all(&mut stream, b"PING");
+            let mut response = [0; 4];
+            process_read_exact(&mut stream, &mut response);
+            assert_eq!(&response, b"PONG");
+            Ok::<(), String>(())
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        assert!(status.success(), "PQ server process failed: {status}");
+        result.unwrap();
+    }
+
+    fn decode_hex_32(value: &str) -> [u8; 32] {
+        assert_eq!(value.len(), 64);
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        bytes
+    }
 
     #[test]
     fn pinned_mldsa_certificate_negotiates_only_the_hybrid_tls_profile() {

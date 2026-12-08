@@ -376,6 +376,14 @@ is not suitable for user funds. Shielded scanning/proofs are still absent.
 These wire formats and derivation rules remain experimental and are not a final
 production consensus choice.
 
+The node's PQ TLS module separately has a real OS-process test: a child test
+process creates its own ML-DSA peer identity and TLS listener, while the parent
+creates an independent client identity, authenticates using the published
+peer/certificate pins, verifies the X25519MLKEM768 group, and exchanges an
+application message. This covers cross-process transport framing and
+authentication only; it does not start two full node CLI processes, persist
+their encrypted identities, or validate process-level chain synchronization.
+
 Verification on 8 December 2026: the isolated prototype suite passed (16/16
 regular tests; one release-only test remains ignored). Its release-only
 SLH-DSA-SHAKE-128s test also passed, including
