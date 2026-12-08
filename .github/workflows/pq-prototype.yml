@@ -88,3 +88,7 @@ jobs:
       - name: Run focused PQ node tests
         run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-node --features pq-testnet pq_
         shell: bash
+
+      - name: Run PQ wallet signing interoperability tests
+        run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet --features pq-testnet pq_testnet_
+        shell: bash
