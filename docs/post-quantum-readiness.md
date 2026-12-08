@@ -92,6 +92,32 @@ an adopted protocol: its own site says no design has been selected and Kishu is
 unimplemented. Its Ragu analysis also calls out open zero-knowledge/security
 obligations. Do not describe that work as a ready-to-deploy shielded pool.
 
+### Research update (8 December 2026): Akita is a component, not a pool
+
+Akita's source is now public under Apache-2.0/MIT, and its upstream README
+describes a lattice-based polynomial commitment scheme with a 169-bit quantum
+Core-SVP target. The same README explicitly says that Akita has not had a
+formal production audit, offers no backward-compatibility guarantees, and
+provides no zero knowledge. Therefore, even if its commitment binding is
+appropriate for a selected protocol, Akita alone cannot hide Monario note
+witnesses or prove authorization, non-inflation, and nullifier correctness.
+Do not add it as a replacement for Orchard's commitment tree or proof verifier
+in consensus.
+
+The current Post-Quantum Zcash proof-system frontier evaluates Akita as one
+component among lattice- and hash-based designs. Its own model distinguishes
+assumptions and integration effort; it marks some configurations' security
+ledgers open. Kishu composes an Akita commitment with a separate arithmetization
+and proof-carrying-data construction, and its documentation describes research
+obligations and provisional, unreviewed optimizations. Those results are useful
+for choosing isolated experiments, not evidence of a reviewed drop-in shielded
+protocol. The specific next experiment should be to reproduce a complete
+shielded-transaction benchmark from a public candidate implementation, then
+independently check its exact hiding and soundness assumptions against
+Monario's note-recovery, balance-conservation, nullifier, and reorg rules. Until
+that work exists, keep the private-pool protocol unchanged and do not claim it
+is quantum-resistant.
+
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
 crate also has a non-default `pq-testnet` feature that stores an independently
 generated ML-DSA-65 peer identity inside the existing encrypted identity
@@ -503,6 +529,10 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Post-Quantum Zcash design work](https://zcash.github.io/pqzcash/index.html)
 - [Ironwood quantum recoverability](https://zcash.github.io/ironwood/concepts/quantum-recoverability.html)
 - [Post-Quantum Zcash proof systems](https://zcash.github.io/pqzcash/proof-systems.html)
+- [Post-Quantum Zcash PCS frontier](https://zcash.github.io/pqzcash/proof-systems/pcs-frontier.html)
+- [Post-Quantum Zcash: What Kishu Is Made Of](https://zcash.github.io/pqzcash/proof-systems/kishu/made-of.html)
+- [Akita PCS source and security status](https://github.com/LayerZero-Labs/akita)
+- [Akita announcement](https://layerzero.network/blog/introducing-akita)
 - [MatRiCT+ (IEEE S&P 2022)](https://doi.org/10.1109/SP46214.2022.9833655)
 - [Public MatRiCT/MatRiCT+ toy implementation and its limitations](https://github.com/GoldSaintEagle/RingCT_Implementation)
 - [Lether (ACM CCS 2026)](https://doi.org/10.1145/3830454.3832716)
