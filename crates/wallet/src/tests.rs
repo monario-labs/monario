@@ -31,6 +31,47 @@ fn pq_testnet_derivation_matches_isolated_wallet_vector() {
     ));
 }
 
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_testnet_wallet_authorization_verifies_in_consensus_format() {
+    use monario_pq_consensus::transaction_auth::{Authorization, Output, TransactionEffects};
+
+    let seed = Seed::from_bytes(&[0x42; 32]).unwrap();
+    let profile = [0x51; 32];
+    let key = seed.pq_testnet_key(Network::Test, profile, 3, 7).unwrap();
+    let destination = seed.pq_testnet_key(Network::Test, profile, 3, 8).unwrap();
+    let effects = TransactionEffects::new(
+        vec![Output {
+            key_commitment: destination.address().key_commitment(),
+            value_atoms: 9_900,
+        }],
+        100,
+        1_000,
+    )
+    .unwrap();
+    let outpoint = [0x71; 32];
+    let authorization = key
+        .sign_authorization(profile, outpoint, 4, &effects)
+        .unwrap();
+    authorization
+        .verify(
+            profile,
+            key.address().key_commitment(),
+            outpoint,
+            4,
+            &effects,
+        )
+        .unwrap();
+    assert!(matches!(
+        key.sign_authorization([0x52; 32], outpoint, 4, &effects),
+        Err(monario_pq_consensus::transaction_auth::Error::Encoding)
+    ));
+    assert!(matches!(
+        Authorization::decode(&authorization.encode().unwrap()),
+        Ok(decoded) if decoded == authorization
+    ));
+}
+
 #[test]
 fn seed_lengths_bounds_and_entropy_failure_fail_closed() {
     for len in [0, 16, 31, 33, 63, 65, 1000] {

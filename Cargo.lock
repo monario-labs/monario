@@ -2410,6 +2410,7 @@ dependencies = [
  "hmac",
  "ml-dsa",
  "monario-address",
+ "monario-pq-consensus",
  "orchard",
  "ripemd 0.2.0",
  "rusqlite",

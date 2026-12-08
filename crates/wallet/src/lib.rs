@@ -114,6 +114,7 @@ impl Seed {
         Ok(PqTransparentKey {
             signing_key,
             address,
+            profile,
         })
     }
     fn domain_seed(&self, network: Network, pool: u8) -> Zeroizing<[u8; 64]> {
@@ -170,6 +171,7 @@ impl Seed {
 pub struct PqTransparentKey {
     signing_key: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65>,
     address: monario_address::pq::PqAddress,
+    profile: [u8; 32],
 }
 
 #[cfg(feature = "pq-testnet")]
@@ -182,6 +184,30 @@ impl PqTransparentKey {
     /// Return the network and profile-bound public receiver.
     pub fn address(&self) -> monario_address::pq::PqAddress {
         self.address
+    }
+
+    /// Sign one input authorization in the isolated PQ testnet consensus format.
+    /// The profile must match the one used to derive this key.
+    pub fn sign_authorization(
+        &self,
+        profile: [u8; 32],
+        previous_transaction: [u8; 32],
+        previous_index: u32,
+        effects: &monario_pq_consensus::transaction_auth::TransactionEffects,
+    ) -> Result<
+        monario_pq_consensus::transaction_auth::Authorization,
+        monario_pq_consensus::transaction_auth::Error,
+    > {
+        if profile != self.profile {
+            return Err(monario_pq_consensus::transaction_auth::Error::Encoding);
+        }
+        monario_pq_consensus::transaction_auth::Authorization::sign(
+            &self.signing_key,
+            self.profile,
+            previous_transaction,
+            previous_index,
+            effects,
+        )
     }
 }
 impl ZeroizeOnDrop for Seed {}

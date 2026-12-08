@@ -20,10 +20,11 @@ argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "z
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"], optional = true }
+monario-pq-consensus = { path = "../pq-consensus", optional = true }
 
 [features]
 default = []
-pq-testnet = ["dep:ml-dsa"]
+pq-testnet = ["dep:ml-dsa", "dep:monario-pq-consensus"]
 
 [dev-dependencies]
 bip32 = { version = "=0.6.0", default-features = false, features = ["secp256k1-ffi", "alloc"] }
