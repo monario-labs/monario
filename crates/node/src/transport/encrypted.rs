@@ -2,6 +2,7 @@
 pub mod persistent;
 use super::Connection;
 use crate::{Clock, Error, Node, PeerId};
+use monario_chain::transactions::TransactionVerifier;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use sha2::{Digest, Sha256};
 use snow::{HandshakeState, TransportState};
@@ -151,7 +152,12 @@ impl<S: Read + Write> SecureConnection<S> {
             )?),
         })
     }
-    pub fn poll(&mut self, node: &mut Node, id: PeerId, clock: Clock) -> Result<(), Error> {
+    pub fn poll<V: TransactionVerifier>(
+        &mut self,
+        node: &mut Node<V>,
+        id: PeerId,
+        clock: Clock,
+    ) -> Result<(), Error> {
         let result = if !node.contains_peer(id) {
             Err(Error::Protocol)
         } else {

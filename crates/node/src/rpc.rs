@@ -5,6 +5,7 @@
 //! token is compared in constant time; requests and responses are bounded; every
 //! error is generic. This is not a wallet API and never signs or exports secrets.
 use crate::{Error, Node};
+use monario_chain::transactions::TransactionVerifier;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -102,7 +103,11 @@ impl Server {
 
     /// One bounded, non-blocking poll. A bad connection is dropped; listener
     /// failure is fatal to the caller's runtime.
-    pub fn poll(&mut self, node: &Node, now_ms: u64) -> Result<(), Error> {
+    pub fn poll<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
         loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -154,11 +159,22 @@ impl<S: Read + Write> Connection<S> {
     }
 
     #[cfg(test)]
-    fn poll(&mut self, node: &Node, expected: &[u8; TOKEN_BYTES], now: u64) -> Result<(), ()> {
+    fn poll<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        expected: &[u8; TOKEN_BYTES],
+        now: u64,
+    ) -> Result<(), ()> {
         self.poll_cached(node, expected, now, &mut ExplorerBlock::default())
     }
 
-    fn poll_cached(&mut self, node: &Node, expected: &[u8; TOKEN_BYTES], now: u64, block: &mut ExplorerBlock) -> Result<(), ()> {
+    fn poll_cached<V: TransactionVerifier>(
+        &mut self,
+        node: &Node<V>,
+        expected: &[u8; TOKEN_BYTES],
+        now: u64,
+        block: &mut ExplorerBlock,
+    ) -> Result<(), ()> {
         if now.saturating_sub(self.last) > IDLE_MS || self.requests > MAX_REQUESTS_PER_CONNECTION {
             return Err(());
         }
@@ -303,11 +319,15 @@ fn params_id(params: Option<&Value>) -> Result<[u8; 32], &'static str> {
 }
 
 #[cfg(test)]
-fn handle_request(node: &Node, line: &[u8]) -> Vec<u8> {
+fn handle_request<V: TransactionVerifier>(node: &Node<V>, line: &[u8]) -> Vec<u8> {
     handle_request_cached(node, line, &mut ExplorerBlock::default())
 }
 
-fn handle_request_cached(node: &Node, line: &[u8], cached: &mut ExplorerBlock) -> Vec<u8> {
+fn handle_request_cached<V: TransactionVerifier>(
+    node: &Node<V>,
+    line: &[u8],
+    cached: &mut ExplorerBlock,
+) -> Vec<u8> {
     if line.len() > MAX_REQUEST {
         return error(Value::Null, "request-too-large");
     }
@@ -352,7 +372,7 @@ fn handle_request_cached(node: &Node, line: &[u8], cached: &mut ExplorerBlock) -
     }
 }
 
-fn status(node: &Node) -> Result<Value, &'static str> {
+fn status<V: TransactionVerifier>(node: &Node<V>) -> Result<Value, &'static str> {
     let chain = node.source().chain().map_err(|_| "unavailable")?;
     Ok(json!({
         "profile": hex(&chain.validation_profile()),
@@ -366,7 +386,7 @@ fn status(node: &Node) -> Result<Value, &'static str> {
     }))
 }
 
-fn block(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
+fn block<V: TransactionVerifier>(node: &Node<V>, params: Option<&Value>) -> Result<Value, &'static str> {
     let id = params_id(params)?;
     let info = node
         .source()
@@ -380,7 +400,10 @@ fn block(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
     }))
 }
 
-fn block_transactions(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
+fn block_transactions<V: TransactionVerifier>(
+    node: &Node<V>,
+    params: Option<&Value>,
+) -> Result<Value, &'static str> {
     use monario_address::{Address, Network, Receiver};
     const MAX_IDS: usize = 24;
     const MAX_OUTPUTS: usize = 8;
@@ -425,7 +448,10 @@ fn block_transactions(node: &Node, params: Option<&Value>) -> Result<Value, &'st
     }))
 }
 
-fn explorer_hash(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
+fn explorer_hash<V: TransactionVerifier>(
+    node: &Node<V>,
+    params: Option<&Value>,
+) -> Result<Value, &'static str> {
     let height = params
         .and_then(|params| params.get("height"))
         .and_then(Value::as_str)
@@ -448,7 +474,10 @@ struct ExplorerBlock {
     stats: Option<([u8; 32], Value)>,
 }
 
-fn explorer_mempool(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
+fn explorer_mempool<V: TransactionVerifier>(
+    node: &Node<V>,
+    params: Option<&Value>,
+) -> Result<Value, &'static str> {
     let (offset, limit) = mempool_page_params(params)?;
     let chain = node.source().chain().map_err(|_| "unavailable")?;
     let pool = node.mempool();
@@ -518,7 +547,10 @@ fn mempool_page<I: Iterator<Item = ([u8; 32], usize)>>(
     })
 }
 
-fn explorer_stats(node: &Node, cached: &mut ExplorerBlock) -> Result<Value, &'static str> {
+fn explorer_stats<V: TransactionVerifier>(
+    node: &Node<V>,
+    cached: &mut ExplorerBlock,
+) -> Result<Value, &'static str> {
     let source = node.source();
     let chain = source.chain().map_err(|_| "unavailable")?;
     let tip = chain.tip();
@@ -655,7 +687,11 @@ fn human_hashrate(decimal: &str) -> String {
     }
 }
 
-fn explorer_transaction(node: &Node, params: Option<&Value>, cached: &mut ExplorerBlock) -> Result<Value, &'static str> {
+fn explorer_transaction<V: TransactionVerifier>(
+    node: &Node<V>,
+    params: Option<&Value>,
+    cached: &mut ExplorerBlock,
+) -> Result<Value, &'static str> {
     use monario_address::{Address, Receiver};
     const PAGE: usize = 64;
     let id = params_id(params)?;
@@ -706,7 +742,10 @@ fn explorer_transaction(node: &Node, params: Option<&Value>, cached: &mut Explor
     }))
 }
 
-fn transaction(node: &Node, params: Option<&Value>) -> Result<Value, &'static str> {
+fn transaction<V: TransactionVerifier>(
+    node: &Node<V>,
+    params: Option<&Value>,
+) -> Result<Value, &'static str> {
     let id = params_id(params)?;
     let confirmation = node
         .source()

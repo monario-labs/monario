@@ -15,6 +15,7 @@ use monario_chain::{
     header::{HEADER_LEN, Header},
     mempool::{self, Mempool},
     storage::{DurableChain, StorageError},
+    transactions::TransactionVerifier,
 };
 use monario_v6::V6Verifier;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -123,8 +124,8 @@ struct Sync {
     requested: Option<Hash>,
     deadline: u64,
 }
-pub struct Node {
-    store: DurableChain<V6Verifier>,
+pub struct Node<V: TransactionVerifier = V6Verifier> {
+    store: DurableChain<V>,
     pool: Mempool,
     limits: Limits,
     profile: Hash,
@@ -163,9 +164,9 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
 fn valid_candidate_address(address: SocketAddr) -> bool {
     address.port() != 0 && !address.ip().is_unspecified() && !address.ip().is_multicast()
 }
-impl Node {
+impl<V: TransactionVerifier> Node<V> {
     pub fn new(
-        store: DurableChain<V6Verifier>,
+        store: DurableChain<V>,
         limits: Limits,
         pool_limits: mempool::Limits,
     ) -> Result<Self, Error> {
@@ -223,7 +224,7 @@ impl Node {
             local_candidates: Vec::new(),
         })
     }
-    pub fn source(&self) -> &DurableChain<V6Verifier> {
+    pub fn source(&self) -> &DurableChain<V> {
         &self.store
     }
     /// Publish this node's explicitly pinned peers for one-hop advertisement.

@@ -106,7 +106,7 @@ impl Orphans {
         self.items.len()
     }
 }
-impl Node {
+impl<V: monario_chain::transactions::TransactionVerifier> Node<V> {
     pub(super) fn retry_orphan(&mut self, clock: Clock) -> Result<(), Error> {
         let now = clock.monotonic_ms;
         if self.tx_checks >= self.limits.tx_checks_per_window {

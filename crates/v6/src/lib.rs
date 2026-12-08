@@ -186,6 +186,9 @@ impl TransactionVerifier for V6Verifier {
     fn transaction_length(&self, bytes: &[u8]) -> Result<usize, Error> {
         framing::transaction_length(bytes)
     }
+    fn transaction_references(&self, bytes: &[u8]) -> Result<Vec<OutPoint>, Error> {
+        transaction_references(bytes).map(|(_, inputs)| inputs)
+    }
     fn verify(
         &self,
         bytes: &[u8],

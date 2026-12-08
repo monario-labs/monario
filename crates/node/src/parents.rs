@@ -6,7 +6,7 @@ const REQUESTS: u32 = 8;
 const PER_SESSION: u32 = 2;
 const DEPTH: u8 = 4;
 
-impl Node {
+impl<V: monario_chain::transactions::TransactionVerifier> Node<V> {
     fn pending_parent_ids(&self) -> Result<BTreeSet<Hash>, Error> {
         Ok(self
             .pool
@@ -16,7 +16,13 @@ impl Node {
             .collect())
     }
     pub(crate) fn missing_parent_ids(&self, raw: &[u8]) -> Result<Vec<Hash>, Error> {
-        let (_, inputs) = monario_v6::transaction_references(raw).map_err(|_| Error::Protocol)?;
+        let inputs = self
+            .store
+            .chain()
+            .map_err(|_| Error::Storage)?
+            .verifier()
+            .transaction_references(raw)
+            .map_err(|_| Error::Protocol)?;
         let known = self.pending_parent_ids()?;
         let chain = self.store.chain().map_err(|_| Error::Storage)?;
         let mut parents = BTreeSet::new();

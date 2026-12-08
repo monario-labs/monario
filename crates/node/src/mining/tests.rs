@@ -3,6 +3,52 @@
 use super::*;
 use crate::tests::{REAL, append, clock, node, open, raw, root};
 use monario_address::TransparentReceiver;
+use monario_chain::transactions::{
+    TransactionContext, TransactionError, TransactionVerifier, VerifiedTransaction,
+};
+
+struct ForwardingVerifier;
+
+impl TransactionVerifier for ForwardingVerifier {
+    fn transaction_length(&self, bytes: &[u8]) -> Result<usize, TransactionError> {
+        V6Verifier.transaction_length(bytes)
+    }
+    fn transaction_references(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Vec<monario_chain::ledger::OutPoint>, TransactionError> {
+        V6Verifier.transaction_references(bytes)
+    }
+    fn verify(
+        &self,
+        bytes: &[u8],
+        context: TransactionContext<'_>,
+    ) -> Result<VerifiedTransaction, TransactionError> {
+        V6Verifier.verify(bytes, context)
+    }
+    fn block_commitment(
+        &self,
+        parent_commitment: [u8; 32],
+        height: u64,
+        transactions: &[([u8; 32], [u8; 32])],
+    ) -> Result<[u8; 32], TransactionError> {
+        V6Verifier.block_commitment(parent_commitment, height, transactions)
+    }
+    fn block_commitment_with_state(
+        &self,
+        parent_commitment: [u8; 32],
+        height: u64,
+        transactions: &[([u8; 32], [u8; 32])],
+        state_root: [u8; 32],
+    ) -> Result<[u8; 32], TransactionError> {
+        V6Verifier.block_commitment_with_state(
+            parent_commitment,
+            height,
+            transactions,
+            state_root,
+        )
+    }
+}
 
 fn address() -> String {
     Address::new(
@@ -22,6 +68,73 @@ fn prepare(n: &mut Node, timestamp: u32) -> Prepared {
         clock(0),
     )
     .unwrap()
+}
+
+#[test]
+fn verifier_generic_node_builds_and_submits_mined_work() {
+    let _guard = REAL.lock().unwrap();
+    let dir = crate::tests::private_tempdir();
+    let mut config = crate::tests::config();
+    config.initial_bits = 0x207f_ffff;
+    config.pow_limit_bits = 0x207f_ffff;
+    let store = DurableChain::open(
+        &dir.path().join("generic.sqlite"),
+        config,
+        root(),
+        ForwardingVerifier,
+        1_000_000,
+    )
+    .unwrap();
+    let mut node = Node::new(
+        store,
+        crate::Limits {
+            peers: 4,
+            receive_bytes: 1_000_000,
+            send_bytes: 1_000_000,
+            messages_per_window: 128,
+            bytes_per_window: 2_000_000,
+            tx_checks_per_window: 16,
+        },
+        mempool::Limits {
+            transactions: 100,
+            bytes: 1_000_000,
+            inputs: 1000,
+            minimum_fee: monario_monetary::Amount::ZERO,
+        },
+    )
+    .unwrap();
+    let receiver = match Address::decode(&address(), Network::Regtest)
+        .unwrap()
+        .receiver()
+    {
+        Receiver::Transparent(receiver) => receiver,
+        Receiver::Private(_) => unreachable!(),
+    };
+    let prepared = node
+        .prepare_work_with_coinbase(1105, clock(0), 34, |plan| {
+            coinbase::encode(plan, receiver, b"generic verifier fixture")
+                .map_err(|_| monario_chain::Error::Coinbase)
+        })
+        .unwrap();
+    let work = prepared.work;
+    let randomx = monario_randomx::Verifier::new(&work.seed()).unwrap();
+    let mut miner = cpu::Miner::with_verifier(&work, 0, 4096, randomx).unwrap();
+    let solution = miner
+        .search_batch(4096, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    let nonce = match solution {
+        cpu::Batch::Found(solution) => solution.nonce,
+        cpu::Batch::Exhausted => panic!("easy target must produce a bounded fixture solution"),
+        cpu::Batch::Pending | cpu::Batch::Cancelled => {
+            panic!("bounded mining batch did not complete")
+        }
+    };
+    let accepted = node.submit_work(&work, nonce, clock(0)).unwrap();
+    let id = match accepted {
+        Submitted::Accepted(accepted) => accepted.id,
+        Submitted::AlreadyKnown(id) => id,
+    };
+    assert_eq!(node.source().chain().unwrap().tip(), id);
 }
 #[test]
 fn fixed_nonce_insufficient_work_does_not_change_chain_or_mempool() {

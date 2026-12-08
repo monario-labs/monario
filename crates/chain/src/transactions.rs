@@ -60,6 +60,15 @@ pub trait TransactionVerifier {
     fn transaction_length(&self, _bytes: &[u8]) -> Result<usize, TransactionError> {
         Err(TransactionError::BackendUnavailable)
     }
+    /// Extract referenced transparent inputs without treating the transaction as
+    /// authorized. Node parent fetching uses these identifiers only as hints;
+    /// block and mempool admission still perform full verification.
+    fn transaction_references(
+        &self,
+        _bytes: &[u8],
+    ) -> Result<Vec<OutPoint>, TransactionError> {
+        Err(TransactionError::BackendUnavailable)
+    }
     fn block_commitment_with_state(
         &self,
         parent: Hash,

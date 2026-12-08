@@ -5,6 +5,7 @@ mod pq_identity;
 #[cfg(feature = "pq-testnet")]
 pub mod pq_tls;
 use crate::{Clock, Error, Node, PeerId, wire::CHUNK};
+use monario_chain::transactions::TransactionVerifier;
 pub use encrypted::persistent;
 pub(crate) use encrypted::valid_public;
 pub use encrypted::{Identity, POOL_DOMAIN, Role, SCAN_DOMAIN, SecureConnection, SecureStream};
@@ -201,16 +202,21 @@ impl PqTcpDriver {
     }
 
     /// Explicit activation. Mining and durable node work stay on this owner thread.
-    pub fn run(&self, node: &mut Node, identity: &PqIdentity, stop: &AtomicBool) -> Result<(), Error> {
+    pub fn run<V: TransactionVerifier>(
+        &self,
+        node: &mut Node<V>,
+        identity: &PqIdentity,
+        stop: &AtomicBool,
+    ) -> Result<(), Error> {
         self.run_with(node, identity, stop, |_, _| Ok(()))
     }
 
-    pub fn run_with(
+    pub fn run_with<V: TransactionVerifier>(
         &self,
-        node: &mut Node,
+        node: &mut Node<V>,
         identity: &PqIdentity,
         stop: &AtomicBool,
-        mut tick: impl FnMut(&mut Node, Clock) -> Result<(), Error>,
+        mut tick: impl FnMut(&mut Node<V>, Clock) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if self.config.connect.iter().any(|peer| peer.peer_id == identity.peer_id()) {
             return Err(Error::Configuration);
@@ -221,12 +227,12 @@ impl PqTcpDriver {
         drive(node, stop, |node, stop| self.run_inner(node, identity, stop, &mut tick))
     }
 
-    fn run_inner(
+    fn run_inner<V: TransactionVerifier>(
         &self,
-        node: &mut Node,
+        node: &mut Node<V>,
         identity: &PqIdentity,
         stop: &AtomicBool,
-        tick: &mut impl FnMut(&mut Node, Clock) -> Result<(), Error>,
+        tick: &mut impl FnMut(&mut Node<V>, Clock) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let listener = if let Some(address) = self.config.listen {
             let listener = TcpListener::bind(address).map_err(|_| Error::Io)?;
@@ -375,7 +381,12 @@ impl<S: Read + Write> Connection<S> {
     }
     /// At most one bounded read and one partial write. Interrupted/WouldBlock
     /// never discard bytes; EOF and zero-length writes close the connection.
-    pub fn poll(&mut self, node: &mut Node, id: PeerId, clock: Clock) -> Result<(), Error> {
+    pub fn poll<V: TransactionVerifier>(
+        &mut self,
+        node: &mut Node<V>,
+        id: PeerId,
+        clock: Clock,
+    ) -> Result<(), Error> {
         if !node.contains_peer(id) {
             return Err(Error::Protocol);
         }
@@ -451,26 +462,30 @@ impl TcpDriver {
     }
     /// EXPLICIT NETWORK ACTIVATION. Never called by tests or library construction.
     /// All RandomX use and durable mutations stay on this calling thread.
-    pub fn run(&self, node: &mut Node, stop: &AtomicBool) -> Result<(), Error> {
+    pub fn run<V: TransactionVerifier>(
+        &self,
+        node: &mut Node<V>,
+        stop: &AtomicBool,
+    ) -> Result<(), Error> {
         self.run_with(node, stop, |_, _| Ok(()))
     }
     /// Same loop with one bounded caller step per poll iteration. The step runs on
     /// the node-owning thread after `Node::tick`; an error shuts the driver down.
-    pub fn run_with(
+    pub fn run_with<V: TransactionVerifier>(
         &self,
-        node: &mut Node,
+        node: &mut Node<V>,
         stop: &AtomicBool,
-        mut tick: impl FnMut(&mut Node, Clock) -> Result<(), Error>,
+        mut tick: impl FnMut(&mut Node<V>, Clock) -> Result<(), Error>,
     ) -> Result<(), Error> {
         drive(node, stop, |node, stop| {
             self.run_inner(node, stop, &mut tick)
         })
     }
-    fn run_inner(
+    fn run_inner<V: TransactionVerifier>(
         &self,
-        node: &mut Node,
+        node: &mut Node<V>,
         stop: &AtomicBool,
-        tick: &mut impl FnMut(&mut Node, Clock) -> Result<(), Error>,
+        tick: &mut impl FnMut(&mut Node<V>, Clock) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let listener = if let Some(addr) = self.config.listen {
             let l = TcpListener::bind(addr).map_err(|_| Error::Io)?;
@@ -611,10 +626,10 @@ impl TcpDriver {
 }
 
 // Shared lifecycle; tests supply a memory-only loop, never a socket factory.
-pub(crate) fn drive(
-    node: &mut Node,
+pub(crate) fn drive<V: TransactionVerifier>(
+    node: &mut Node<V>,
     stop: &AtomicBool,
-    run: impl FnOnce(&mut Node, &AtomicBool) -> Result<(), Error>,
+    run: impl FnOnce(&mut Node<V>, &AtomicBool) -> Result<(), Error>,
 ) -> Result<(), Error> {
     if stop.load(Ordering::Acquire) {
         return node.shutdown();

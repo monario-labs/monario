@@ -7,6 +7,7 @@ use crate::{
     Clock, Error, Node,
     transport::{PeerTarget, TcpConfig, TcpDriver},
 };
+use monario_chain::transactions::TransactionVerifier;
 #[cfg(feature = "pq-testnet")]
 use crate::transport::{PqTcpConfig, PqTcpDriver};
 pub use config::TrustedPeers;
@@ -389,15 +390,19 @@ impl PersistentDriver {
         self.store.derive_identity(domain)
     }
     /// EXPLICIT NETWORK ACTIVATION. An already-set stop flag never opens a socket.
-    pub fn run(&self, node: &mut Node, stop: &AtomicBool) -> Result<(), Error> {
+    pub fn run<V: TransactionVerifier>(
+        &self,
+        node: &mut Node<V>,
+        stop: &AtomicBool,
+    ) -> Result<(), Error> {
         self.run_with(node, stop, |_, _| Ok(()))
     }
     /// Explicit activation with a bounded caller step inside the node-owning loop.
-    pub fn run_with(
+    pub fn run_with<V: TransactionVerifier>(
         &self,
-        node: &mut Node,
+        node: &mut Node<V>,
         stop: &AtomicBool,
-        tick: impl FnMut(&mut Node, Clock) -> Result<(), Error>,
+        tick: impl FnMut(&mut Node<V>, Clock) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if node.profile != self.store.header.checkpoint.profile {
             return Err(Error::Configuration);

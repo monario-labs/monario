@@ -518,6 +518,31 @@ pub mod transaction_auth {
                 .map_err(|_| monario_chain::transactions::TransactionError::Invalid)
         }
 
+        fn transaction_references(
+            &self,
+            bytes: &[u8],
+        ) -> Result<
+            Vec<monario_chain::ledger::OutPoint>,
+            monario_chain::transactions::TransactionError,
+        > {
+            if bytes.starts_with(PQ_COINBASE_MAGIC) {
+                self.transaction_length(bytes)?;
+                return Ok(Vec::new());
+            }
+            SpendTransaction::decode(bytes)
+                .map(|transaction| {
+                    transaction
+                        .inputs
+                        .iter()
+                        .map(|input| monario_chain::ledger::OutPoint {
+                            transaction: input.previous_transaction,
+                            index: input.previous_index,
+                        })
+                        .collect()
+                })
+                .map_err(|_| monario_chain::transactions::TransactionError::Invalid)
+        }
+
         fn verify(
             &self,
             bytes: &[u8],

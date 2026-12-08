@@ -2,6 +2,7 @@
 use crate::{Clock, Node};
 use monario_address::{Address, Network, Receiver};
 use monario_chain::{Block, Hash, mempool, storage::DurableChain, wire};
+use monario_chain::transactions::TransactionVerifier;
 use monario_v6::{V6Verifier, coinbase};
 use sha2::{Digest, Sha256};
 pub mod cpu;
@@ -47,7 +48,11 @@ pub enum Submitted {
     AlreadyKnown(Hash),
 }
 impl Work {
-    fn new(source: &DurableChain<V6Verifier>, block: Block, seed: Hash) -> Result<Self, Error> {
+    fn new<V: TransactionVerifier>(
+        source: &DurableChain<V>,
+        block: Block,
+        seed: Hash,
+    ) -> Result<Self, Error> {
         let c = source.chain().map_err(|_| Error::Storage)?;
         let profile = c.validation_profile();
         let mut packet = MAGIC.to_vec();
@@ -92,9 +97,9 @@ impl Work {
     /// journal a block candidate before the node import call. Decoding reuses the
     /// canonical codec and the current profile limits, so an invalid packet is
     /// rejected before a pending credit record is written.
-    pub fn block_id(
+    pub fn block_id<V: TransactionVerifier>(
         &self,
-        source: &DurableChain<V6Verifier>,
+        source: &DurableChain<V>,
         nonce: [u8; 32],
     ) -> Result<Hash, Error> {
         let c = source.chain().map_err(|_| Error::Storage)?;
@@ -105,7 +110,11 @@ impl Work {
     }
     /// Revalidate an untrusted packet against its retained parent without hashing PoW.
     /// The packet has no authority to select a profile, seed, difficulty or root.
-    pub fn decode(source: &DurableChain<V6Verifier>, raw: &[u8], now: u64) -> Result<Self, Error> {
+    pub fn decode<V: TransactionVerifier>(
+        source: &DurableChain<V>,
+        raw: &[u8],
+        now: u64,
+    ) -> Result<Self, Error> {
         let c = source.chain().map_err(|_| Error::Storage)?;
         if raw.len() < PREFIX
             || raw.len() > PREFIX + c.limits().block_bytes.min(5_000_000)
@@ -143,10 +152,9 @@ impl Work {
         Ok(work)
     }
 }
-impl Node {
+impl Node<V6Verifier> {
     /// Read-only work construction aside from runtime clock bookkeeping; opens no transport.
     pub fn prepare_work(&mut self, request: Request<'_>, clock: Clock) -> Result<Prepared, Error> {
-        self.clock(clock).map_err(Error::Node)?;
         let receiver = match Address::decode(request.address, request.network)
             .map_err(|_| Error::Address)?
             .receiver()
@@ -154,34 +162,52 @@ impl Node {
             Receiver::Transparent(receiver) => receiver,
             Receiver::Private(_) => return Err(Error::Address),
         };
-        let c = self.store.chain().map_err(|_| Error::Storage)?;
         let encode = |p: &monario_chain::assembly::CoinbasePlan| {
             coinbase::encode(p, receiver, request.extra_data)
                 .map_err(|_| monario_chain::Error::Coinbase)
         };
-        // Amount fields are fixed-width. Reserve one additional P2PKH output (34
-        // bytes) for the canonical miner coinbase output.
+        self.prepare_work_with_coinbase(request.timestamp, clock, 34, encode)
+    }
+}
+
+impl<V: TransactionVerifier> Node<V> {
+    /// Assemble work with the coinbase encoder selected by this consensus
+    /// profile. `extra_coinbase_bytes` reserves any fee-dependent growth when
+    /// choosing mempool transactions; it is a local work-builder bound only.
+    pub fn prepare_work_with_coinbase(
+        &mut self,
+        timestamp: u64,
+        clock: Clock,
+        extra_coinbase_bytes: usize,
+        make_coinbase: impl Fn(&monario_chain::assembly::CoinbasePlan) -> Result<Vec<u8>, monario_chain::Error>,
+    ) -> Result<Prepared, Error> {
+        self.clock(clock).map_err(Error::Node)?;
+        let c = self.store.chain().map_err(|_| Error::Storage)?;
         let empty = c
             .build_template(
                 c.tip(),
-                request.timestamp,
+                timestamp,
                 clock.unix_seconds,
                 Vec::new(),
-                encode,
+                &make_coinbase,
             )
             .map_err(Error::Consensus)?;
         let reserve = empty.block.transactions[0]
             .len()
-            .checked_add(if self.pool.is_empty() { 0 } else { 34 })
+            .checked_add(if self.pool.is_empty() {
+                0
+            } else {
+                extra_coinbase_bytes
+            })
             .ok_or(Error::Encoding)?;
         let selection = self.pool.select(c, reserve).map_err(Error::Selection)?;
         let template = c
             .build_template(
                 c.tip(),
-                request.timestamp,
+                timestamp,
                 clock.unix_seconds,
                 selection.transactions.clone(),
-                encode,
+                &make_coinbase,
             )
             .map_err(Error::Consensus)?;
         if template.coinbase.fees != selection.fees {

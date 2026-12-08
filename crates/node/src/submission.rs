@@ -410,7 +410,7 @@ pub(crate) struct Active {
     next_ms: u64,
     cursor: i64,
 }
-impl Node {
+impl<V: TransactionVerifier> Node<V> {
     /// Caller pins the queue's node identity; CLI uses the authenticated identity checkpoint.
     pub fn attach_submission_inbox(&mut self, inbox: Inbox) -> Result<(), NodeError> {
         if self.stopped

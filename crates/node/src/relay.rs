@@ -3,7 +3,7 @@ use super::*;
 
 const REANNOUNCE_MS: u64 = 600_000;
 
-impl Node {
+impl<V: monario_chain::transactions::TransactionVerifier> Node<V> {
     pub(super) fn reconcile_relay(&mut self) -> Result<(), Error> {
         let live: BTreeSet<_> = self
             .pool
