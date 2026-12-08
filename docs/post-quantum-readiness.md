@@ -217,9 +217,17 @@ does not enforce global nullifier uniqueness in ledger state, bind transaction
 expiry/profile or a recipient address, encrypt outputs for receiver recovery,
 or test reorg/restore semantics. It uses an unreviewed Binius64 revision and
 configuration, and its local timings do not establish security or production
-performance. The next concrete step is to bind this relation to authenticated
-ledger state transitions and encrypted output recovery, then compare the full
-statement and threat model against reviewed post-quantum constructions.
+performance. An isolated `note_encryption.rs` experiment now encrypts opaque
+note bytes with the `hpke` 0.15.1 crate's ML-KEM-768, SHAKE128, and
+ChaCha20-Poly1305 suite. It authenticates a profile id, output index, and note
+commitment as associated data; round-trip, wrong-key/context, and tamper tests
+pass. The crate documents its PQ KEM support as experimental and warns that
+its ML-KEM HPKE identifiers follow an IETF draft and its README says the crate
+has not received a paid audit. This ciphertext is not bound to the Binius proof
+or a Monario address, and is not used by the wallet or consensus. The next step
+is an integrated, reviewed note/address protocol with scanning and recovery
+tests, bound proofs, authenticated ledger state transitions, and
+cross-implementation vectors.
 
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node
 crate also has a non-default `pq-testnet` feature that stores an independently
@@ -637,6 +645,9 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Akita PCS source and security status](https://github.com/LayerZero-Labs/akita)
 - [Akita announcement](https://layerzero.network/blog/introducing-akita)
 - [Binius64 source, example circuits, and ZK APIs](https://github.com/binius-zk/binius64)
+- [RFC 9180: Hybrid Public Key Encryption](https://www.rfc-editor.org/rfc/rfc9180.html)
+- [HPKE ML-KEM extension draft](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/)
+- [Rust `hpke` crate 0.15.1 implementation and security notes](https://docs.rs/crate/hpke/0.15.1/source/README.md)
 - [Binius64 client-side proving benchmark and reported security parameters](https://hackmd.io/@clientsideproving/Q2-2026-report)
 - [Irreducible's Binius64 announcement and stated roadmap](https://www.irreducible.com/posts/announcing-binius64)
 - [MatRiCT+ (IEEE S&P 2022)](https://doi.org/10.1109/SP46214.2022.9833655)
