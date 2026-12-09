@@ -248,9 +248,12 @@ fn wallet_commands_carry_the_exact_public_selector() {
     ] {
         assert!(balance.args.iter().any(|arg| arg == expected), "{expected}");
     }
-    assert!(balance.args.windows(2).any(|args| {
-        args[0] == "--chain-directory" && args[1] == chain_source.directory
-    }));
+    assert!(
+        balance
+            .args
+            .windows(2)
+            .any(|args| { args[0] == "--chain-directory" && args[1] == chain_source.directory })
+    );
     assert!(!balance.args.iter().any(|arg| arg == "--rescan"));
     assert!(balance.args.iter().any(|arg| arg == "--with-inputs"));
 }
@@ -267,6 +270,93 @@ fn pq_receive_address_is_profile_bound_and_testnet_only() {
     }
     assert!(wallet_pq_address(&wallet(), &profile, 0, &pw("aaaaaaaaaaaa")).is_err());
     assert!(wallet_pq_address(&test_wallet, "bad", 0, &pw("aaaaaaaaaaaa")).is_err());
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_send_uses_validated_testnet_selection_and_pinned_inbox() {
+    let mut test_wallet = wallet();
+    test_wallet.network = Network::Test;
+    let chain_source = source();
+    let target = SubmitTarget {
+        node_directory: "C:/Monario/node".into(),
+        inbox: "wallet".into(),
+        node_public_key: "44".repeat(32),
+    };
+    let node_key = target.node_public_key.clone();
+    let spec = wallet_pq_send(
+        &test_wallet,
+        &chain_source,
+        &target,
+        SOLO_TEST,
+        2000,
+        1,
+        2400,
+        &pw("aaaaaaaaaaaa"),
+    )
+    .unwrap();
+    assert_eq!(spec.args[0], "pq-send");
+    for expected in [
+        "--directory",
+        "C:/Monario/wallet",
+        "--network",
+        "test",
+        "--recipient",
+        SOLO_TEST,
+        "--amount-atoms",
+        "2000",
+        "--fee-atoms",
+        "1",
+        "--expiry-height",
+        "2400",
+        "--node-directory",
+        "C:/Monario/node",
+        "--submission-inbox",
+        "wallet",
+        "--node-public-key",
+        node_key.as_str(),
+    ] {
+        assert!(spec.args.iter().any(|arg| arg == expected), "{expected}");
+    }
+    assert!(
+        wallet_pq_send(
+            &wallet(),
+            &chain_source,
+            &target,
+            SOLO_TEST,
+            2000,
+            1,
+            2400,
+            &pw("aaaaaaaaaaaa")
+        )
+        .is_err()
+    );
+    assert!(
+        wallet_pq_send(
+            &test_wallet,
+            &chain_source,
+            &target,
+            "bad",
+            2000,
+            1,
+            2400,
+            &pw("aaaaaaaaaaaa")
+        )
+        .is_err()
+    );
+    assert!(
+        wallet_pq_send(
+            &test_wallet,
+            &chain_source,
+            &target,
+            SOLO_TEST,
+            0,
+            1,
+            2400,
+            &pw("aaaaaaaaaaaa")
+        )
+        .is_err()
+    );
 }
 
 #[cfg(feature = "pq-testnet")]
@@ -1144,19 +1234,18 @@ fn private_funding_can_withdraw_to_a_transparent_address_on_its_network() {
 
 #[test]
 fn private_inventory_is_parsed_fail_closed() {
-    let entry = |nullifier: String,
-                 amount_atoms: serde_json::Value,
-                 reserved: serde_json::Value| {
-        serde_json::json!({
-            "nullifier": nullifier,
-            "amount_atoms": amount_atoms,
-            "reserved": reserved,
-            "transaction": "12".repeat(32),
-            "created_height": "1",
-            "address_index": "0",
-            "scope": "external",
-        })
-    };
+    let entry =
+        |nullifier: String, amount_atoms: serde_json::Value, reserved: serde_json::Value| {
+            serde_json::json!({
+                "nullifier": nullifier,
+                "amount_atoms": amount_atoms,
+                "reserved": reserved,
+                "transaction": "12".repeat(32),
+                "created_height": "1",
+                "address_index": "0",
+                "scope": "external",
+            })
+        };
     let value = serde_json::json!({
         "private": [
             entry(nullifier(1), serde_json::json!("700"), serde_json::json!(false)),
@@ -1169,7 +1258,11 @@ fn private_inventory_is_parsed_fail_closed() {
     assert!(!notes[1].selectable());
 
     let mut malformed = Vec::new();
-    let mut bad = entry(nullifier(0xab), serde_json::json!("1"), serde_json::json!(false));
+    let mut bad = entry(
+        nullifier(0xab),
+        serde_json::json!("1"),
+        serde_json::json!(false),
+    );
     bad["nullifier"] = serde_json::json!(nullifier(0xab).to_uppercase());
     malformed.push(bad);
     malformed.push(entry(
@@ -1202,7 +1295,10 @@ fn private_inventory_is_parsed_fail_closed() {
         serde_json::json!("1"),
         serde_json::json!(false),
     );
-    missing_amount.as_object_mut().unwrap().remove("amount_atoms");
+    missing_amount
+        .as_object_mut()
+        .unwrap()
+        .remove("amount_atoms");
     malformed.push(missing_amount);
     for bad in malformed {
         let value = serde_json::json!({"private": [bad]});

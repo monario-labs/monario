@@ -694,8 +694,23 @@ impl GuiApp {
         let immature_balance = self.balance.as_ref().map_or(0, |b| b.immature);
         let balance_loaded = self.balance.is_some();
         let scan_configured = self.state.source.validate().is_ok();
+        #[cfg(feature = "pq-testnet")]
+        let pq_testnet = crate::state::source_uses_pq_testnet(&self.state.source) == Ok(true);
+        #[cfg(not(feature = "pq-testnet"))]
+        let pq_testnet = false;
+        if pq_testnet {
+            chosen = backend::FundingPool::Transparent;
+        }
+        let mode = chosen;
+        let spend_height = if pq_testnet {
+            self.balance
+                .as_ref()
+                .filter(|balance| balance.profile == self.state.source.profile)
+                .map(|balance| balance.height)
+        } else {
+            self.inputs_height
+        };
 
-        let mode = self.send_mode;
         let coins = std::mem::take(&mut self.coins);
         let notes = self.private_notes.clone();
         let inputs_height = self.inputs_height;
@@ -740,10 +755,16 @@ impl GuiApp {
                         );
                         if ui
                             .add_enabled_ui(!busy, |ui| {
-                                ui.selectable_label(
-                                    chosen == option,
-                                    egui::RichText::new(label).size(16.0),
+                                ui.add_enabled_ui(
+                                    !pq_testnet || option == backend::FundingPool::Transparent,
+                                    |ui| {
+                                        ui.selectable_label(
+                                            chosen == option,
+                                            egui::RichText::new(label).size(16.0),
+                                        )
+                                    },
                                 )
+                                .inner
                             })
                             .inner
                             .clicked()
@@ -780,6 +801,13 @@ impl GuiApp {
                     {
                         app.page = Page::Node;
                     }
+                } else if pq_testnet {
+                    ui.label(theme::caption(
+                        "Transparent inputs are selected automatically from the validated chain when you send.",
+                    ));
+                    ui.label(theme::caption(
+                        "Shielded payments are not available on this PQ testnet.",
+                    ));
                 } else if inputs_height.is_none() {
                     ui.label(theme::caption(
                         if app.inputs_scan_inflight || app.balance_scan_inflight {
@@ -790,23 +818,25 @@ impl GuiApp {
                     ));
                     ui.add_space(4.0);
                 }
-                ui.add(egui::Checkbox::new(
-                    &mut app.send_manual_open,
-                    "Choose inputs manually",
-                ));
-                ui.label(theme::caption(if app.send_manual_open {
-                    "Inputs are shown below."
-                } else {
-                    "Automatic selection covers the amount and fee."
-                }));
-                if !app.send_manual_open && !app.auto_inputs_selection {
-                    app.auto_inputs_selection = true;
-                    restore_auto_selection.set(true);
+                if !pq_testnet {
+                    ui.add(egui::Checkbox::new(
+                        &mut app.send_manual_open,
+                        "Choose inputs manually",
+                    ));
+                    ui.label(theme::caption(if app.send_manual_open {
+                        "Inputs are shown below."
+                    } else {
+                        "Automatic selection covers the amount and fee."
+                    }));
+                    if !app.send_manual_open && !app.auto_inputs_selection {
+                        app.auto_inputs_selection = true;
+                        restore_auto_selection.set(true);
+                    }
                 }
             });
         };
         let manual = |app: &mut Self, ui: &mut egui::Ui| {
-            if !app.send_manual_open {
+            if pq_testnet || !app.send_manual_open {
                 return;
             }
             section_card(ui, "Funds", |ui| {
@@ -908,15 +938,21 @@ impl GuiApp {
         };
 
         let mut payment = |app: &mut Self, ui: &mut egui::Ui| {
-            let balance_atoms: u64 = match mode {
-                backend::FundingPool::Transparent => app
-                    .selected_coins(&coins, &app.send_coins)
-                    .iter()
-                    .fold(0u64, |sum, coin| sum.saturating_add(coin.atoms)),
-                backend::FundingPool::Shielded => notes
-                    .iter()
-                    .filter(|note| app.send_notes.contains(&note.nullifier))
-                    .fold(0u64, |sum, note| sum.saturating_add(note.atoms)),
+            let balance_atoms: u64 = if pq_testnet {
+                app.balance
+                    .as_ref()
+                    .map_or(0, |balance| balance.transparent)
+            } else {
+                match mode {
+                    backend::FundingPool::Transparent => app
+                        .selected_coins(&coins, &app.send_coins)
+                        .iter()
+                        .fold(0u64, |sum, coin| sum.saturating_add(coin.atoms)),
+                    backend::FundingPool::Shielded => notes
+                        .iter()
+                        .filter(|note| app.send_notes.contains(&note.nullifier))
+                        .fold(0u64, |sum, note| sum.saturating_add(note.atoms)),
+                }
             };
             section_card(ui, "Payment", |ui| {
                 ui.label(theme::section("Payment details"));
@@ -995,14 +1031,22 @@ impl GuiApp {
                 );
                 let ready = match mode {
                     backend::FundingPool::Transparent => {
-                        let spendable_total: u64 = coins
-                            .iter()
-                            .filter(|coin| coin.selectable())
-                            .map(|coin| coin.atoms)
-                            .sum();
+                        let spendable_total: u64 = if pq_testnet {
+                            transparent_balance
+                        } else {
+                            coins
+                                .iter()
+                                .filter(|coin| coin.selectable())
+                                .map(|coin| coin.atoms)
+                                .sum()
+                        };
                         theme::key_value(
                             ui,
-                            "Mature transparent",
+                            if pq_testnet {
+                                "Validated transparent"
+                            } else {
+                                "Mature transparent"
+                            },
                             &format!("{} MONAR", backend::format_monar(spendable_total)),
                         );
                         let required =
@@ -1022,7 +1066,8 @@ impl GuiApp {
                                     backend::format_monar(spendable_total),
                                     backend::format_monar(maturing)
                                 )));
-                            } else if app.send_coins.len() >= monario_wallet::MAX_TRANSPARENT_INPUTS
+                            } else if !pq_testnet
+                                && app.send_coins.len() >= monario_wallet::MAX_TRANSPARENT_INPUTS
                             {
                                 ui.label(theme::caption(&format!(
                                     "More than {} inputs needed. Lower the amount.",
@@ -1054,7 +1099,7 @@ impl GuiApp {
                 } else if has_construct {
                     !busy && node_can_send
                 } else {
-                    !busy && node_can_send && scan_configured && inputs_height.is_some() && ready
+                    !busy && node_can_send && scan_configured && spend_height.is_some() && ready
                 };
                 if ui
                     .add_enabled(send_ready, theme::button_primary(app.send_label()))
@@ -1092,7 +1137,9 @@ impl GuiApp {
         if restore_auto_selection.get() {
             self.select_send_inputs_for_amount();
         }
-        if chosen != self.send_mode {
+        if pq_testnet {
+            self.send_mode = backend::FundingPool::Transparent;
+        } else if chosen != self.send_mode {
             self.set_send_mode(chosen);
         }
 

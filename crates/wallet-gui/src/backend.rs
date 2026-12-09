@@ -1419,6 +1419,46 @@ pub fn wallet_pq_address(
     Ok(CommandSpec::new(Program::Wallet, args).with_secrets(one(password)))
 }
 
+#[cfg(feature = "pq-testnet")]
+pub fn wallet_pq_send(
+    wallet: &WalletRef,
+    source: &ChainSource,
+    target: &SubmitTarget,
+    recipient: &str,
+    amount_atoms: u64,
+    fee_atoms: u64,
+    expiry_height: u64,
+    password: &Zeroizing<String>,
+) -> Result<CommandSpec, BackendError> {
+    if wallet.network != Network::Test {
+        return Err(BackendError::Invalid(
+            "post-quantum payments are available only for Testnet".into(),
+        ));
+    }
+    source.validate()?;
+    target.validate()?;
+    validate_payment_recipient(recipient, wallet.network)?;
+    if amount_atoms == 0 || fee_atoms == 0 || expiry_height == 0 {
+        return Err(BackendError::Invalid(
+            "amount, fee, and expiry height must be greater than zero".into(),
+        ));
+    }
+    let mut args = wallet_base("pq-send", wallet)?;
+    args.extend(source.scan_args());
+    args.extend([
+        "--recipient".into(),
+        recipient.trim().to_owned(),
+        "--amount-atoms".into(),
+        amount_atoms.to_string(),
+        "--fee-atoms".into(),
+        fee_atoms.to_string(),
+        "--expiry-height".into(),
+        expiry_height.to_string(),
+    ]);
+    args.extend(target.args());
+    Ok(CommandSpec::new(Program::Wallet, args).with_secrets(one(password)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressKind {
     Private,

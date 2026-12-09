@@ -391,6 +391,7 @@ enum JobTag {
     Inputs(SendScope),
     Discover,
     Construct(backend::FundingPool),
+    PqSend,
     Export,
     TransactionStatus,
     Submit,
@@ -1495,6 +1496,12 @@ impl GuiApp {
     }
 
     pub(crate) fn refresh_spendable_outputs(&mut self) {
+        #[cfg(feature = "pq-testnet")]
+        if state::source_uses_pq_testnet(&self.state.source) == Ok(true) {
+            self.clear_send_inventory();
+            self.info("PQ testnet payments select mature transparent outputs during signing.");
+            return;
+        }
         if self.inputs_scan_inflight || self.is_busy() {
             return;
         }
@@ -1536,6 +1543,10 @@ impl GuiApp {
     }
 
     pub(crate) fn ensure_spendable_outputs(&mut self) {
+        #[cfg(feature = "pq-testnet")]
+        if state::source_uses_pq_testnet(&self.state.source) == Ok(true) {
+            return;
+        }
         if self.unlocked
             && self.state.source.validate().is_ok()
             && self.inputs_height.is_none()
@@ -1744,6 +1755,18 @@ impl GuiApp {
                 return;
             }
         };
+        #[cfg(feature = "pq-testnet")]
+        match state::source_uses_pq_testnet(&source) {
+            Ok(true) => {
+                self.construct_pq_payment(&wallet, &source, &secret);
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.error(error);
+                return;
+            }
+        }
         let Some(height) = self.inputs_height else {
             self.error("scan for spendable outputs before building a transaction");
             return;
@@ -1849,6 +1872,115 @@ impl GuiApp {
             self.stop_send_worker();
             self.spawn(JobTag::Construct(mode), Ok(spec));
         }
+    }
+
+    #[cfg(feature = "pq-testnet")]
+    fn construct_pq_payment(
+        &mut self,
+        wallet: &WalletRef,
+        source: &ChainSource,
+        secret: &Zeroizing<String>,
+    ) {
+        if self.send_mode != backend::FundingPool::Transparent {
+            self.error("shielded payments are not supported by the PQ testnet consensus");
+            return;
+        }
+        if wallet.network != Network::Test {
+            self.error("PQ payments are available only for Testnet wallets");
+            return;
+        }
+        let Some(balance) = self
+            .balance
+            .as_ref()
+            .filter(|balance| balance.profile == source.profile)
+        else {
+            self.error("wait for the validated testnet balance before sending");
+            return;
+        };
+        let Some(node_height) = self
+            .node_status
+            .as_ref()
+            .filter(|status| status.profile == source.profile && !status.stopped)
+            .and_then(|status| status.height.parse::<u64>().ok())
+        else {
+            self.error("wait for the local node's validated height before sending");
+            return;
+        };
+        let amount = match backend::parse_monar(&self.send_amount) {
+            Ok(value) if value > 0 => value,
+            Ok(_) => {
+                self.error("amount must be greater than zero");
+                return;
+            }
+            Err(error) => {
+                self.error(error.to_string());
+                return;
+            }
+        };
+        let fee = match backend::parse_monar(&self.send_fee) {
+            Ok(value) if value > 0 => value,
+            Ok(_) => {
+                self.error("fee must be greater than zero");
+                return;
+            }
+            Err(error) => {
+                self.error(error.to_string());
+                return;
+            }
+        };
+        let max_fee = match backend::parse_monar(&self.send_max_fee) {
+            Ok(value) => value,
+            Err(error) => {
+                self.error(error.to_string());
+                return;
+            }
+        };
+        if fee > max_fee {
+            self.error("network fee exceeds the configured maximum fee");
+            return;
+        }
+        if amount
+            .checked_add(fee)
+            .is_none_or(|required| required > balance.transparent)
+        {
+            self.error("amount and fee exceed the validated transparent balance");
+            return;
+        }
+        let delta = match backend::parse_u64(self.send_expiry.trim(), "expiry delta") {
+            Ok(value) if value > 0 && value <= 10_000 => value,
+            _ => {
+                self.error("expiry delta must be between 1 and 10,000 blocks");
+                return;
+            }
+        };
+        let height = node_height.max(balance.height);
+        let Some(expiry) = height.checked_add(delta) else {
+            self.error("the expiry height is too large");
+            return;
+        };
+        let target = match self.target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.error(error);
+                return;
+            }
+        };
+        let spec = backend::wallet_pq_send(
+            wallet,
+            source,
+            &target,
+            self.send_address.trim(),
+            amount,
+            fee,
+            expiry,
+            secret,
+        );
+        self.send_submitted = false;
+        self.send_auto_submit = false;
+        self.exported_hex.clear();
+        self.last_status = None;
+        self.last_action = "Selecting, signing, and submitting a PQ testnet payment".into();
+        self.spawn(JobTag::PqSend, spec);
     }
 
     pub(crate) fn submit_payment(&mut self) {
@@ -2551,6 +2683,13 @@ impl GuiApp {
                         "Transaction signed but not submitted: {error}. Use Retry send or export the exact bytes."
                     ));
                 }
+                Err(error) if tag == JobTag::PqSend => {
+                    self.send_submitted = false;
+                    self.send_auto_submit = false;
+                    self.error(format!(
+                        "PQ payment result is ambiguous: {error}. Inspect the wallet reservation and local inbox before retrying."
+                    ));
+                }
                 Err(error) => self.error(error.to_string()),
                 Ok(value) if tag.is_tool() => self.finish_tool(tag, Ok(value)),
                 Ok(value) => self.handle(tag, value, balance_scope),
@@ -2913,6 +3052,68 @@ impl GuiApp {
                     self.submit_payment();
                 } else {
                     self.success("Transaction signed. Inputs are reserved.");
+                }
+            }
+            JobTag::PqSend => {
+                let Some(construct) = ConstructView::parse(&value) else {
+                    self.error("PQ payment receipt is incomplete; inspect the wallet reservation and local inbox before retrying.");
+                    return;
+                };
+                let Some(local) = value.get("local_submission") else {
+                    self.error("PQ payment receipt has no local inbox result; inspect the wallet reservation and inbox before retrying.");
+                    return;
+                };
+                let target_matches = self.target().is_ok_and(|target| {
+                    local.get("node_public_key").and_then(|v| v.as_str())
+                        == Some(target.node_public_key.as_str())
+                        && local.get("inbox_phase").and_then(|v| v.as_str()) == Some("active")
+                });
+                let receipt_matches = value.get("validation_profile").and_then(|v| v.as_str())
+                    == Some(self.state.source.profile.trim())
+                    && backend::checkpoint_of(&value).is_some_and(|(id, _)| {
+                        self.state
+                            .wallet
+                            .as_ref()
+                            .is_some_and(|wallet| id == wallet.wallet_id)
+                    })
+                    && local.get("validation_profile").and_then(|v| v.as_str())
+                        == Some(self.state.source.profile.trim())
+                    && local.get("reservation").and_then(|v| v.as_str())
+                        == Some(construct.reservation.as_str())
+                    && local.get("transaction_id").and_then(|v| v.as_str())
+                        == Some(construct.transaction_id.as_str())
+                    && target_matches
+                    && value.get("broadcast").and_then(|v| v.as_bool()) == Some(false);
+                let published = local.get("published").and_then(|v| v.as_bool()) == Some(true);
+                let observed = matches!(
+                    local.get("last_observation").and_then(|v| v.as_str()),
+                    Some("queued" | "admitted-at-tip")
+                );
+                let proofs_false = local
+                    .get("network_delivery_proven")
+                    .and_then(|v| v.as_bool())
+                    == Some(false)
+                    && local
+                        .get("chain_confirmation_proven")
+                        .and_then(|v| v.as_bool())
+                        == Some(false);
+                if !receipt_matches || !published || !observed || !proofs_false {
+                    self.error("PQ payment was not confirmed in the pinned local inbox. Inspect its state and the reservation before retrying.");
+                    return;
+                }
+                self.construct = Some(construct);
+                self.send_submitted = true;
+                self.send_auto_submit = false;
+                self.coins.clear();
+                self.send_coins.clear();
+                self.last_status = Some(local.clone());
+                self.balance = None;
+                self.balance_scan_attempt = None;
+                self.success("PQ payment signed and queued in the pinned local inbox. Network relay and chain confirmation are not proven.");
+                if let Some(chain) = self.live_chain_now()
+                    && self.state.source.profile.trim() == self.live_profile
+                {
+                    self.schedule_balance_scan(chain.tip);
                 }
             }
             JobTag::Export => {
