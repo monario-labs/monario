@@ -149,8 +149,220 @@ pub(super) fn execute(
     account: u32,
     options: Options,
 ) -> Result<BalanceOutput, Error> {
+    #[cfg(feature = "pq-testnet")]
+    if selected_consensus(&options)?
+        == monario_node::cli::manifest::Consensus::PqTestnetTransparentV1
+    {
+        return execute_pq(store, account, &options);
+    }
     let source = open(&options)?;
     scan(store, account, &options, &source)
+}
+
+#[cfg(feature = "pq-testnet")]
+fn selected_consensus(options: &Options) -> Result<monario_node::cli::manifest::Consensus, Error> {
+    directory(&options.directory)?;
+    let root = options.directory.canonicalize().map_err(|_| Error::Scan)?;
+    let manifest_path = root.join(&options.manifest);
+    regular(&manifest_path)?;
+    let mut bytes = Vec::new();
+    File::open(manifest_path)
+        .map_err(|_| Error::Scan)?
+        .take(16_385)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Scan)?;
+    let manifest =
+        monario_node::cli::manifest::parse(&bytes, options.profile).map_err(|_| Error::Scan)?;
+    Ok(manifest.consensus)
+}
+
+#[cfg(feature = "pq-testnet")]
+fn execute_pq(
+    store: &WalletStore,
+    account: u32,
+    options: &Options,
+) -> Result<BalanceOutput, Error> {
+    if options.with_inputs {
+        return Err(Error::Configuration);
+    }
+    let source = open_pq(options)?;
+    let checkpoint = store.checkpoint().map_err(storage)?;
+    if checkpoint.network == Network::Main {
+        return Err(Error::Scan);
+    }
+    let progress = store
+        .account_progress()
+        .map_err(storage)?
+        .get(&account)
+        .copied()
+        .unwrap_or_default();
+    let external = u32::try_from(progress.pq_external)
+        .ok()
+        .filter(|count| *count <= 10_000)
+        .ok_or(Error::Scan)?
+        .max(1);
+    let internal = u32::try_from(progress.pq_internal)
+        .ok()
+        .filter(|count| *count <= 10_000)
+        .ok_or(Error::Scan)?;
+    let watch = monario_wallet_scan::pq::WatchAccount::from_seed(
+        store.expose_seed().map_err(storage)?,
+        checkpoint.network,
+        options.profile,
+        account,
+        external,
+        internal,
+    )
+    .map_err(|_| Error::Scan)?;
+    let mut scanner = monario_wallet_scan::pq::Scanner::new(
+        &source,
+        checkpoint.network,
+        vec![watch],
+        Limits {
+            accounts: 1,
+            transparent_addresses: 20_000,
+            unspent_coins: 100_000,
+            unspent_notes: 1,
+        },
+    )
+    .map_err(|_| Error::Scan)?;
+    let progress = scanner.sync(&source, options.blocks).map_err(scan_error)?;
+    if !progress.complete {
+        return Err(Error::Scan);
+    }
+    let balance = scanner.balance(&source, account).map_err(scan_error)?;
+    let chain = source.chain().map_err(|_| Error::Scan)?;
+    let mut receipts = Vec::new();
+    for (outpoint, owned) in scanner.unspent_coins(&source).map_err(scan_error)? {
+        if owned.account != account || owned.coin.value.atoms() == 0 {
+            continue;
+        }
+        receipts.push(serde_json::json!({
+            "kind": "transparent",
+            "amount_atoms": owned.coin.value.atoms().to_string(),
+            "transaction": hex(&outpoint.transaction),
+            "output_index": outpoint.index.to_string(),
+            "created_height": owned.coin.created_height.to_string(),
+            "coinbase": owned.coin.coinbase,
+        }));
+        if receipts.len() == RECEIPT_LIMIT {
+            break;
+        }
+    }
+    Ok(BalanceOutput {
+        checkpoint: receipt(
+            store.checkpoint().map_err(storage)?,
+            store.recovery_required().map_err(storage)?,
+        ),
+        account,
+        transparent_external_count: external,
+        transparent_internal_count: internal,
+        validation_profile: hex(&options.profile),
+        validated_tip: hex(&chain.tip()),
+        height: chain.height().to_string(),
+        complete_to_local_tip: true,
+        units: "atoms",
+        confirmed_transparent_atoms: balance.spendable.atoms().to_string(),
+        immature_coinbase_atoms: balance.immature_coinbase.atoms().to_string(),
+        confirmed_private_atoms: "0".to_owned(),
+        pending_reservations: store
+            .reservations()
+            .map_err(storage)?
+            .values()
+            .filter(|reservation| reservation.profile == options.profile)
+            .count(),
+        excludes_pending: true,
+        chain_checkpoint: options.checkpoint.map(|value| hex(&value)),
+        full_chain_replay: true,
+        receipt_limit: RECEIPT_LIMIT,
+        receipt_count: receipts.len(),
+        receipts,
+        inputs: None,
+    })
+}
+
+#[cfg(feature = "pq-testnet")]
+fn open_pq(
+    options: &Options,
+) -> Result<DurableChain<monario_pq_consensus::transaction_auth::TestnetVerifier>, Error> {
+    use monario_pq_consensus::transaction_auth::TestnetVerifier;
+    directory(&options.directory)?;
+    let root = options.directory.canonicalize().map_err(|_| Error::Scan)?;
+    let manifest_path = root.join(&options.manifest);
+    regular(&manifest_path)?;
+    let mut bytes = Vec::new();
+    File::open(manifest_path)
+        .map_err(|_| Error::Scan)?
+        .take(16_385)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Scan)?;
+    let manifest =
+        monario_node::cli::manifest::parse(&bytes, options.profile).map_err(|_| Error::Scan)?;
+    if manifest.consensus != monario_node::cli::manifest::Consensus::PqTestnetTransparentV1 {
+        return Err(Error::Scan);
+    }
+    let path = root.join(manifest.file);
+    regular(&path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = path.with_file_name(format!(
+            "{}{suffix}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(Error::Scan)?
+        ));
+        match fs::symlink_metadata(&side) {
+            Ok(_) => regular(&side)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::Scan),
+        }
+    }
+    let probe = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| Error::Scan)?;
+    let app: i64 = probe
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .map_err(|_| Error::Scan)?;
+    let version: i64 = probe
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| Error::Scan)?;
+    if app != 0x4d4f4e31 || version != 1 {
+        return Err(Error::Scan);
+    }
+    let singleton: i64 = probe
+        .query_row(
+            "SELECT singleton FROM metadata WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| Error::Scan)?;
+    if singleton != 1 {
+        return Err(Error::Scan);
+    }
+    drop(probe);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Scan)?
+        .as_secs();
+    let verifier = TestnetVerifier::new(options.profile).map_err(|_| Error::Scan)?;
+    let opened = if let Some(commitment) = options.checkpoint {
+        DurableChain::open_read_only_with_checkpoint(
+            &path,
+            manifest.config,
+            manifest.root,
+            verifier,
+            now,
+            TrustedCheckpoint::from_commitment(commitment),
+            monario_node::cli::STATE_CHECKPOINT_LIMITS,
+        )
+    } else {
+        DurableChain::open_read_only(&path, manifest.config, manifest.root, verifier, now)
+    };
+    opened.map_err(|error| match error {
+        StorageError::Busy => Error::ScanBusy,
+        _ => Error::Scan,
+    })
 }
 pub(super) fn open(options: &Options) -> Result<DurableChain<V6Verifier>, Error> {
     // The directory and its ancestors must be protected from hostile replacement,

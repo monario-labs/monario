@@ -703,7 +703,7 @@ pub fn execute(
             .write_all(HELP.as_bytes())
             .and_then(|_| {
                 output.write_all(
-                    b"PQ testnet builds: pq-address --profile HEX [--account N; default 0] reserves an experimental ML-DSA-65 receiver. Standard wallet scanning and spending are not integrated yet.\n",
+                    b"PQ testnet builds: pq-address --profile HEX [--account N; default 0] reserves an experimental ML-DSA-65 receiver. Transparent balance scanning is supported for the PQ testnet profile; PQ spending and shielded transactions are not integrated.\n",
                 )
             })
             .map_err(|_| Error::Output)?;

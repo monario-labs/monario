@@ -98,6 +98,10 @@ jobs:
         run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet-cli --features pq-testnet pq_address_cli_
         shell: bash
 
+      - name: Run PQ wallet mined-reward balance test
+        run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet-cli --features pq-testnet balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward
+        shell: bash
+
       - name: Build experimental PQ testnet node
         run: cargo +"$RUSTUP_TOOLCHAIN" build --locked --release -p monario-node --features pq-testnet
         shell: bash

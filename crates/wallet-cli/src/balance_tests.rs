@@ -405,6 +405,133 @@ fn manifest_file(path: &Path, cfg: &Config) -> [u8; 32] {
         .validation_profile()
 }
 
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward() {
+    let dir = private_dir();
+    let mut document: serde_json::Value =
+        serde_json::from_str(&monario_node::cli::manifest::template().unwrap()).unwrap();
+    document["consensus"] = "pq-testnet-transparent-v1".into();
+    document["chain_id"] = serde_json::json!("11".repeat(32));
+    document["root_id"] = serde_json::json!("22".repeat(32));
+    document["root_commitment"] = serde_json::json!("33".repeat(32));
+    document["initial_bits"] = serde_json::json!(0x207fffff_u32);
+    document["pow_limit_bits"] = serde_json::json!(0x207fffff_u32);
+    let template = serde_json::to_string(&document).unwrap();
+    let (profile, manifest) = monario_node::cli::manifest::profile(template.as_bytes()).unwrap();
+    let chain_path = dir.path().join(&manifest.file);
+    std::fs::File::create(&chain_path).unwrap();
+    monario_node::cli::manifest::initialize(&chain_path, &manifest, 1_000_000).unwrap();
+    std::fs::write(dir.path().join("chain.json"), template).unwrap();
+    let mut store = WalletStore::create(
+        &WalletDirectory::open(dir.path()).unwrap(),
+        "wallet",
+        Seed::from_bytes(&[8; 32]).unwrap(),
+        Network::Test,
+        &password(PASSWORD).unwrap(),
+    )
+    .unwrap();
+    let options = Options {
+        directory: dir.path().to_path_buf(),
+        manifest: "chain.json".into(),
+        profile,
+        external: 1,
+        internal: 0,
+        blocks: 100,
+        checkpoint: None,
+        rescan: false,
+        with_inputs: false,
+    };
+
+    let output =
+        serde_json::to_value(crate::balance::execute(&store, 0, options.clone()).unwrap()).unwrap();
+    assert_eq!(output["validation_profile"], hex(&profile));
+    assert_eq!(output["height"], "0");
+    assert_eq!(output["confirmed_transparent_atoms"], "0");
+    assert_eq!(output["confirmed_private_atoms"], "0");
+    assert_eq!(output["complete_to_local_tip"], true);
+
+    let receiver = store
+        .next_pq_address(0, Scope::External, profile)
+        .unwrap()
+        .address;
+    let manifest = monario_node::cli::manifest::parse(
+        &fs::read(dir.path().join("chain.json")).unwrap(),
+        profile,
+    )
+    .unwrap();
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+    let chain = DurableChain::open(
+        &chain_path,
+        manifest.config,
+        manifest.root,
+        verifier,
+        1_000_000,
+    )
+    .unwrap();
+    let mut node = monario_node::Node::new(
+        chain,
+        monario_node::Limits {
+            peers: 4,
+            receive_bytes: 12_000_000,
+            send_bytes: 6_000_000,
+            messages_per_window: 128,
+            bytes_per_window: 6_000_000,
+            tx_checks_per_window: 16,
+        },
+        monario_chain::mempool::Limits {
+            transactions: 10,
+            bytes: 100_000,
+            inputs: 100,
+            minimum_fee: monario_monetary::Amount::ZERO,
+        },
+    )
+    .unwrap();
+    let clock = monario_node::Clock {
+        monotonic_ms: 0,
+        unix_seconds: 1_000_000,
+    };
+    let reward = std::cell::Cell::new(0_u64);
+    let work = node
+        .prepare_work_with_coinbase(clock.unix_seconds, clock, 0, |plan| {
+            reward.set(plan.miner_maximum.atoms());
+            monario_pq_consensus::transaction_auth::encode_coinbase(
+                plan.height,
+                plan.miner_maximum.atoms(),
+                receiver.key_commitment(),
+            )
+            .map_err(|_| monario_chain::Error::Coinbase)
+        })
+        .unwrap()
+        .work;
+    let mut miner = monario_node::mining::cpu::Miner::new(
+        &work,
+        0,
+        u64::MAX,
+        monario_randomx::Mode::Interpreter,
+    )
+    .unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let nonce = (0..64)
+        .find_map(|_| match miner.search_batch(4096, &stop).unwrap() {
+            monario_node::mining::cpu::Batch::Found(solution) => Some(solution.nonce),
+            monario_node::mining::cpu::Batch::Pending => None,
+            monario_node::mining::cpu::Batch::Exhausted => {
+                panic!("easy testnet target exhausted")
+            }
+            monario_node::mining::cpu::Batch::Cancelled => unreachable!(),
+        })
+        .expect("easy testnet target should be found within 64 batches");
+    node.submit_work(&work, nonce, clock).unwrap();
+
+    let output =
+        serde_json::to_value(crate::balance::execute(&store, 0, options).unwrap()).unwrap();
+    assert_eq!(output["height"], "1");
+    assert_eq!(output["confirmed_transparent_atoms"], "0");
+    assert_eq!(output["immature_coinbase_atoms"], reward.get().to_string());
+    assert_eq!(output["receipt_count"], 1);
+}
+
 #[test]
 fn wallet_scan_requires_the_first_block_asert_profile_when_enabled() {
     let dir = tempfile::tempdir().unwrap();

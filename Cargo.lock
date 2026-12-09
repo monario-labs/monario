@@ -2497,6 +2497,8 @@ dependencies = [
  "monario-chain",
  "monario-monetary",
  "monario-node",
+ "monario-pq-consensus",
+ "monario-randomx",
  "monario-v6",
  "monario-wallet",
  "monario-wallet-scan",

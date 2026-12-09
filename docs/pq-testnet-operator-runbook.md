@@ -4,9 +4,11 @@ This runbook covers two separate, opt-in testnet prototypes: a PQ-only peer
 transport selected with `--pq-config`, and the experimental
 `pq-testnet-transparent-v1` consensus selected by a chain manifest. The latter
 uses post-quantum authorization for transparent transactions and PQ coinbase
-encoding. It does not provide shielded transactions, a PQ wallet scanner, a
-post-quantum proof of work, or mainnet-ready consensus. Do not use it for funds.
-The normal V6 profile remains separate and unchanged.
+encoding. The PQ-enabled wallet CLI can scan transparent balances for this
+profile, but replays the chain from genesis on each invocation. It does not
+provide shielded transactions, post-quantum proof of work, or mainnet-ready
+consensus. Do not use it for funds. The normal V6 profile remains separate and
+unchanged.
 
 ## Build and provision
 
@@ -68,9 +70,11 @@ version, and out-of-band pins. Network access may require the operating system
 firewall to allow the selected listen port.
 
 The PQ runtime currently rejects the classical wallet scan endpoint and
-off-host RPC listener. Loopback RPC remains available. Wallet scanning and
-shielded transaction construction are not integrated with this experimental
-consensus yet.
+off-host RPC listener. Loopback RPC remains available. The PQ-enabled wallet
+CLI scans transparent balances by reading the PQ chain directly; this scan is
+experimental and currently replays from genesis on every invocation. PQ spend
+construction/submission and shielded transaction construction are not
+integrated with this experimental consensus yet.
 
 Before any public testnet rollout, operators must test separate node processes
 with the intended firewall/NAT topology, confirm peer authentication and

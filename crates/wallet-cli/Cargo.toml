@@ -25,9 +25,11 @@ subtle = "=2.6.1"
 secp256k1 = "=0.33.1"
 ripemd = "=0.2.0"
 sha2 = "=0.11.1"
+monario-pq-consensus = { path = "../pq-consensus", optional = true }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
+monario-randomx = { path = "../randomx" }
 orchard = { version = "=0.16.0", default-features = false, features = ["std"] }
 incrementalmerkletree = { version = "=0.9.0", features = ["legacy-api"] }
 zcash_primitives = { version = "=0.31.0", default-features = false, features = ["std"] }
@@ -37,7 +39,12 @@ zcash_script = "=0.6.0"
 
 [features]
 default = []
-pq-testnet = ["monario-wallet/pq-testnet"]
+pq-testnet = [
+    "monario-wallet/pq-testnet",
+    "monario-wallet-scan/pq-testnet",
+    "monario-node/pq-testnet",
+    "dep:monario-pq-consensus",
+]
 
 [lints.rust]
 unsafe_code = "forbid"
