@@ -538,6 +538,7 @@ fn executable_pq_consensus_processes_sync_a_mined_block_over_pq_transport() {
                 .is_some_and(|height| height >= 1)
             && left_status["peers"].as_u64() == Some(1)
             && right_status["peers"].as_u64() == Some(1)
+            && right_status["mining"]["workers"].as_u64() == Some(1)
             && left_status["tip"] == right_status["tip"]
         {
             break (left_status.clone(), right_status.clone());
