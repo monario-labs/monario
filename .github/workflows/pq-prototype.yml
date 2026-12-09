@@ -180,6 +180,7 @@ jobs:
           manifest=tools/pq-shielded-prototype/Cargo.toml
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-public-nullifier
+          cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-public-profile
           for case in --wrong-secret --invalid-membership --invalid-balance; do
             if cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- "$case"; then
               echo "invalid witness unexpectedly accepted: $case" >&2

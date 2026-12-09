@@ -106,18 +106,19 @@ fn add_membership(builder: &CircuitBuilder, leaf: [Wire; 8]) -> ([Wire; 8], Vec<
     (current, siblings, directions)
 }
 
-fn add_note(builder: &CircuitBuilder, public_commitment: bool) -> NoteWires {
+fn add_note(builder: &CircuitBuilder, profile: [Wire; 8], public_commitment: bool) -> NoteWires {
     let amount = builder.add_witness();
     let secret: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
     let rho: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
     let key_hash = hash_wires(builder, KEY_DOMAIN, &secret, 36);
     let amount_hi = builder.shr(amount, 32);
     let amount_lo = builder.band(amount, builder.add_constant_64(u32::MAX as u64));
-    let mut note_parts = Vec::with_capacity(18);
+    let mut note_parts = Vec::with_capacity(26);
+    note_parts.extend(profile);
     note_parts.extend([amount_hi, amount_lo]);
     note_parts.extend(key_hash);
     note_parts.extend(rho);
-    let computed_commitment = hash_wires(builder, NOTE_DOMAIN, &note_parts, 76);
+    let computed_commitment = hash_wires(builder, NOTE_DOMAIN, &note_parts, 108);
     let commitment = if public_commitment {
         let public = public_digest(builder);
         assert_digest(builder, "output_commitment", computed_commitment, public);
@@ -134,13 +135,14 @@ fn add_note(builder: &CircuitBuilder, public_commitment: bool) -> NoteWires {
     }
 }
 
-fn note_commitment(amount: u64, secret: &[u8; 32], rho: &[u8; 32]) -> [u8; 32] {
+fn note_commitment(profile: &[u8; 32], amount: u64, secret: &[u8; 32], rho: &[u8; 32]) -> [u8; 32] {
     let nk = hash(KEY_DOMAIN, &[secret]);
-    hash(NOTE_DOMAIN, &[&amount.to_be_bytes(), &nk, rho])
+    hash(NOTE_DOMAIN, &[profile, &amount.to_be_bytes(), &nk, rho])
 }
 
 fn fill_note(
     wires: &NoteWires,
+    profile: &[u8; 32],
     amount: u64,
     secret: &[u8; 32],
     rho: &[u8; 32],
@@ -152,7 +154,7 @@ fn fill_note(
     if wires.public_commitment {
         fill_digest(
             wires.commitment,
-            note_commitment(amount, secret, rho),
+            note_commitment(profile, amount, secret, rho),
             witness,
         );
     }
@@ -197,9 +199,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let wrong_secret = args.iter().any(|arg| arg == "--wrong-secret");
     let invalid_balance = args.iter().any(|arg| arg == "--invalid-balance");
     let mutate_public_nullifier = args.iter().any(|arg| arg == "--mutate-public-nullifier");
+    let mutate_public_profile = args.iter().any(|arg| arg == "--mutate-public-profile");
+    let profile_id = [0x54; 32];
     let builder = CircuitBuilder::new();
-    let input = add_note(&builder, false);
-    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, true));
+    let profile = public_digest(&builder);
+    let input = add_note(&builder, profile, false);
+    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, profile, true));
     let fee = builder.add_inout();
     let (outputs_sum, output_carry) = builder.iadd(outputs[0].amount, outputs[1].amount);
     assert_no_u64_overflow(&builder, "outputs_sum_no_overflow", output_carry);
@@ -213,13 +218,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let key_hash = hash_wires(&builder, KEY_DOMAIN, &input.secret, 36);
     let nullifier = public_digest(&builder);
-    let mut nullifier_parts = Vec::with_capacity(16);
+    let mut nullifier_parts = Vec::with_capacity(24);
+    nullifier_parts.extend(profile);
     nullifier_parts.extend(key_hash);
     nullifier_parts.extend(input.rho);
     assert_digest(
         &builder,
         "nullifier",
-        hash_wires(&builder, NULLIFIER_DOMAIN, &nullifier_parts, 68),
+        hash_wires(&builder, NULLIFIER_DOMAIN, &nullifier_parts, 100),
         nullifier,
     );
 
@@ -245,8 +251,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         getrandom::fill(sibling)?;
     }
     let nk = hash(KEY_DOMAIN, &[&path.secret]);
-    let commitment_value = note_commitment(path.amount, &path.secret, &path.rho);
-    let nullifier_value = hash(NULLIFIER_DOMAIN, &[&nk, &path.rho]);
+    let commitment_value = note_commitment(&profile_id, path.amount, &path.secret, &path.rho);
+    let nullifier_value = hash(NULLIFIER_DOMAIN, &[&profile_id, &nk, &path.rho]);
     let root_value = root_for(commitment_value, &path);
     let mut secret_witness = path.secret;
     if wrong_secret {
@@ -258,8 +264,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut witness = circuit.new_witness_filler();
+    fill_digest(profile, profile_id, &mut witness);
     fill_note(
         &input,
+        &profile_id,
         path.amount,
         &secret_witness,
         &path.rho,
@@ -268,6 +276,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for index in 0..outputs.len() {
         fill_note(
             &outputs[index],
+            &profile_id,
             path.output_amounts[index],
             &path.output_secrets[index],
             &path.output_rhos[index],
@@ -300,15 +309,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut verifier_transcript = VerifierTranscript::new(StdChallenger::default(), proof.clone());
     let mut public = witness.inout().to_vec();
     if mutate_public_nullifier {
-        public[17].0 ^= 1;
+        public[25].0 ^= 1;
+    }
+    if mutate_public_profile {
+        public[0].0 ^= 1;
     }
     let verification = verifier.verify(&public, &mut verifier_transcript);
-    if mutate_public_nullifier {
+    if mutate_public_nullifier || mutate_public_profile {
         assert!(
             verification.is_err(),
-            "verifier accepted a mutated nullifier"
+            "verifier accepted a mutated public input"
         );
-        println!("Mutated public nullifier rejected by the verifier");
+        println!("Mutated public input rejected by the verifier");
         return Ok(());
     }
     verification?;
@@ -316,7 +328,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let verify_time = verify_started.elapsed();
 
     let receiver = note_encryption::ReceiverKey::generate();
-    let profile_id = [0x54; 32];
     let recipient = pq_address::PqShieldedAddress::new(
         pq_address::Network::Test,
         profile_id,
@@ -347,7 +358,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
         assert_eq!(
             recovered_commitment,
-            note_commitment(output_note.amount, &output_note.secret, &output_note.rho)
+            note_commitment(
+                &profile_id,
+                output_note.amount,
+                &output_note.secret,
+                &output_note.rho,
+            )
         );
         assert_eq!(
             note_encryption::decrypt_note(

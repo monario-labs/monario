@@ -227,6 +227,26 @@ README says the crate has not received a paid audit. This ciphertext is not
 bound to the Binius proof or a Monario address, and is not used by the wallet or
 consensus.
 
+### Research update (9 December 2026): chain-profile binding
+
+The isolated circuit now takes the 32-byte chain validation profile as a
+public proof input and includes it in the note-commitment and nullifier
+preimages. The note-encryption experiment includes that same profile in its
+commitment and associated data, so a note opening recovered under a different
+profile fails its commitment check. A verifier mutation test changes the
+profile public input after proof generation and requires verification to fail;
+the equivalent nullifier mutation is also rejected. A Windows x64 run with the
+pinned Binius64 revision measured setup 0.95 s, proving 1.28 s, verification
+1.82 s, a 385,776-byte proof, 41 public words, and 27,334 AND constraints.
+
+This only demonstrates statement-level chain separation in the toy circuit.
+The profile is not yet connected to a Monario manifest or consensus verifier;
+recipient/ciphertext binding, transaction expiry, global nullifier uniqueness,
+ledger rollback/reorg handling, production address and tree compatibility,
+cryptographic review, and wallet integration remain unresolved. CI now runs the
+profile-mutation rejection case. This change does not activate or upgrade any
+testnet or mainnet consensus.
+
 The isolated `pq_address.rs` prototype carries the full 1,184-byte ML-KEM-768
 public key and 32-byte profile in a versioned Base64URL address with a
 domain-separated 8-byte checksum. Its current encoding is 1,639 characters;

@@ -68,12 +68,13 @@ pub struct EncryptedNote {
     pub ciphertext: Vec<u8>,
 }
 
-pub fn note_commitment(note: &NoteOpening) -> [u8; 32] {
+pub fn note_commitment(profile_id: &[u8; 32], note: &NoteOpening) -> [u8; 32] {
     let mut key_hash = Sha256::new();
     key_hash.update(KEY_DOMAIN);
     key_hash.update(note.secret);
     let mut commitment = Sha256::new();
     commitment.update(NOTE_DOMAIN);
+    commitment.update(profile_id);
     commitment.update(note.amount.to_be_bytes());
     commitment.update(key_hash.finalize());
     commitment.update(note.rho);
@@ -113,7 +114,7 @@ pub fn encrypt_note(
     output_index: u32,
     note: &NoteOpening,
 ) -> Result<([u8; 32], EncryptedNote), hpke::HpkeError> {
-    let commitment = note_commitment(note);
+    let commitment = note_commitment(profile_id, note);
     let encrypted = encrypt(
         receiver_public,
         profile_id,
@@ -133,7 +134,7 @@ pub fn decrypt_note(
 ) -> Result<NoteOpening, NoteDecryptError> {
     let plaintext = decrypt(receiver, profile_id, output_index, commitment, encrypted)?;
     let note = decode_note(&plaintext)?;
-    if note_commitment(&note) != *commitment {
+    if note_commitment(profile_id, &note) != *commitment {
         return Err(NoteDecryptError::CommitmentMismatch);
     }
     Ok(note)
@@ -239,6 +240,7 @@ mod tests {
         let (commitment, encrypted) =
             encrypt_note(&receiver.public_bytes(), &profile, 1, &note).unwrap();
 
+        assert_ne!(commitment, note_commitment(&[0x22; 32], &note));
         assert_eq!(
             decrypt_note(&receiver, &profile, 1, &commitment, &encrypted).unwrap(),
             note

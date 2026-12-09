@@ -34,39 +34,43 @@ before using these results.
 
 ## Unified transaction relation experiment
 
-The `spend-membership` binary now proves a single one-input/two-output
-transaction relation: the input note opens to a hidden amount and a spend
-secret, the nullifier is derived from that note, the input commitment belongs
-to a depth-32 SHA-256 Merkle tree, two output commitments open to hidden amounts,
-and `input = output_1 + output_2 + fee` with overflow rejected. The fee,
-nullifier, output commitments, and tree root are public. On the same
-host/profile, a valid run measured 0.97 s setup, 1.21 s proving, 1.97 s
-verification, a 385,776-byte proof, 33 public words, and 27,323 AND constraints.
-This tree uses SHA-256 and does not match Monario's current Orchard tree hash or
-encoding.
+The `spend-membership` binary proves a single one-input/two-output transaction
+relation: the input note opens to a hidden amount and spend secret, the
+nullifier is derived from that note and chain profile, the input commitment
+belongs to a depth-32 SHA-256 Merkle tree, two output commitments open to hidden
+amounts under the same profile, and `input = output_1 + output_2 + fee` with
+overflow rejected. The chain profile, fee, nullifier, output commitments, and
+tree root are public. Note recovery checks the profile-bound commitment. A
+Windows x64 run measured 0.95 s setup, 1.28 s proving, 1.82 s verification, a
+385,776-byte proof, 41 public words, and 27,334 AND constraints with the pinned
+Binius64 revision. This tree uses SHA-256 and does not match Monario's current
+Orchard tree hash or encoding.
 
 ```powershell
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership
 ```
 
-Each deliberately invalid witness must fail before proof generation:
+Invalid witness mutations must fail before proof generation:
 
 ```powershell
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --wrong-secret
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --invalid-membership
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --invalid-balance
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-public-nullifier
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-public-profile
 ```
 
-The public-claim mutation case generates a valid proof, changes one public
-nullifier word before verification, and requires the verifier to reject it.
-This exercises statement binding in the pinned library for this circuit; it is
-not a substitute for upstream review, cryptanalysis, or a consensus audit.
+The public-claim mutation cases generate a valid proof, change one public
+nullifier or chain-profile word before verification, and require the verifier
+to reject it. Profile separation is also used when deriving note commitments
+and nullifiers, and is authenticated as note-encryption context. This exercises
+statement binding in the pinned library for this circuit; it is not a
+substitute for upstream review, cryptanalysis, or a consensus audit.
 
 The relation remains a prototype, not a valid transaction or selected
 cryptographic design. It does not establish global nullifier uniqueness in
-chain state, recipient/transaction binding, encrypted note recovery, ledger
-reorg behavior, compatibility with Monario's deployed private-pool format, or
+chain state, recipient/ciphertext binding, transaction expiry, ledger reorg
+behavior, compatibility with Monario's deployed private-pool format, or
 security against malicious circuits. The spend preimage scheme, SHA-256 tree,
 and Binius64 setup parameters require independent cryptographic review. No
 Monario consensus or wallet code uses this circuit.
