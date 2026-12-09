@@ -95,8 +95,9 @@ Before any public testnet rollout, operators must test separate node processes
 with the intended firewall/NAT topology, confirm peer authentication and
 consensus sync, and test mining, restart/key persistence, malformed configs,
 and old-peer rejection. Automated tests now include two independent node
-processes syncing a locally mined block over pinned PQ transport. The block and
-payment relay test still uses two nodes in separate threads in one test
-process; neither test is evidence of public-network operation. This experimental
-transport does not upgrade the chain's consensus rules or protect transaction
-signatures and shielded proofs from quantum attacks.
+processes syncing a locally mined block, relaying a signed PQ transparent
+payment, and confirming it in the next block over pinned PQ transport. This
+local process test is not evidence of public-network operation. This
+transport itself does not change consensus. The PQ transparent-authorization
+profile remains testnet-only; shielded proofs and proof of work have no
+post-quantum upgrade in this prototype.
