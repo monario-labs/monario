@@ -711,6 +711,284 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
     assert!(received, "peer did not persist the relayed PQ spend output");
 }
 
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_testnet_node_process_worker() {
+    use crate::transport::{PqIdentity, PqPeerTarget, PqTcpConfig, PqTcpDriver, pq_tls};
+    use std::{
+        fs,
+        net::SocketAddr,
+        path::PathBuf,
+        sync::{Arc, atomic::Ordering},
+    };
+
+    let Ok(role) = std::env::var("MONAR_PQ_NODE_PROCESS_ROLE") else {
+        return;
+    };
+    let dir = PathBuf::from(std::env::var_os("MONAR_PQ_NODE_PROCESS_DIR").unwrap());
+    let profile_path = PathBuf::from(std::env::var_os("MONAR_PQ_NODE_PROCESS_PROFILE").unwrap());
+    let profile: [u8; 32] = fs::read(profile_path).unwrap().try_into().unwrap();
+    let address: SocketAddr = std::env::var("MONAR_PQ_NODE_PROCESS_ADDRESS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let identity = PqIdentity::generate().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let driver = if role == "left" {
+        let fingerprint = pq_tls::certificate_fingerprint(&identity).unwrap();
+        let mut public_pins = identity.peer_id().to_vec();
+        public_pins.extend(fingerprint);
+        fs::write(
+            std::env::var_os("MONAR_PQ_NODE_PROCESS_PINS").unwrap(),
+            public_pins,
+        )
+        .unwrap();
+        PqTcpDriver::new(PqTcpConfig {
+            consensus_profile: profile,
+            listen: Some(address),
+            connect: Vec::new(),
+        })
+        .unwrap()
+    } else {
+        assert_eq!(role, "right");
+        let pins: [u8; 64] = fs::read(std::env::var_os("MONAR_PQ_NODE_PROCESS_PINS").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        PqTcpDriver::new(PqTcpConfig {
+            consensus_profile: profile,
+            listen: None,
+            connect: vec![PqPeerTarget {
+                address,
+                peer_id: pins[..32].try_into().unwrap(),
+                certificate_fingerprint: pins[32..].try_into().unwrap(),
+            }],
+        })
+        .unwrap()
+    };
+    let mut config = crate::tests::config();
+    config.initial_bits = 0x207f_ffff;
+    config.pow_limit_bits = 0x207f_ffff;
+    config.coinbase_maturity = 1;
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+    let store = DurableChain::open(
+        &dir.join("chain.sqlite"),
+        config,
+        root(),
+        verifier,
+        1_000_000,
+    )
+    .unwrap();
+    let mut node = Node::new(
+        store,
+        crate::Limits {
+            peers: 4,
+            receive_bytes: 1_000_000,
+            send_bytes: 1_000_000,
+            messages_per_window: 128,
+            bytes_per_window: 2_000_000,
+            tx_checks_per_window: 16,
+        },
+        mempool::Limits {
+            transactions: 100,
+            bytes: 1_000_000,
+            inputs: 1000,
+            minimum_fee: monario_monetary::Amount::ZERO,
+        },
+    )
+    .unwrap();
+    let stop_on_file = stop.clone();
+    let mining_stop = stop.clone();
+    let stop_path = PathBuf::from(std::env::var_os("MONAR_PQ_NODE_PROCESS_STOP").unwrap());
+    let result_path = PathBuf::from(std::env::var_os("MONAR_PQ_NODE_PROCESS_RESULT").unwrap());
+    let seed = monario_wallet::Seed::from_bytes(&[0x33; 32]).unwrap();
+    let payout = seed
+        .pq_testnet_key(
+            Network::Test,
+            profile,
+            0,
+            monario_wallet::Scope::External,
+            0,
+        )
+        .unwrap()
+        .address()
+        .key_commitment();
+    let mut mined = false;
+    driver
+        .run_with(&mut node, &identity, &stop, move |node, clock| {
+            let height = node
+                .source()
+                .chain()
+                .map_err(|_| crate::Error::Storage)?
+                .height();
+            if role == "left" {
+                if stop_path.is_file() {
+                    stop_on_file.store(true, Ordering::Release);
+                }
+                if height == 0 && !mined {
+                    let work = node
+                        .prepare_work_with_coinbase(clock.unix_seconds, clock, 0, |plan| {
+                            monario_pq_consensus::transaction_auth::encode_coinbase(
+                                plan.height,
+                                plan.miner_maximum.atoms(),
+                                payout,
+                            )
+                            .map_err(|_| monario_chain::Error::Coinbase)
+                        })
+                        .map_err(|_| crate::Error::Mining)?
+                        .work;
+                    let verifier = monario_randomx::Verifier::new(&work.seed())
+                        .map_err(|_| crate::Error::Mining)?;
+                    let mut miner = cpu::Miner::with_verifier(&work, 0, 4096, verifier)
+                        .map_err(|_| crate::Error::Mining)?;
+                    let nonce = match miner
+                        .search_batch(4096, &mining_stop)
+                        .map_err(|_| crate::Error::Mining)?
+                    {
+                        cpu::Batch::Found(solution) => solution.nonce,
+                        _ => return Err(crate::Error::Mining),
+                    };
+                    node.submit_work(&work, nonce, clock)
+                        .map_err(|_| crate::Error::Mining)?;
+                    mined = true;
+                }
+            } else if height >= 1 {
+                fs::write(
+                    &result_path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "height": height,
+                        "tip": node.source().chain().map_err(|_| crate::Error::Storage)?.tip(),
+                    }))
+                    .map_err(|_| crate::Error::Storage)?,
+                )
+                .map_err(|_| crate::Error::Storage)?;
+                stop_on_file.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_testnet_two_node_processes_mine_and_sync_over_pinned_transport() {
+    use std::{
+        fs,
+        net::{SocketAddr, TcpListener},
+        process::{Child, Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const WORKER: &str = "mining::tests::pq_testnet_node_process_worker";
+    fn wait(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let _guard = REAL.lock().unwrap();
+    let left_dir = crate::tests::private_tempdir();
+    let right_dir = crate::tests::private_tempdir();
+    let mut config = crate::tests::config();
+    config.initial_bits = 0x207f_ffff;
+    config.pow_limit_bits = 0x207f_ffff;
+    config.coinbase_maturity = 1;
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+    let initialized = DurableChain::open(
+        &left_dir.path().join("chain.sqlite"),
+        config.clone(),
+        root(),
+        verifier,
+        1_000_000,
+    )
+    .unwrap();
+    let profile = initialized.chain().unwrap().validation_profile();
+    drop(initialized);
+    let profile_path = left_dir.path().join("profile.bin");
+    fs::write(&profile_path, profile).unwrap();
+    let pins_path = left_dir.path().join("peer-pins.bin");
+    let stop_path = left_dir.path().join("stop.node");
+    let result_path = right_dir.path().join("result.json");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address: SocketAddr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let exe = std::env::current_exe().unwrap();
+    let worker = |role: &str, dir: &std::path::Path| {
+        Command::new(&exe)
+            .args(["--exact", WORKER, "--nocapture"])
+            .env("MONAR_PQ_NODE_PROCESS_ROLE", role)
+            .env("MONAR_PQ_NODE_PROCESS_DIR", dir)
+            .env("MONAR_PQ_NODE_PROCESS_PROFILE", &profile_path)
+            .env("MONAR_PQ_NODE_PROCESS_ADDRESS", address.to_string())
+            .env("MONAR_PQ_NODE_PROCESS_PINS", &pins_path)
+            .env("MONAR_PQ_NODE_PROCESS_STOP", &stop_path)
+            .env("MONAR_PQ_NODE_PROCESS_RESULT", &result_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut left = worker("left", left_dir.path());
+    let pin_deadline = Instant::now() + Duration::from_secs(20);
+    while !pins_path.is_file() || fs::metadata(&pins_path).unwrap().len() != 64 {
+        if left.try_wait().unwrap().is_some() || Instant::now() >= pin_deadline {
+            let _ = left.kill();
+            panic!("PQ node process did not publish its public peer pins");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mut right = worker("right", right_dir.path());
+    let right_status = wait(&mut right, Duration::from_secs(45));
+    if right_status.is_none_or(|status| !status.success()) {
+        let _ = right.kill();
+        let right_output = right.wait_with_output().ok();
+        let _ = left.kill();
+        panic!(
+            "independent PQ node process failed to sync the mined block: status={right_status:?}, stdout={}, stderr={}",
+            right_output
+                .as_ref()
+                .and_then(|output| String::from_utf8(output.stdout.clone()).ok())
+                .unwrap_or_default(),
+            right_output
+                .and_then(|output| String::from_utf8(output.stderr).ok())
+                .unwrap_or_default()
+        );
+    }
+    fs::write(&stop_path, b"stop").unwrap();
+    let left_status = wait(&mut left, Duration::from_secs(20));
+    if left_status.is_none_or(|status| !status.success()) {
+        let _ = left.kill();
+        panic!("PQ mining node process did not stop cleanly");
+    }
+    let result: serde_json::Value =
+        serde_json::from_slice(&fs::read(&result_path).unwrap()).unwrap();
+    assert_eq!(result["height"], 1);
+    let profile_verifier =
+        monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let right_chain = DurableChain::open(
+        &right_dir.path().join("chain.sqlite"),
+        config,
+        root(),
+        profile_verifier,
+        now,
+    );
+    let right_chain = right_chain.expect("synced node chain did not reopen");
+    assert_eq!(right_chain.chain().unwrap().height(), 1);
+}
+
 #[test]
 fn fixed_nonce_insufficient_work_does_not_change_chain_or_mempool() {
     let _guard = REAL.lock().unwrap();

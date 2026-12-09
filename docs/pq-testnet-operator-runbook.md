@@ -5,8 +5,10 @@ transport selected with `--pq-config`, and the experimental
 `pq-testnet-transparent-v1` consensus selected by a chain manifest. The latter
 uses post-quantum authorization for transparent transactions and PQ coinbase
 encoding. The PQ-enabled wallet CLI can scan transparent balances for this
-profile, but replays the chain from genesis on each invocation. It does not
-provide shielded transactions, post-quantum proof of work, or mainnet-ready
+profile using an encrypted incremental scan cache. Its experimental `pq-send`
+command selects mature, unreserved transparent outputs, signs locally, and
+queues the exact signed bytes in an explicitly pinned local node inbox. It does
+not provide shielded transactions, post-quantum proof of work, or mainnet-ready
 consensus. Do not use it for funds. The normal V6 profile remains separate and
 unchanged.
 
@@ -71,14 +73,30 @@ firewall to allow the selected listen port.
 
 The PQ runtime currently rejects the classical wallet scan endpoint and
 off-host RPC listener. Loopback RPC remains available. The PQ-enabled wallet
-CLI scans transparent balances by reading the PQ chain directly; this scan is
-experimental and currently replays from genesis on every invocation. PQ spend
-construction/submission and shielded transaction construction are not
-integrated with this experimental consensus yet.
+CLI reads the PQ chain directly and caches its validated transparent scan
+projection in the encrypted wallet. A `balance` invocation takes the usual
+wallet receipt flags and `--chain-directory DIR --manifest NAME --profile HEX
+--external N --internal N`; it incrementally scans through the validated local
+tip unless `--rescan` is requested.
+
+Experimental transparent payments can be constructed and queued in one CLI
+invocation. Build `monario-wallet` with `--features pq-testnet`, then use
+`pq-send` with the same chain, profile, account and scan flags as `balance`,
+plus `--recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N
+--node-directory DIR --submission-inbox NAME --node-public-key HEX`. The wallet
+automatically selects mature, unreserved transparent funds, persists the
+reservation and signed transaction, and queues the exact bytes in the active
+pinned local inbox. The inbox key must be independently verified. A queued or
+admitted inbox record does not prove peer delivery or chain confirmation. The
+command requires a testnet wallet and rejects mainnet wallets; private/shielded
+payments are not supported by this prototype.
 
 Before any public testnet rollout, operators must test separate node processes
 with the intended firewall/NAT topology, confirm peer authentication and
 consensus sync, and test mining, restart/key persistence, malformed configs,
-and old-peer rejection. This experimental transport does not upgrade the
-chain's consensus rules or protect transaction signatures and shielded proofs
-from quantum attacks.
+and old-peer rejection. Automated tests now include two independent node
+processes syncing a locally mined block over pinned PQ transport. The block and
+payment relay test still uses two nodes in separate threads in one test
+process; neither test is evidence of public-network operation. This experimental
+transport does not upgrade the chain's consensus rules or protect transaction
+signatures and shielded proofs from quantum attacks.
