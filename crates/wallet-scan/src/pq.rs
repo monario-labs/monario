@@ -1,5 +1,5 @@
-//! Session-local balance scanning for the experimental transparent PQ testnet.
-//! No mainnet, shielded-pool or wallet-storage cache support is implied.
+//! Transparent balance scanning for the experimental PQ testnet.
+//! No mainnet or shielded-pool support is implied.
 use super::{Error, Limits, require_retained};
 use monario_address::pq::PqAddress;
 use monario_chain::{
@@ -17,6 +17,16 @@ use monario_wallet::{
     Network, Scope, Seed,
     storage::{StorageError, WalletCheckpoint, WalletStore},
 };
+use sha2::{Digest, Sha256};
+use std::io::{Cursor, Read};
+
+fn read_bytes<const N: usize>(reader: &mut Cursor<&[u8]>) -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|_| Error::InvalidBody)?;
+    Ok(bytes)
+}
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One account's explicitly bounded set of already-issued PQ receive addresses.
@@ -130,8 +140,8 @@ impl State {
     }
 }
 
-/// Incremental in-memory scanner for an explicitly selected PQ testnet chain.
-/// Reorgs replay from the root; callers must not use this as a persistent wallet cache.
+/// Incremental scanner for an explicitly selected PQ testnet chain.
+/// Its encrypted wallet cache contains only authenticated derived state.
 pub struct Scanner {
     profile: Hash,
     root: Hash,
@@ -187,6 +197,168 @@ impl Scanner {
         })
     }
 
+    fn cache_context(&self) -> Hash {
+        let mut bytes = b"Monario/pq-wallet-scan/v1\0".to_vec();
+        bytes.extend(self.profile);
+        bytes.extend(self.root);
+        bytes.push(match self.network {
+            Network::Test => 1,
+            Network::Regtest => 2,
+            Network::Main => 3,
+        });
+        bytes.extend((self.limits.accounts as u64).to_le_bytes());
+        bytes.extend((self.limits.transparent_addresses as u64).to_le_bytes());
+        bytes.extend((self.limits.unspent_coins as u64).to_le_bytes());
+        for (commitment, (account, scope, index)) in &self.watched {
+            bytes.extend(commitment);
+            bytes.extend(account.to_le_bytes());
+            bytes.push(match scope {
+                Scope::External => 0,
+                Scope::Internal => 1,
+            });
+            bytes.extend(index.to_le_bytes());
+        }
+        Sha256::digest(bytes).into()
+    }
+
+    /// Restore the encrypted scan projection if its chain tip remains on this chain.
+    /// The wallet authenticates the cache; a disconnected tip is treated as a reorg
+    /// and causes a full rescan from the root.
+    pub fn restore_cache(
+        &mut self,
+        wallet: &WalletStore,
+        source: &DurableChain<TestnetVerifier>,
+    ) -> Result<bool, Error> {
+        if source.profile_id()? != self.profile || source.chain()?.root_id() != self.root {
+            return Err(Error::WrongChain);
+        }
+        let Some(encoded) = wallet
+            .load_scan_cache(self.cache_context())
+            .map_err(|_| Error::InvalidBody)?
+        else {
+            return Ok(false);
+        };
+        let mut reader = Cursor::new(encoded.as_slice());
+        let mut magic = [0; 8];
+        reader
+            .read_exact(&mut magic)
+            .map_err(|_| Error::InvalidBody)?;
+        if &magic != b"MONPQSC1" {
+            return Err(Error::InvalidBody);
+        }
+        let tip = read_bytes::<32>(&mut reader)?;
+        let height = u64::from_le_bytes(read_bytes::<8>(&mut reader)?);
+        let Some(info) = source.block_info(&tip)? else {
+            return Ok(false);
+        };
+        if info.height != height || (height == 0 && tip != self.root) {
+            return Ok(false);
+        }
+        let count = u32::from_le_bytes(read_bytes::<4>(&mut reader)?) as usize;
+        if count > self.limits.unspent_coins {
+            return Err(Error::Capacity);
+        }
+        let mut state = State {
+            tip,
+            height,
+            coins: BTreeMap::new(),
+            owned: BTreeMap::new(),
+        };
+        for _ in 0..count {
+            let outpoint = OutPoint {
+                transaction: read_bytes::<32>(&mut reader)?,
+                index: u32::from_le_bytes(read_bytes::<4>(&mut reader)?),
+            };
+            let value = Amount::from_atoms(u64::from_le_bytes(read_bytes::<8>(&mut reader)?))
+                .map_err(|_| Error::InvalidBody)?;
+            let created_height = u64::from_le_bytes(read_bytes::<8>(&mut reader)?);
+            let coinbase = match read_bytes::<1>(&mut reader)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::InvalidBody),
+            };
+            let script_len = u16::from_le_bytes(read_bytes::<2>(&mut reader)?) as usize;
+            if script_len != 36 || created_height > height {
+                return Err(Error::InvalidBody);
+            }
+            let mut script = vec![0; script_len];
+            reader
+                .read_exact(&mut script)
+                .map_err(|_| Error::InvalidBody)?;
+            if &script[..4] != b"MPQO" {
+                return Err(Error::InvalidBody);
+            }
+            let coin = Coin {
+                value,
+                script,
+                created_height,
+                coinbase,
+            };
+            if state.coins.insert(outpoint, coin.clone()).is_some() {
+                return Err(Error::InvalidBody);
+            }
+            let commitment: Hash = coin.script[4..]
+                .try_into()
+                .map_err(|_| Error::InvalidBody)?;
+            if let Some((account, scope, index)) = self.watched.get(&commitment) {
+                state.owned.insert(
+                    outpoint,
+                    OwnedCoin {
+                        account: *account,
+                        scope: *scope,
+                        index: *index,
+                        outpoint,
+                        coin,
+                    },
+                );
+            }
+        }
+        if reader.position() as usize != encoded.len() {
+            return Err(Error::InvalidBody);
+        }
+        self.state = state;
+        Ok(true)
+    }
+
+    /// Persist a complete scan projection in the wallet's encrypted cache.
+    pub fn save_cache(
+        &self,
+        wallet: &WalletStore,
+        source: &DurableChain<TestnetVerifier>,
+    ) -> Result<(), Error> {
+        self.current(source)?;
+        let mut encoded = Vec::new();
+        encoded.extend(b"MONPQSC1");
+        encoded.extend(self.state.tip);
+        encoded.extend(self.state.height.to_le_bytes());
+        let count = u32::try_from(self.state.coins.len()).map_err(|_| Error::Capacity)?;
+        encoded.extend(count.to_le_bytes());
+        for (outpoint, coin) in &self.state.coins {
+            if coin.script.len() != 36 {
+                return Err(Error::InvalidBody);
+            }
+            encoded.extend(outpoint.transaction);
+            encoded.extend(outpoint.index.to_le_bytes());
+            encoded.extend(coin.value.atoms().to_le_bytes());
+            encoded.extend(coin.created_height.to_le_bytes());
+            encoded.push(u8::from(coin.coinbase));
+            encoded.extend(
+                u16::try_from(coin.script.len())
+                    .map_err(|_| Error::Capacity)?
+                    .to_le_bytes(),
+            );
+            encoded.extend(&coin.script);
+            if encoded.len() > 4 * 1024 * 1024 {
+                // Caching is an optimization; a large UTXO set must not block a
+                // validated balance from being returned.
+                return Ok(());
+            }
+        }
+        wallet
+            .save_scan_cache(self.cache_context(), &encoded)
+            .map_err(|_| Error::InvalidBody)
+    }
+
     /// Scan at most `blocks` validated bodies. On an error, cached in-memory state
     /// is discarded so no partial or stale balance can be mistaken for current.
     pub fn sync(
@@ -202,7 +374,9 @@ impl Scanner {
             });
         }
         let chain = source.chain()?;
-        require_retained(0, source.history_floor()?)?;
+        if self.state.height == 0 {
+            require_retained(0, source.history_floor()?)?;
+        }
         let mut restarted = false;
         let mut route = chain
             .route_to_tip(self.state.tip)
@@ -212,6 +386,7 @@ impl Scanner {
             })?;
         if !route.disconnected.is_empty() {
             self.state = State::empty(self.root);
+            require_retained(0, source.history_floor()?)?;
             restarted = true;
             route = chain.route_to_tip(self.root).map_err(|error| match error {
                 monario_chain::Error::HistoryUnavailable => Error::SourceHistory,

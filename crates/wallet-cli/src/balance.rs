@@ -226,10 +226,12 @@ fn execute_pq(
         },
     )
     .map_err(|_| Error::Scan)?;
+    let cache_restored = !options.rescan && scanner.restore_cache(store, &source).unwrap_or(false);
     let progress = scanner.sync(&source, options.blocks).map_err(scan_error)?;
     if !progress.complete {
         return Err(Error::Scan);
     }
+    scanner.save_cache(store, &source).map_err(scan_error)?;
     let balance = scanner.balance(&source, account).map_err(scan_error)?;
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let mut receipts = Vec::new();
@@ -273,7 +275,7 @@ fn execute_pq(
             .count(),
         excludes_pending: true,
         chain_checkpoint: options.checkpoint.map(|value| hex(&value)),
-        full_chain_replay: true,
+        full_chain_replay: options.rescan || !cache_restored || progress.restarted,
         receipt_limit: RECEIPT_LIMIT,
         receipt_count: receipts.len(),
         receipts,

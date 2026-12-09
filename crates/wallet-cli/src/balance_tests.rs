@@ -450,6 +450,7 @@ fn balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward() {
     assert_eq!(output["confirmed_transparent_atoms"], "0");
     assert_eq!(output["confirmed_private_atoms"], "0");
     assert_eq!(output["complete_to_local_tip"], true);
+    assert_eq!(output["full_chain_replay"], true);
 
     let receiver = store
         .next_pq_address(0, Scope::External, profile)
@@ -525,11 +526,17 @@ fn balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward() {
     node.submit_work(&work, nonce, clock).unwrap();
 
     let output =
-        serde_json::to_value(crate::balance::execute(&store, 0, options).unwrap()).unwrap();
+        serde_json::to_value(crate::balance::execute(&store, 0, options.clone()).unwrap()).unwrap();
     assert_eq!(output["height"], "1");
     assert_eq!(output["confirmed_transparent_atoms"], "0");
     assert_eq!(output["immature_coinbase_atoms"], reward.get().to_string());
     assert_eq!(output["receipt_count"], 1);
+    assert_eq!(output["full_chain_replay"], false);
+    let resumed =
+        serde_json::to_value(crate::balance::execute(&store, 0, options).unwrap()).unwrap();
+    assert_eq!(resumed["height"], "1");
+    assert_eq!(resumed["immature_coinbase_atoms"], reward.get().to_string());
+    assert_eq!(resumed["full_chain_replay"], false);
 }
 
 #[test]
