@@ -110,34 +110,42 @@ jobs:
         run: cargo +"$RUSTUP_TOOLCHAIN" build --locked --release -p monario-node --features pq-testnet
         shell: bash
 
+      - name: Build experimental PQ testnet wallet CLI
+        run: cargo +"$RUSTUP_TOOLCHAIN" build --locked --release -p monario-wallet-cli --features pq-testnet
+        shell: bash
+
       - name: Stage binary and verification metadata
         shell: bash
         run: |
           set -euo pipefail
-          stage="$RUNNER_TEMP/monario-pq-testnet-node"
+          stage="$RUNNER_TEMP/monario-pq-testnet-bundle"
           mkdir -p "$stage"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             binary="$GITHUB_WORKSPACE/target/release/monario-node.exe"
+            wallet="$GITHUB_WORKSPACE/target/release/monario-wallet.exe"
           else
             binary="$GITHUB_WORKSPACE/target/release/monario-node"
+            wallet="$GITHUB_WORKSPACE/target/release/monario-wallet"
           fi
           cp "$binary" "$stage/"
+          cp "$wallet" "$stage/"
           {
             printf 'EXPERIMENTAL TESTNET ONLY; NOT FOR MAINNET OR REAL FUNDS.\n'
             printf 'Commit: %s\n' "$GITHUB_SHA"
             printf 'Feature: pq-testnet\n'
             printf 'Build runner: %s\n' "$RUNNER_OS"
+            printf 'Includes PQ testnet node and wallet CLI binaries.\n'
             printf 'See docs/pq-testnet-operator-runbook.md in the matching source commit.\n'
           } > "$stage/README.txt"
           cd "$stage"
-          sha256sum monario-node* > SHA256SUMS
+          sha256sum monario-node* monario-wallet* > SHA256SUMS
           sha256sum --check SHA256SUMS
 
-      - name: Upload experimental node artifact
+      - name: Upload experimental PQ testnet bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: monario-pq-testnet-node-${{ matrix.runner }}
-          path: ${{ runner.temp }}/monario-pq-testnet-node/
+          name: monario-pq-testnet-bundle-${{ matrix.runner }}
+          path: ${{ runner.temp }}/monario-pq-testnet-bundle/
           if-no-files-found: error
           retention-days: 14
 

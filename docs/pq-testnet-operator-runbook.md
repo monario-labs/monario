@@ -14,8 +14,17 @@ unchanged.
 
 ## Build and provision
 
-Build the node binary with `--features pq-testnet`. Existing encrypted node
-identity stores need a one-time independent PQ transport key:
+Build both binaries from the same source revision with the experimental
+`pq-testnet` feature:
+
+```text
+cargo build --locked --release -p monario-node -p monario-wallet-cli --features pq-testnet
+```
+
+The CI artifact includes `monario-node` and the `monario-wallet` CLI, with a
+SHA-256 checksum file. These are separate from the desktop wallet and its
+updater. Existing encrypted node identity stores need a one-time independent PQ
+transport key:
 
 ```text
 monario-node pq-identity-provision --directory NODE_DIR --profile PROFILE_HEX \
@@ -80,7 +89,7 @@ wallet receipt flags and `--chain-directory DIR --manifest NAME --profile HEX
 tip unless `--rescan` is requested.
 
 Experimental transparent payments can be constructed and queued in one CLI
-invocation. Build `monario-wallet` with `--features pq-testnet`, then use
+invocation using the matching `monario-wallet` binary, then use
 `pq-send` with the same chain, profile, account and scan flags as `balance`,
 plus `--recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N
 --node-directory DIR --submission-inbox NAME --node-public-key HEX`. The wallet
