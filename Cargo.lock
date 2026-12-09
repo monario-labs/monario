@@ -2526,6 +2526,7 @@ dependencies = [
  "eframe",
  "getrandom 0.4.3",
  "monario-address",
+ "monario-node",
  "monario-randomx",
  "monario-wallet",
  "rfd",

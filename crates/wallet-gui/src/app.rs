@@ -1575,7 +1575,23 @@ impl GuiApp {
                 return;
             }
         };
-        let spec = backend::wallet_address(&wallet, kind, self.state.source.account, &secret);
+        let spec = match state::source_uses_pq_testnet(&self.state.source) {
+            Ok(true) if kind == backend::AddressKind::Transparent => backend::wallet_pq_address(
+                &wallet,
+                &self.state.source.profile,
+                self.state.source.account,
+                &secret,
+            ),
+            Ok(true) => {
+                self.error("private receive addresses are not supported by the PQ testnet wallet");
+                return;
+            }
+            Ok(false) => backend::wallet_address(&wallet, kind, self.state.source.account, &secret),
+            Err(error) => {
+                self.error(error);
+                return;
+            }
+        };
         self.last_action = "Deriving a fresh address".into();
         self.spawn(JobTag::Address, spec);
     }

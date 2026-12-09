@@ -224,10 +224,18 @@ fn wallet_commands_carry_the_exact_public_selector() {
     ] {
         assert!(spec.args.iter().any(|arg| arg == expected), "{expected}");
     }
-    let balance = wallet_balance(&wallet(), &source(), &pw("aaaaaaaaaaaa")).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("chain.json"),
+        include_str!("../../../../launch/testnet/node.json"),
+    )
+    .unwrap();
+    let mut chain_source = source();
+    chain_source.directory = directory.path().display().to_string();
+    chain_source.profile = "33".repeat(32);
+    let balance = wallet_balance(&wallet(), &chain_source, &pw("aaaaaaaaaaaa")).unwrap();
     for expected in [
         "--chain-directory",
-        "C:/Monario/chain",
         "--manifest",
         "chain.json",
         "--profile",
@@ -240,8 +248,69 @@ fn wallet_commands_carry_the_exact_public_selector() {
     ] {
         assert!(balance.args.iter().any(|arg| arg == expected), "{expected}");
     }
+    assert!(balance.args.windows(2).any(|args| {
+        args[0] == "--chain-directory" && args[1] == chain_source.directory
+    }));
     assert!(!balance.args.iter().any(|arg| arg == "--rescan"));
     assert!(balance.args.iter().any(|arg| arg == "--with-inputs"));
+}
+
+#[test]
+fn pq_receive_address_is_profile_bound_and_testnet_only() {
+    let mut test_wallet = wallet();
+    test_wallet.network = Network::Test;
+    let profile = "ab".repeat(32);
+    let spec = wallet_pq_address(&test_wallet, &profile, 3, &pw("aaaaaaaaaaaa")).unwrap();
+    assert_eq!(spec.args[0], "pq-address");
+    for expected in ["--profile", profile.as_str(), "--account", "3"] {
+        assert!(spec.args.iter().any(|arg| arg == expected), "{expected}");
+    }
+    assert!(wallet_pq_address(&wallet(), &profile, 0, &pw("aaaaaaaaaaaa")).is_err());
+    assert!(wallet_pq_address(&test_wallet, "bad", 0, &pw("aaaaaaaaaaaa")).is_err());
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_balance_does_not_request_unsupported_legacy_input_inventory() {
+    let directory = tempfile::tempdir().unwrap();
+    let chain = directory.path().join("chain");
+    std::fs::create_dir_all(&chain).unwrap();
+    let manifest = serde_json::json!({
+        "version": 1,
+        "chain_file": "chain.dat",
+        "consensus": "pq-testnet-transparent-v1",
+        "chain_id": "4d2b45ffd0dc9350bad7773f3d9e3f85f81e986eac95d885d20b275b8c615109",
+        "root_id": "0995e5a8bfbc74c98b944d4ccd019b36b44148b363c561696d805b3c5b69dee2",
+        "root_commitment": "f8bf8414271d6350d4b80b89122d8446e0b0e5ee87b26f0e5ce8a9e7a034a15f",
+        "root_timestamp": 1735689600,
+        "initial_bits": 520570914,
+        "pow_limit_bits": 520617983,
+        "half_life_seconds": 21600,
+        "seed_interval": 720,
+        "seed_lag": 64,
+        "max_future_seconds": 600,
+        "retained_blocks": 100000,
+        "transaction_bytes": 1000000,
+        "transactions": 10000,
+        "inputs_per_transaction": 10000,
+        "outputs_per_transaction": 10000,
+        "script_bytes": 10000
+    });
+    std::fs::write(chain.join("chain.json"), manifest.to_string()).unwrap();
+    let mut source = source();
+    source.directory = chain.display().to_string();
+    source.manifest = "chain.json".into();
+    source.profile = monario_node::cli::manifest::profile(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap()
+        .0
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    let mut test_wallet = wallet();
+    test_wallet.network = Network::Test;
+    let spec = wallet_balance(&test_wallet, &source, &pw("aaaaaaaaaaaa")).unwrap();
+    assert!(!spec.args.iter().any(|arg| arg == "--with-inputs"));
 }
 
 #[test]

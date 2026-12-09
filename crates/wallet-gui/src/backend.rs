@@ -1397,6 +1397,28 @@ pub fn wallet_address(
     Ok(CommandSpec::new(Program::Wallet, args).with_secrets(one(password)))
 }
 
+pub fn wallet_pq_address(
+    wallet: &WalletRef,
+    profile: &str,
+    account: u32,
+    password: &Zeroizing<String>,
+) -> Result<CommandSpec, BackendError> {
+    if wallet.network != Network::Test {
+        return Err(BackendError::Invalid(
+            "post-quantum receive addresses are available only for Testnet".into(),
+        ));
+    }
+    validate_hex(profile, 32, "validation profile")?;
+    let mut args = wallet_base("pq-address", wallet)?;
+    args.extend([
+        "--profile".into(),
+        profile.to_owned(),
+        "--account".into(),
+        account.to_string(),
+    ]);
+    Ok(CommandSpec::new(Program::Wallet, args).with_secrets(one(password)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressKind {
     Private,
@@ -1430,6 +1452,12 @@ pub fn wallet_balance(
     password: &Zeroizing<String>,
 ) -> Result<CommandSpec, BackendError> {
     let mut spec = scan_spec("balance", wallet, source, password)?;
+    #[cfg(feature = "pq-testnet")]
+    if crate::state::source_uses_pq_testnet(source)
+        .map_err(|_| BackendError::Invalid("invalid chain manifest or consensus profile".into()))?
+    {
+        return Ok(spec);
+    }
     spec.args.push("--with-inputs".into());
     Ok(spec)
 }

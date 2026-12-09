@@ -19,6 +19,78 @@ const TESTNET_ROOT: &str = include_str!("../../../launch/testnet/root.json");
 pub const TESTNET_PROFILE: &str =
     "b98e1a569780fb47a7ac68e284525da49e13267224eec5029b90a9970d989d18";
 
+/// Read the selected manifest's consensus label so the GUI can route a PQ
+/// testnet receive-address request to the matching PQ-enabled wallet CLI.
+/// The CLI still validates the complete manifest and profile before issuance.
+pub(crate) fn source_uses_pq_testnet(source: &ChainSource) -> Result<bool, String> {
+    source
+        .validate_chain()
+        .map_err(|_| "the selected chain source is invalid")?;
+    let path = Path::new(&source.directory).join(&source.manifest);
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|_| "the selected chain manifest is unavailable")?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("the selected chain manifest must be a regular file".into());
+    }
+    if metadata.len() > MAX_NODE_MANIFEST as u64 {
+        return Err("the selected chain manifest is too large".into());
+    }
+    let mut bytes = Vec::with_capacity(MAX_NODE_MANIFEST + 1);
+    use std::io::Read;
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_NODE_MANIFEST as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| "the selected chain manifest cannot be read")?;
+    if bytes.len() > MAX_NODE_MANIFEST {
+        return Err("the selected chain manifest is too large".into());
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "the selected chain manifest is malformed")?;
+    if manifest.get("version").and_then(serde_json::Value::as_u64) != Some(1)
+        || manifest
+            .get("chain_file")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+    {
+        return Err("the selected chain manifest is malformed".into());
+    }
+    let chain_file = manifest
+        .get("chain_file")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the selected chain manifest is malformed")?;
+    crate::backend::validate_filename(chain_file)
+        .map_err(|_| "the selected chain manifest is malformed")?;
+    match manifest.get("consensus") {
+        None => Ok(false),
+        Some(value) if value.as_str() == Some("v6") => Ok(false),
+        Some(value) if value.as_str() == Some("pq-testnet-transparent-v1") => {
+            #[cfg(feature = "pq-testnet")]
+            {
+                let (actual_profile, parsed) = monario_node::cli::manifest::profile(&bytes)
+                    .map_err(|_| "the PQ testnet manifest is invalid")?;
+                let expected_profile = decode_hex::<32>(&source.profile)
+                    .ok_or("the selected chain profile is invalid")?;
+                if actual_profile != expected_profile
+                    || parsed.consensus
+                        != monario_node::cli::manifest::Consensus::PqTestnetTransparentV1
+                {
+                    return Err(
+                        "the PQ testnet manifest does not match the selected profile".into(),
+                    );
+                }
+                Ok(true)
+            }
+            #[cfg(not(feature = "pq-testnet"))]
+            {
+                Err("this wallet build does not support the PQ testnet profile".into())
+            }
+        }
+        Some(_) => Err("the selected chain consensus is not supported by this wallet".into()),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
@@ -1169,6 +1241,77 @@ mod manifest_tests {
                 "{bad}"
             );
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn chain_source(dir: &Path, profile: &str) -> ChainSource {
+        ChainSource {
+            directory: dir.to_string_lossy().into_owned(),
+            manifest: "chain.json".into(),
+            profile: profile.to_owned(),
+            ..ChainSource::default()
+        }
+    }
+
+    #[test]
+    fn selected_consensus_routes_v6_and_rejects_unknown_profiles() {
+        let dir = root("consensus-routing");
+        let manifest: serde_json::Value =
+            serde_json::from_str(TESTNET_MANIFEST).expect("bundled manifest is valid");
+        let profile = if cfg!(feature = "pq-testnet") {
+            #[cfg(feature = "pq-testnet")]
+            {
+                monario_node::cli::manifest::profile(&serde_json::to_vec(&manifest).unwrap())
+                    .unwrap()
+                    .0
+            }
+            #[cfg(not(feature = "pq-testnet"))]
+            unreachable!()
+        } else {
+            [0x33; 32]
+        };
+        let profile_hex = profile
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        std::fs::write(
+            dir.join("chain.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(!source_uses_pq_testnet(&chain_source(&dir, &profile_hex)).unwrap());
+
+        let mut unknown = manifest;
+        unknown["consensus"] = serde_json::json!("future-consensus");
+        std::fs::write(
+            dir.join("chain.json"),
+            serde_json::to_vec(&unknown).unwrap(),
+        )
+        .unwrap();
+        assert!(source_uses_pq_testnet(&chain_source(&dir, &profile_hex)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "pq-testnet")]
+    #[test]
+    fn pq_consensus_routing_requires_a_valid_matching_manifest_profile() {
+        let dir = root("pq-consensus-routing");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(TESTNET_MANIFEST).expect("bundled manifest is valid");
+        manifest["consensus"] = serde_json::json!("pq-testnet-transparent-v1");
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let (profile, parsed) = monario_node::cli::manifest::profile(&bytes).unwrap();
+        assert_eq!(
+            parsed.consensus,
+            monario_node::cli::manifest::Consensus::PqTestnetTransparentV1
+        );
+        std::fs::write(dir.join("chain.json"), bytes).unwrap();
+        let profile_hex = profile
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert!(source_uses_pq_testnet(&chain_source(&dir, &profile_hex)).unwrap());
+        assert!(source_uses_pq_testnet(&chain_source(&dir, &"00".repeat(32))).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

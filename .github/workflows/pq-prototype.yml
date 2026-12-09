@@ -106,12 +106,20 @@ jobs:
         run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet-cli --features pq-testnet balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward
         shell: bash
 
+      - name: Run PQ wallet GUI routing tests
+        run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet-gui --features pq-testnet pq_
+        shell: bash
+
       - name: Build experimental PQ testnet node
         run: cargo +"$RUSTUP_TOOLCHAIN" build --locked --release -p monario-node --features pq-testnet
         shell: bash
 
       - name: Build experimental PQ testnet wallet CLI
         run: cargo +"$RUSTUP_TOOLCHAIN" build --locked --release -p monario-wallet-cli --features pq-testnet
+        shell: bash
+
+      - name: Build experimental PQ testnet wallet GUI
+        run: cargo +"$RUSTUP_TOOLCHAIN" build --locked --release -p monario-wallet-gui --features pq-testnet
         shell: bash
 
       - name: Stage binary and verification metadata
@@ -123,18 +131,21 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             binary="$GITHUB_WORKSPACE/target/release/monario-node.exe"
             wallet="$GITHUB_WORKSPACE/target/release/monario-wallet.exe"
+            gui="$GITHUB_WORKSPACE/target/release/monario-wallet-gui.exe"
           else
             binary="$GITHUB_WORKSPACE/target/release/monario-node"
             wallet="$GITHUB_WORKSPACE/target/release/monario-wallet"
+            gui="$GITHUB_WORKSPACE/target/release/monario-wallet-gui"
           fi
           cp "$binary" "$stage/"
           cp "$wallet" "$stage/"
+          cp "$gui" "$stage/"
           {
             printf 'EXPERIMENTAL TESTNET ONLY; NOT FOR MAINNET OR REAL FUNDS.\n'
             printf 'Commit: %s\n' "$GITHUB_SHA"
             printf 'Feature: pq-testnet\n'
             printf 'Build runner: %s\n' "$RUNNER_OS"
-            printf 'Includes PQ testnet node and wallet CLI binaries.\n'
+            printf 'Includes PQ testnet node, wallet CLI, and wallet GUI binaries.\n'
             printf 'See docs/pq-testnet-operator-runbook.md in the matching source commit.\n'
           } > "$stage/README.txt"
           cd "$stage"
