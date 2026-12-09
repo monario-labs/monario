@@ -184,8 +184,10 @@ fn pq_runtime_manifest() -> Vec<u8> {
     document["root_id"] = serde_json::json!("03".repeat(32));
     document["root_commitment"] = serde_json::json!("04".repeat(32));
     document["root_timestamp"] = serde_json::json!(1_000);
-    document["initial_bits"] = serde_json::json!(0x207f_ffffu32);
-    document["pow_limit_bits"] = serde_json::json!(0x207f_ffffu32);
+    // Keep this disposable miner below the process-sync throughput so the
+    // integration test measures transport convergence, not hash-loop speed.
+    document["initial_bits"] = serde_json::json!(0x200f_ffffu32);
+    document["pow_limit_bits"] = serde_json::json!(0x200f_ffffu32);
     serde_json::to_vec(&document).unwrap()
 }
 
