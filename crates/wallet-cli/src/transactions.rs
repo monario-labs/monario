@@ -24,6 +24,95 @@ pub(super) enum Options {
         reservation: [u8; 16],
     },
 }
+
+#[cfg(feature = "pq-testnet")]
+pub(super) struct PqPaymentOptions {
+    recipient: String,
+    amount_atoms: u64,
+    fee_atoms: u64,
+    expiry_height: u64,
+    destination: submission::Destination,
+}
+
+#[cfg(feature = "pq-testnet")]
+impl PqPaymentOptions {
+    pub(super) fn parse(options: &mut BTreeMap<String, OsString>) -> Result<Self, Error> {
+        let recipient = text(options.remove("--recipient"))?;
+        if recipient.is_empty() || recipient.len() > 4096 {
+            return Err(Error::Arguments);
+        }
+        Ok(Self {
+            recipient,
+            amount_atoms: number(&text(options.remove("--amount-atoms"))?)?,
+            fee_atoms: number(&text(options.remove("--fee-atoms"))?)?,
+            expiry_height: number(&text(options.remove("--expiry-height"))?)?,
+            destination: submission::Destination::parse(options)?,
+        })
+    }
+}
+
+#[cfg(feature = "pq-testnet")]
+#[derive(Serialize)]
+pub(super) struct PqPaymentOutput {
+    checkpoint: super::Receipt,
+    validation_profile: String,
+    validated_tip: String,
+    height: String,
+    reservation: String,
+    transaction_id: String,
+    expiry_height: u64,
+    fee_atoms: String,
+    change_atoms: String,
+    transaction_hex: String,
+    local_submission: serde_json::Value,
+    broadcast: bool,
+}
+
+#[cfg(feature = "pq-testnet")]
+pub(super) fn pq_payment(
+    store: &mut WalletStore,
+    account: u32,
+    options: &balance::Options,
+    payment_options: PqPaymentOptions,
+) -> Result<PqPaymentOutput, Error> {
+    payment_options.destination.check(options.profile)?;
+    let source = balance::open_pq(options)?;
+    let (mut scanner, _, _, _) = balance::prepare_pq(store, account, options, &source, true)?;
+    let chain = source.chain().map_err(|_| Error::Scan)?;
+    let payment = scanner
+        .construct_payment(
+            &source,
+            store,
+            account,
+            &payment_options.recipient,
+            payment_options.amount_atoms,
+            payment_options.fee_atoms,
+            payment_options.expiry_height,
+        )
+        .map_err(|_| Error::Transaction)?;
+    let local_submission = payment_options.destination.publish(
+        store,
+        options.profile,
+        payment.reservation,
+    )?;
+    Ok(PqPaymentOutput {
+        checkpoint: super::receipt(
+            payment.checkpoint,
+            store.recovery_required().map_err(storage)?,
+        ),
+        validation_profile: hex(&options.profile),
+        validated_tip: hex(&chain.tip()),
+        height: chain.height().to_string(),
+        reservation: hex(&payment.reservation),
+        transaction_id: hex(&payment.id),
+        expiry_height: payment_options.expiry_height,
+        fee_atoms: payment.fee_atoms.to_string(),
+        change_atoms: payment.change_atoms.to_string(),
+        transaction_hex: hex(payment.expose_bytes()),
+        local_submission,
+        broadcast: false,
+    })
+}
 impl Options {
     pub(super) fn parse(
         action: Action,

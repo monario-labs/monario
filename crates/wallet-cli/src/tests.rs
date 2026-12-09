@@ -87,6 +87,64 @@ fn pq_address_cli_reserves_profile_bound_index_and_reopens() {
         0
     );
 }
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_send_requires_explicit_payment_fields_and_validated_scan_configuration() {
+    let (root, initial) = fixture();
+    let mut values = args(
+        "pq-send",
+        root.path(),
+        WalletCheckpoint {
+            network: Network::Test,
+            ..initial
+        },
+    );
+    values.extend([
+        "--chain-directory".into(),
+        root.path().to_str().unwrap().into(),
+        "--manifest".into(),
+        "chain.json".into(),
+        "--profile".into(),
+        "51".repeat(32),
+        "--external".into(),
+        "1".into(),
+        "--internal".into(),
+        "0".into(),
+        "--recipient".into(),
+        "testmon1recipient".into(),
+        "--amount-atoms".into(),
+        "100".into(),
+        "--fee-atoms".into(),
+        "1".into(),
+        "--expiry-height".into(),
+        "20".into(),
+        "--node-directory".into(),
+        root.path().to_str().unwrap().into(),
+        "--submission-inbox".into(),
+        "inbox".into(),
+        "--node-public-key".into(),
+        "51".repeat(32),
+    ]);
+    let command = parse(values.clone());
+    assert!(command.action == Action::PqSend);
+    assert!(command.needs_password());
+
+    for missing in [
+        "--recipient",
+        "--amount-atoms",
+        "--fee-atoms",
+        "--expiry-height",
+        "--node-directory",
+        "--submission-inbox",
+        "--node-public-key",
+    ] {
+        let mut invalid = values.clone();
+        let position = invalid.iter().position(|value| value == missing).unwrap();
+        invalid.drain(position..position + 2);
+        assert!(Command::parse(invalid.into_iter().map(OsString::from)).is_err());
+    }
+}
 fn parse(args: Vec<String>) -> Command {
     Command::parse(args.into_iter().map(OsString::from)).unwrap()
 }

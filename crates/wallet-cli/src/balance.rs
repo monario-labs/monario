@@ -186,52 +186,8 @@ fn execute_pq(
         return Err(Error::Configuration);
     }
     let source = open_pq(options)?;
-    let checkpoint = store.checkpoint().map_err(storage)?;
-    if checkpoint.network == Network::Main {
-        return Err(Error::Scan);
-    }
-    let progress = store
-        .account_progress()
-        .map_err(storage)?
-        .get(&account)
-        .copied()
-        .unwrap_or_default();
-    let external = u32::try_from(progress.pq_external)
-        .ok()
-        .filter(|count| *count <= 10_000)
-        .ok_or(Error::Scan)?
-        .max(1);
-    let internal = u32::try_from(progress.pq_internal)
-        .ok()
-        .filter(|count| *count <= 10_000)
-        .ok_or(Error::Scan)?;
-    let watch = monario_wallet_scan::pq::WatchAccount::from_seed(
-        store.expose_seed().map_err(storage)?,
-        checkpoint.network,
-        options.profile,
-        account,
-        external,
-        internal,
-    )
-    .map_err(|_| Error::Scan)?;
-    let mut scanner = monario_wallet_scan::pq::Scanner::new(
-        &source,
-        checkpoint.network,
-        vec![watch],
-        Limits {
-            accounts: 1,
-            transparent_addresses: 20_000,
-            unspent_coins: 100_000,
-            unspent_notes: 1,
-        },
-    )
-    .map_err(|_| Error::Scan)?;
-    let cache_restored = !options.rescan && scanner.restore_cache(store, &source).unwrap_or(false);
-    let progress = scanner.sync(&source, options.blocks).map_err(scan_error)?;
-    if !progress.complete {
-        return Err(Error::Scan);
-    }
-    scanner.save_cache(store, &source).map_err(scan_error)?;
+    let (scanner, external, internal, full_chain_replay) =
+        prepare_pq(store, account, options, &source, false)?;
     let balance = scanner.balance(&source, account).map_err(scan_error)?;
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let mut receipts = Vec::new();
@@ -275,7 +231,7 @@ fn execute_pq(
             .count(),
         excludes_pending: true,
         chain_checkpoint: options.checkpoint.map(|value| hex(&value)),
-        full_chain_replay: options.rescan || !cache_restored || progress.restarted,
+        full_chain_replay,
         receipt_limit: RECEIPT_LIMIT,
         receipt_count: receipts.len(),
         receipts,
@@ -284,7 +240,73 @@ fn execute_pq(
 }
 
 #[cfg(feature = "pq-testnet")]
-fn open_pq(
+pub(super) fn prepare_pq(
+    store: &WalletStore,
+    account: u32,
+    options: &Options,
+    source: &DurableChain<monario_pq_consensus::transaction_auth::TestnetVerifier>,
+    include_next_change: bool,
+) -> Result<(monario_wallet_scan::pq::Scanner, u32, u32, bool), Error> {
+    let checkpoint = store.checkpoint().map_err(storage)?;
+    if checkpoint.network == Network::Main {
+        return Err(Error::Scan);
+    }
+    let progress = store
+        .account_progress()
+        .map_err(storage)?
+        .get(&account)
+        .copied()
+        .unwrap_or_default();
+    let external = u32::try_from(progress.pq_external)
+        .ok()
+        .filter(|count| *count <= 10_000)
+        .ok_or(Error::Scan)?
+        .max(1);
+    let internal = u32::try_from(progress.pq_internal)
+        .ok()
+        .filter(|count| *count <= 10_000)
+        .ok_or(Error::Scan)?;
+    let watched_internal = internal
+        .checked_add(if include_next_change { 1 } else { 0 })
+        .filter(|count| *count <= 10_000)
+        .ok_or(Error::Scan)?;
+    let watch = monario_wallet_scan::pq::WatchAccount::from_seed(
+        store.expose_seed().map_err(storage)?,
+        checkpoint.network,
+        options.profile,
+        account,
+        external,
+        watched_internal,
+    )
+    .map_err(|_| Error::Scan)?;
+    let mut scanner = monario_wallet_scan::pq::Scanner::new(
+        source,
+        checkpoint.network,
+        vec![watch],
+        Limits {
+            accounts: 1,
+            transparent_addresses: 20_000,
+            unspent_coins: 100_000,
+            unspent_notes: 1,
+        },
+    )
+    .map_err(|_| Error::Scan)?;
+    let cache_restored = !options.rescan && scanner.restore_cache(store, source).unwrap_or(false);
+    let progress = scanner.sync(source, options.blocks).map_err(scan_error)?;
+    if !progress.complete {
+        return Err(Error::Scan);
+    }
+    scanner.save_cache(store, source).map_err(scan_error)?;
+    Ok((
+        scanner,
+        external,
+        internal,
+        options.rescan || !cache_restored || progress.restarted,
+    ))
+}
+
+#[cfg(feature = "pq-testnet")]
+pub(super) fn open_pq(
     options: &Options,
 ) -> Result<DurableChain<monario_pq_consensus::transaction_auth::TestnetVerifier>, Error> {
     use monario_pq_consensus::transaction_auth::TestnetVerifier;

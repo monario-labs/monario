@@ -52,6 +52,8 @@ enum Action {
     FeeEstimate,
     Inputs,
     Construct,
+    #[cfg(feature = "pq-testnet")]
+    PqSend,
     PayoutExecute,
     Plan,
     Export,
@@ -78,6 +80,8 @@ pub struct Command {
     discovery: Option<Discovery>,
     fee: Option<fee::Options>,
     transaction: Option<transactions::Options>,
+    #[cfg(feature = "pq-testnet")]
+    pq_payment: Option<transactions::PqPaymentOptions>,
     payout: Option<payout::Options>,
     plan: Option<transactions::plan::Options>,
     submission: Option<submission::Options>,
@@ -175,6 +179,8 @@ impl Command {
             Some("fee-estimate") => Action::FeeEstimate,
             Some("inputs") => Action::Inputs,
             Some("construct") => Action::Construct,
+            #[cfg(feature = "pq-testnet")]
+            Some("pq-send") => Action::PqSend,
             Some("payout-execute") => Action::PayoutExecute,
             Some("plan-payment") => Action::Plan,
             Some("transaction-export") => Action::Export,
@@ -238,6 +244,10 @@ impl Command {
                     | "--stop-file"
                     | "--health-file"
                     | "--address-index"
+                    | "--recipient"
+                    | "--amount-atoms"
+                    | "--fee-atoms"
+                    | "--expiry-height"
                     | "--worker"
                     | "--with-inputs"
             ) {
@@ -272,6 +282,8 @@ impl Command {
             discovery: None,
             fee: None,
             transaction: None,
+            #[cfg(feature = "pq-testnet")]
+            pq_payment: None,
             payout: None,
             plan: None,
             submission: None,
@@ -333,7 +345,7 @@ impl Command {
         if action == Action::PqAddress {
             command.profile = Some(balance::hash(&text(options.remove("--profile"))?)?);
         }
-        if matches!(
+        let account_action = matches!(
             action,
             Action::Address
                 | Action::PqAddress
@@ -349,8 +361,10 @@ impl Command {
                 | Action::PayoutExecute
                 | Action::Plan
                 | Action::SignMessage
-        ) && let Some(value) = options.remove("--account")
-        {
+        );
+        #[cfg(feature = "pq-testnet")]
+        let account_action = account_action || action == Action::PqSend;
+        if account_action && let Some(value) = options.remove("--account") {
             let account = number(&text(Some(value))?)?;
             if account >= 1 << 31 {
                 return Err(Error::Arguments);
@@ -363,7 +377,8 @@ impl Command {
         } else if action == Action::FeeEstimate {
             command.scan = Some(balance::Options::service_status(&mut options)?);
             command.fee = Some(fee::Options::parse(&mut options)?);
-        } else if matches!(
+        } else if {
+            let scan_action = matches!(
             action,
             Action::Balance
                 | Action::Inputs
@@ -372,7 +387,11 @@ impl Command {
                 | Action::PayoutExecute
                 | Action::ServiceStep
                 | Action::ServiceSupervise
-        ) {
+            );
+            #[cfg(feature = "pq-testnet")]
+            let scan_action = scan_action || action == Action::PqSend;
+            scan_action
+        } {
             command.scan = Some(balance::Options::parse(&mut options)?);
         }
         if action == Action::Inputs {
@@ -405,6 +424,10 @@ impl Command {
         }
         if matches!(action, Action::Construct | Action::Export) {
             command.transaction = Some(transactions::Options::parse(action, &mut options)?);
+        }
+        #[cfg(feature = "pq-testnet")]
+        if action == Action::PqSend {
+            command.pq_payment = Some(transactions::PqPaymentOptions::parse(&mut options)?);
         }
         if action == Action::PayoutExecute {
             command.payout = Some(payout::Options::parse(&mut options)?);
@@ -699,13 +722,12 @@ pub fn execute(
     output: &mut impl Write,
 ) -> Result<(), Error> {
     if command.action == Action::Help {
+        output.write_all(HELP.as_bytes()).map_err(|_| Error::Output)?;
+        #[cfg(feature = "pq-testnet")]
         output
-            .write_all(HELP.as_bytes())
-            .and_then(|_| {
-                output.write_all(
-                    b"PQ testnet builds: pq-address --profile HEX [--account N; default 0] reserves an experimental ML-DSA-65 receiver. Transparent balance scanning is supported for the PQ testnet profile; PQ spending and shielded transactions are not integrated.\n",
-                )
-            })
+            .write_all(
+                b"PQ testnet builds: pq-address --profile HEX reserves an experimental ML-DSA-65 receiver. pq-send uses the same chain, profile and scan flags as balance, plus --recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N --node-directory DIR --submission-inbox NAME --node-public-key HEX. It automatically selects mature, unreserved transparent inputs, durably reserves and signs, then queues the exact bytes in the pinned local node inbox. Inbox admission is not network broadcast or chain confirmation. PQ shielded transactions and mainnet spending are unsupported.\n",
+            )
             .map_err(|_| Error::Output)?;
         return Ok(());
     }
@@ -839,6 +861,16 @@ pub fn execute(
         );
     }
     drop(replacement);
+    #[cfg(feature = "pq-testnet")]
+    if command.action == Action::PqSend {
+        let value = transactions::pq_payment(
+            &mut store,
+            command.account,
+            command.scan.as_ref().ok_or(Error::Arguments)?,
+            command.pq_payment.ok_or(Error::Arguments)?,
+        )?;
+        return report(&value, output);
+    }
     if matches!(command.action, Action::Submit | Action::SubmissionStatus) {
         return report(
             &submission::execute(

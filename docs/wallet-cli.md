@@ -30,6 +30,7 @@ All wallet operations require `--directory DIR --name NAME --network NETWORK
 | `inputs` | same flags as `balance` | Sensitive owned input references, amounts, maturity and retained reservation status |
 | `plan-payment` | same flags as `balance`, plus `--request NAME.json --max-fee-atoms N` | [Select eligible funding and return an unsigned fixed-input request](payment-planning.md); no signing or claims |
 | `construct` | same flags as `balance`, plus `--request NAME.json --max-fee-atoms N` | Sign/prove, self-verify and durably store one explicit spending intent |
+| `pq-send` | `pq-testnet` feature only; testnet wallet and same chain/profile/scan flags as `balance`, plus `--recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N --node-directory DIR --submission-inbox NAME --node-public-key HEX` | Experimental transparent ML-DSA testnet payment; automatically selects mature, unreserved inputs, signs and queues exact bytes to an active pinned local inbox |
 | `transaction-export` | receipt flags plus `--profile HEX --reservation HEX` | Export the exact stored signed bytes without signing again |
 | `transaction-status` | receipt flags plus `--chain-directory DIR --manifest NAME --profile HEX --reservation HEX`; optional `--checkpoint TRUSTED_HEX` | [Current validated lifecycle state and depth](transaction-status.md) for one record, preserving all claims |
 | `rebroadcast-step` | Receipt and chain flags without `--reservation`, plus pinned local inbox flags; optional `--after-reservation HEX` | [Revalidate and queue an eight-record page](wallet-rebroadcast.md), preserving all claims/signatures |
@@ -52,6 +53,16 @@ validated scan projection used for the balance. Transparent entries include the
 output index; shielded entries never expose a sender identity and include a memo
 only after it passes bounded UTF-8/printability validation. Spent outputs leave
 the current projection, so this is not a complete transaction history.
+
+`pq-send` is available only in builds with the `pq-testnet` feature and a matching
+`pq-testnet-transparent-v1` chain manifest. It rejects mainnet wallets, supports
+transparent ML-DSA testnet payments only, and requires an active local inbox whose
+published public key is independently verified. The command validates the local
+chain, automatically chooses mature unreserved funds, persists the reservation and
+signed bytes, and queues those exact bytes to the inbox. A queued or admitted inbox
+record does not prove peer delivery or chain confirmation. The experimental PQ
+profile does not provide shielded transactions or make existing consensus,
+proof-of-work, transport, or mainnet quantum-safe.
 
 Wallet/backup names are 1..64 ASCII alphanumeric, underscore or hyphen characters. They identify
 `NAME.monw` files below the trusted directory, not arbitrary paths. Separators,
@@ -78,7 +89,7 @@ shell history, logs or unprotected files.
 | Command | Ordered password frames |
 |---|---|
 | `create` | new wallet password, confirmation |
-| `info`, `address`, `addresses`, `balance`, `discover`, `inputs`, `construct`, `transaction-export`, `submit`, `submission-status` | current wallet password |
+| `info`, `address`, `addresses`, `balance`, `discover`, `inputs`, `construct`, `pq-send`, `transaction-export`, `submit`, `submission-status` | current wallet password |
 | `password-change` | current wallet password, new password, confirmation of new |
 | `backup` | current wallet password, backup password, confirmation of backup |
 | `recover` | backup password, destination password, confirmation of destination |
