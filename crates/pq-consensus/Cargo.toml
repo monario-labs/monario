@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 getrandom = "=0.4.3"
-ml-dsa = { version = "=0.1.2", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "=0.1.3", features = ["getrandom", "zeroize"] }
 monario-chain = { path = "../chain" }
 monario-monetary = { path = "../.." }
 sha2 = "=0.10.9"

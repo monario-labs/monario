@@ -16,7 +16,7 @@ monario-pq-consensus = { path = "../../crates/pq-consensus" }
 getrandom = "=0.4.3"
 fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-shake-128s"] }
 hmac = "=0.13.0"
-ml-dsa = { version = "=0.1.2", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "=0.1.3", features = ["getrandom", "zeroize"] }
 ml-kem = { version = "=0.3.4", features = ["getrandom", "zeroize"] }
 secp256k1 = "=0.33.1"
 rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
