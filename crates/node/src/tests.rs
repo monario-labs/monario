@@ -23,17 +23,18 @@ use zcash_script::script;
 use zcash_transparent::{address::Script, bundle as tb};
 pub(crate) static REAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    let temp_root = std::env::temp_dir().canonicalize().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(temp_root)
             .unwrap()
     }
     #[cfg(not(unix))]
     {
-        tempfile::tempdir().unwrap()
+        tempfile::Builder::new().tempdir_in(temp_root).unwrap()
     }
 }
 pub(crate) fn config() -> Config {
@@ -96,7 +97,7 @@ pub(crate) fn open(path: &std::path::Path) -> Node {
     .unwrap()
 }
 pub(crate) fn node() -> (tempfile::TempDir, Node) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let n = open(&dir.path().join("node.sqlite"));
     (dir, n)
 }

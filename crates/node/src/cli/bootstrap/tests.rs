@@ -131,7 +131,7 @@ fn bootstrap_prohibits_private_targets_and_reuses_peer_pin_validation() {
 #[test]
 fn bootstrap_replay_and_expiry_keep_the_durable_sequence_floor() {
     let trust = trust();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     let root = dir.path();
     let fallback = || trust.decode(&signed_list(1, 1_000, "8.8.8.8:1")).unwrap();
     let remote = |seq, expires, address| {
@@ -215,7 +215,7 @@ fn bootstrap_release_check_stays_offline_and_fails_closed() {
         Network::Testnet.url(),
         "https://testnet.monario.org/testnet/peers.json"
     );
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::private_tempdir();
     assert!(startup(dir.path(), [0; 32]).unwrap().is_empty());
     assert!(!dir.path().join(CACHE).exists());
 }

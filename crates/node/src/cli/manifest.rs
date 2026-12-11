@@ -325,7 +325,7 @@ mod launch_tests {
         assert_eq!(manifest.file, "pq-testnet-v1.sqlite");
         assert_ne!(pq_profile, [0; 32]);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tests::private_tempdir();
         let path = dir.path().join(&manifest.file);
         std::fs::File::create(&path).unwrap();
         assert_eq!(initialize(&path, &manifest, 1_000_000).unwrap(), pq_profile);
@@ -349,7 +349,7 @@ mod launch_tests {
         assert!(super::super::root::matches_manifest(&record, &manifest));
         assert!(recommended_mismatches(&manifest).is_empty());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tests::private_tempdir();
         let path = dir.path().join(&manifest.file);
         std::fs::File::create(&path).unwrap();
         assert_eq!(
