@@ -1437,7 +1437,27 @@ pub fn wallet_pq_send(
     }
     source.validate()?;
     target.validate()?;
-    validate_payment_recipient(recipient, wallet.network)?;
+    if recipient.is_empty()
+        || recipient.len() > monario_address::MAX_ADDRESS_LEN
+        || recipient.trim() != recipient
+    {
+        return Err(BackendError::Invalid(
+            "enter a valid PQ testnet receiver".into(),
+        ));
+    }
+    let mut profile = [0; 32];
+    for (index, byte) in profile.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&source.profile[index * 2..index * 2 + 2], 16)
+            .map_err(|_| BackendError::Invalid("invalid PQ testnet profile".into()))?;
+    }
+    monario_address::pq::PqAddress::decode(
+        recipient,
+        address_network(wallet.network),
+        profile,
+    )
+    .map_err(|_| {
+        BackendError::Invalid("receiver does not match the selected PQ testnet profile".into())
+    })?;
     if amount_atoms == 0 || fee_atoms == 0 || expiry_height == 0 {
         return Err(BackendError::Invalid(
             "amount, fee, and expiry height must be greater than zero".into(),

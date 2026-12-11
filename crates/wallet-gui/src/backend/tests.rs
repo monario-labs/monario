@@ -284,11 +284,15 @@ fn pq_send_uses_validated_testnet_selection_and_pinned_inbox() {
         node_public_key: "44".repeat(32),
     };
     let node_key = target.node_public_key.clone();
+    let pq_recipient =
+        monario_address::pq::PqAddress::new(monario_address::Network::Test, [0x33; 32], [0x55; 32])
+            .unwrap()
+            .encode();
     let spec = wallet_pq_send(
         &test_wallet,
         &chain_source,
         &target,
-        SOLO_TEST,
+        &pq_recipient,
         2000,
         1,
         2400,
@@ -302,7 +306,7 @@ fn pq_send_uses_validated_testnet_selection_and_pinned_inbox() {
         "--network",
         "test",
         "--recipient",
-        SOLO_TEST,
+        pq_recipient.as_str(),
         "--amount-atoms",
         "2000",
         "--fee-atoms",
@@ -341,6 +345,21 @@ fn pq_send_uses_validated_testnet_selection_and_pinned_inbox() {
             1,
             2400,
             &pw("aaaaaaaaaaaa")
+        )
+        .is_err()
+    );
+    let mut wrong_profile = chain_source.clone();
+    wrong_profile.profile = "22".repeat(32);
+    assert!(
+        wallet_pq_send(
+            &test_wallet,
+            &wrong_profile,
+            &target,
+            &pq_recipient,
+            2000,
+            1,
+            2400,
+            &pw("aaaaaaaaaaaa"),
         )
         .is_err()
     );

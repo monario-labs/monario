@@ -963,37 +963,47 @@ impl GuiApp {
                     Network::Test => ("testmont1", "testmonz1"),
                     Network::Regtest => ("rmont1", "rmonz1"),
                 };
-                match mode {
-                    backend::FundingPool::Transparent => {
-                        theme::field(
-                            ui,
-                            &mut app.send_address,
-                            &format!("{transparent}… or {private}…"),
-                        );
-                        let recipient = app.send_address.trim();
-                        if recipient.starts_with(transparent) {
-                            ui.label(theme::caption("Public recipient and amount."));
-                        } else if recipient.starts_with(private) {
-                            ui.label(theme::caption(
+                if pq_testnet {
+                    theme::field(ui, &mut app.send_address, "tpq1…");
+                    ui.label(theme::caption(
+                        "Enter a transparent PQ testnet address bound to this chain profile.",
+                    ));
+                } else {
+                    match mode {
+                        backend::FundingPool::Transparent => {
+                            theme::field(
+                                ui,
+                                &mut app.send_address,
+                                &format!("{transparent}… or {private}…"),
+                            );
+                            let recipient = app.send_address.trim();
+                            if recipient.starts_with(transparent) {
+                                ui.label(theme::caption("Public recipient and amount."));
+                            } else if recipient.starts_with(private) {
+                                ui.label(theme::caption(
                                 "Private recipient: amount and address are shielded; transparent inputs stay public.",
                             ));
+                            }
                         }
-                    }
-                    backend::FundingPool::Shielded => {
-                        theme::field(
-                            ui,
-                            &mut app.send_address,
-                            &format!("{private}… or {transparent}…"),
-                        );
-                        let recipient = app.send_address.trim();
-                        if !recipient.is_empty() {
-                            match backend::validate_payment_recipient(recipient, app.form_network) {
-                                Ok(()) if recipient.starts_with(private) => {
-                                    ui.label(theme::caption("Shielded recipient."))
-                                }
-                                Ok(()) => ui.label(theme::caption("Public withdrawal.")),
-                                Err(error) => ui.label(theme::caption(&error.to_string())),
-                            };
+                        backend::FundingPool::Shielded => {
+                            theme::field(
+                                ui,
+                                &mut app.send_address,
+                                &format!("{private}… or {transparent}…"),
+                            );
+                            let recipient = app.send_address.trim();
+                            if !recipient.is_empty() {
+                                match backend::validate_payment_recipient(
+                                    recipient,
+                                    app.form_network,
+                                ) {
+                                    Ok(()) if recipient.starts_with(private) => {
+                                        ui.label(theme::caption("Shielded recipient."))
+                                    }
+                                    Ok(()) => ui.label(theme::caption("Public withdrawal.")),
+                                    Err(error) => ui.label(theme::caption(&error.to_string())),
+                                };
+                            }
                         }
                     }
                 }
