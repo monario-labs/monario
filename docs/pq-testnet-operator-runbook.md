@@ -18,7 +18,7 @@ Build both binaries from the same source revision with the experimental
 `pq-testnet` feature:
 
 ```text
-cargo build --locked --release -p monario-node -p monario-wallet-cli --features pq-testnet
+cargo build --locked --release -p monario-node -p monario-wallet-cli -p monario-wallet-gui --features pq-testnet
 ```
 
 The repository publishes the first shared, zero-allocation PQ testnet root and
@@ -49,10 +49,12 @@ Operators must exchange and pin PQ peer identities before enabling network
 transport. See `launch/testnet/pq-v1/README.md` for the root derivation and
 profile limitations.
 
-The CI artifact includes `monario-node` and the `monario-wallet` CLI, with a
-SHA-256 checksum file. These are separate from the desktop wallet and its
-updater. Existing encrypted node identity stores need a one-time independent PQ
-transport key:
+The CI artifact includes `monario-node`, `monario-launch`, the `monario-wallet`
+CLI, the `monario-wallet-gui` desktop app, the testnet manifest and root, the
+operator runbook, and a SHA-256 checksum file. It is an expiring CI artifact,
+not a signed public release, and it does not update an existing wallet through
+the in-wallet updater. Existing encrypted node identity stores need a one-time
+independent PQ transport key:
 
 ```text
 monario-node pq-identity-provision --directory NODE_DIR --profile PROFILE_HEX \
