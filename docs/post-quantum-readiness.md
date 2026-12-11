@@ -306,18 +306,30 @@ length 1,681 characters). The valid spend witness is populated from a
 receiver-generated preimage; the negative case mutates it and is rejected. The
 secret is held in a zeroizing wrapper.
 
-The updated Windows x64 run measured setup 1.02 s, proving 1.32 s, verification
-1.95 s, a 385,776-byte proof, 41 public words, and 26,606 AND constraints.
+The updated Windows x64 run measured setup 1.10 s, proving 1.31 s, verification
+1.92 s, a 385,776-byte proof, 41 public words, and 26,606 AND constraints.
 Unit tests cover receiver-secret commitment derivation, address round-trip,
-and encrypted note recovery; invalid spend secret, membership, balance, and
-mutated public nullifier/profile cases were rejected.
+recipient and sender note recovery, and commitment-mismatch rejection; invalid
+spend secret, membership, balance, and mutated public nullifier/profile cases
+were rejected.
 
-This is still only an isolated witness-binding prototype. The proof does not
-prove that the ML-KEM ciphertext encrypts the exact note opening committed in
-the transaction, so a sender can construct an output that the receiver cannot
-recover. It is not connected to wallet key derivation, scanning, consensus
-nullifier state, or the production Orchard/Ironwood tree and note format. It
-does not change testnet consensus and must not be used for funds.
+The note experiment now provides separate ML-KEM receiver and sender outgoing-
+view ciphertexts, both authenticated against the same chain profile, output
+index, and note commitment. A single output-construction function uses the same
+opening for both. Recipient and sender recovery each recompute the commitment
+and reject mismatched plaintext. This follows the established pattern in the
+[Zcash protocol specification's recipient decryption](https://zips.z.cash/protocol/protocol.pdf#page=67)
+and [outgoing recovery](https://zips.z.cash/protocol/protocol.pdf#page=68):
+wallets validate recovered note plaintext against the public commitment rather
+than asking consensus to decrypt private outputs.
+
+The transaction proof still does not prove that either ML-KEM ciphertext
+encrypts the exact note opening. The wallet must construct both ciphertexts
+from the same note, and every recovery path must reject commitment mismatches.
+The prototype is not connected to durable wallet key derivation/storage,
+scanning, consensus nullifier state, or the production Orchard/Ironwood tree
+and note format. It does not change testnet consensus and must not be used for
+funds.
 
 The isolated `pq_address.rs` prototype carries the full 1,184-byte ML-KEM-768
 public key, 32-byte spend-key commitment, and 32-byte profile in a versioned

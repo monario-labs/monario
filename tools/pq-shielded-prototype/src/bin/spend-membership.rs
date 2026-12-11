@@ -266,6 +266,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         note_encryption::ReceiverKey::generate()?,
         note_encryption::ReceiverKey::generate()?,
     ];
+    let outgoing_view_key = note_encryption::OutgoingViewKey::generate();
     let mut path = SpendWitness {
         amount: 42,
         secret: *receivers[0].spend_secret_for_prototype_witness(),
@@ -386,15 +387,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             amount: path.output_amounts[index],
             rho: path.output_rhos[index],
         };
-        let (recovered_commitment, ciphertext) = note_encryption::encrypt_note(
+        let encrypted_output = note_encryption::encrypt_output(
             recipients[index].public_key(),
+            &outgoing_view_key.public_bytes(),
             &profile_id,
             index as u32,
             &recipients[index].spend_key_commitment(),
             &output_note,
         )?;
         assert_eq!(
-            recovered_commitment,
+            encrypted_output.commitment,
             note_commitment(
                 &profile_id,
                 output_note.amount,
@@ -408,11 +410,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &profile_id,
                 index as u32,
                 &path.output_spend_key_commitments[index],
-                &recovered_commitment,
-                &ciphertext,
+                &encrypted_output.commitment,
+                &encrypted_output.recipient_ciphertext,
             )
             .expect("valid experimental output ciphertext and commitment"),
             output_note
+        );
+        assert_eq!(
+            note_encryption::decrypt_outgoing_note(
+                &outgoing_view_key,
+                &profile_id,
+                index as u32,
+                &encrypted_output.commitment,
+                &encrypted_output.outgoing_ciphertext,
+            )
+            .expect("valid experimental outgoing ciphertext and commitment"),
+            (output_note, path.output_spend_key_commitments[index])
         );
     }
 
@@ -421,6 +434,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "Proof accepted: spend-secret, nullifier, and depth-{TREE_DEPTH} membership are linked"
     );
     println!("Encrypted output recovery: both output openings match their commitments");
+    println!("Outgoing recovery: sender view key recovers both notes and receiver commitments");
     println!("Setup: {setup_time:?}");
     println!("Prove: {prove_time:?}");
     println!("Verify: {verify_time:?}");

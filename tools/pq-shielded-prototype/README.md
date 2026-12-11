@@ -83,12 +83,14 @@ uses this circuit.
 SHAKE128, and ChaCha20-Poly1305. Its fixed-width note opening contains an
 amount and rho. A separate receiver-generated spend-secret preimage is
 represented in the address by its SHA-256 commitment; it is never included in
-the sender's encrypted note. The profile id, output index, and note commitment
-are authenticated as associated data; recovery recomputes and checks the
-commitment. The unit test rejects a wrong key, wrong profile, wrong output
-index, changed commitment, and modified ciphertext. The `spend-membership`
-demo also encrypts and recovers both output openings and checks their local
-commitment values.
+the sender's recipient ciphertext. A separate outgoing-view key receives a
+second ciphertext containing the same note opening and spend-key commitment.
+`encrypt_output` constructs both ciphertexts against one note commitment. The
+profile id, output index, and note commitment are authenticated as associated
+data; both recovery paths recompute and check the commitment. Tests reject a
+wrong key, wrong profile, wrong output index, changed commitment, modified
+ciphertext, and an outgoing ciphertext containing an inconsistent opening.
+The `spend-membership` demo exercises both recipient and sender recovery.
 
 ```powershell
 cargo +1.99.1 test --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml
@@ -96,10 +98,12 @@ cargo +1.99.1 test --locked --manifest-path tools/pq-shielded-prototype/Cargo.to
 
 This is only an encryption and local consistency experiment. The transaction
 proof does not prove that a ciphertext encrypts the note committed by a
-transaction. It does not define a production Monario address, support wallet
-scanning/key derivation, or integrate with consensus. The selected HPKE ML-KEM
-extension follows a draft and the crate has not received an independent audit.
-Do not use these routines for real funds.
+transaction; as in established shielded designs, the recipient must reject any
+decryption whose note does not match that commitment. It does not define a
+production Monario address, support wallet scanning/key derivation or durable
+outgoing-view-key storage, or integrate with consensus. The selected HPKE
+ML-KEM extension follows a draft and the crate has not received an independent
+audit. Do not use these routines for real funds.
 
 ## Isolated full-key receiver address
 

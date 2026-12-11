@@ -10,9 +10,11 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const INFO: &[u8] = b"Monario/testnet/pq-note-encryption/v1";
+const OUTGOING_INFO: &[u8] = b"Monario/testnet/pq-outgoing-note-encryption/v1";
 const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
 const SPEND_KEY_DOMAIN: [u8; 4] = *b"MNK1";
 const NOTE_BYTES: usize = 40;
+const OUTGOING_NOTE_BYTES: usize = NOTE_BYTES + 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteOpening {
@@ -53,6 +55,23 @@ pub struct ReceiverKey {
     spend_secret: Zeroizing<[u8; 32]>,
 }
 
+/// Experimental sender recovery key; distinct from receiver encryption and spend keys.
+pub struct OutgoingViewKey {
+    private: <MlKem768 as KemTrait>::PrivateKey,
+    public: <MlKem768 as KemTrait>::PublicKey,
+}
+
+impl OutgoingViewKey {
+    pub fn generate() -> Self {
+        let (private, public) = MlKem768::gen_keypair();
+        Self { private, public }
+    }
+
+    pub fn public_bytes(&self) -> Vec<u8> {
+        self.public.to_bytes().to_vec()
+    }
+}
+
 impl ReceiverKey {
     pub fn generate() -> Result<Self, getrandom::Error> {
         let (private, public) = MlKem768::gen_keypair();
@@ -85,6 +104,17 @@ impl ReceiverKey {
 pub struct EncryptedNote {
     pub encapsulated_key: Vec<u8>,
     pub ciphertext: Vec<u8>,
+}
+
+pub struct OutgoingNoteCiphertext {
+    pub encapsulated_key: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
+
+pub struct EncryptedOutput {
+    pub commitment: [u8; 32],
+    pub recipient_ciphertext: EncryptedNote,
+    pub outgoing_ciphertext: OutgoingNoteCiphertext,
 }
 
 pub fn note_commitment(
@@ -158,6 +188,95 @@ pub fn decrypt_note(
     Ok(note)
 }
 
+pub fn encrypt_outgoing_note(
+    outgoing_public: &[u8],
+    profile_id: &[u8; 32],
+    output_index: u32,
+    commitment: &[u8; 32],
+    spend_key_commitment: &[u8; 32],
+    note: &NoteOpening,
+) -> Result<OutgoingNoteCiphertext, hpke::HpkeError> {
+    let public =
+        <<MlKem768 as KemTrait>::PublicKey as Deserializable>::from_bytes(outgoing_public)?;
+    let mut plaintext = [0; OUTGOING_NOTE_BYTES];
+    plaintext[..NOTE_BYTES].copy_from_slice(&encode_note(note));
+    plaintext[NOTE_BYTES..].copy_from_slice(spend_key_commitment);
+    let aad = associated_data(profile_id, output_index, commitment);
+    let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, KdfShake128, MlKem768>(
+        &OpModeS::Base,
+        &public,
+        OUTGOING_INFO,
+        &plaintext,
+        &aad,
+    )?;
+    Ok(OutgoingNoteCiphertext {
+        encapsulated_key: enc.to_bytes().to_vec(),
+        ciphertext,
+    })
+}
+
+pub fn decrypt_outgoing_note(
+    outgoing: &OutgoingViewKey,
+    profile_id: &[u8; 32],
+    output_index: u32,
+    commitment: &[u8; 32],
+    encrypted: &OutgoingNoteCiphertext,
+) -> Result<(NoteOpening, [u8; 32]), NoteDecryptError> {
+    let enc = <<MlKem768 as KemTrait>::EncappedKey as Deserializable>::from_bytes(
+        &encrypted.encapsulated_key,
+    )?;
+    let aad = associated_data(profile_id, output_index, commitment);
+    let plaintext = hpke::single_shot_open::<ChaCha20Poly1305, KdfShake128, MlKem768>(
+        &OpModeR::Base,
+        &outgoing.private,
+        &enc,
+        OUTGOING_INFO,
+        &encrypted.ciphertext,
+        &aad,
+    )?;
+    if plaintext.len() != OUTGOING_NOTE_BYTES {
+        return Err(NoteDecryptError::InvalidEncoding);
+    }
+    let note = decode_note(&plaintext[..NOTE_BYTES])?;
+    let spend_key_commitment: [u8; 32] = plaintext[NOTE_BYTES..]
+        .try_into()
+        .map_err(|_| NoteDecryptError::InvalidEncoding)?;
+    if note_commitment(profile_id, &spend_key_commitment, &note) != *commitment {
+        return Err(NoteDecryptError::CommitmentMismatch);
+    }
+    Ok((note, spend_key_commitment))
+}
+
+pub fn encrypt_output(
+    receiver_public: &[u8],
+    outgoing_public: &[u8],
+    profile_id: &[u8; 32],
+    output_index: u32,
+    spend_key_commitment: &[u8; 32],
+    note: &NoteOpening,
+) -> Result<EncryptedOutput, hpke::HpkeError> {
+    let (commitment, recipient_ciphertext) = encrypt_note(
+        receiver_public,
+        profile_id,
+        output_index,
+        spend_key_commitment,
+        note,
+    )?;
+    let outgoing_ciphertext = encrypt_outgoing_note(
+        outgoing_public,
+        profile_id,
+        output_index,
+        &commitment,
+        spend_key_commitment,
+        note,
+    )?;
+    Ok(EncryptedOutput {
+        commitment,
+        recipient_ciphertext,
+        outgoing_ciphertext,
+    })
+}
+
 pub fn encrypt(
     receiver_public: &[u8],
     profile_id: &[u8; 32],
@@ -167,10 +286,7 @@ pub fn encrypt(
 ) -> Result<EncryptedNote, hpke::HpkeError> {
     let public =
         <<MlKem768 as KemTrait>::PublicKey as Deserializable>::from_bytes(receiver_public)?;
-    let mut aad = Vec::with_capacity(68);
-    aad.extend_from_slice(profile_id);
-    aad.extend_from_slice(&output_index.to_be_bytes());
-    aad.extend_from_slice(commitment);
+    let aad = associated_data(profile_id, output_index, commitment);
     let (enc, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, KdfShake128, MlKem768>(
         &OpModeS::Base,
         &public,
@@ -194,10 +310,7 @@ pub fn decrypt(
     let enc = <<MlKem768 as KemTrait>::EncappedKey as Deserializable>::from_bytes(
         &encrypted.encapsulated_key,
     )?;
-    let mut aad = Vec::with_capacity(68);
-    aad.extend_from_slice(profile_id);
-    aad.extend_from_slice(&output_index.to_be_bytes());
-    aad.extend_from_slice(commitment);
+    let aad = associated_data(profile_id, output_index, commitment);
     hpke::single_shot_open::<ChaCha20Poly1305, KdfShake128, MlKem768>(
         &OpModeR::Base,
         &receiver.private,
@@ -206,6 +319,14 @@ pub fn decrypt(
         &encrypted.ciphertext,
         &aad,
     )
+}
+
+fn associated_data(profile_id: &[u8; 32], output_index: u32, commitment: &[u8; 32]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(68);
+    aad.extend_from_slice(profile_id);
+    aad.extend_from_slice(&output_index.to_be_bytes());
+    aad.extend_from_slice(commitment);
+    aad
 }
 
 #[cfg(test)]
@@ -306,5 +427,85 @@ mod tests {
             receiver.spend_key_commitment(),
             <[u8; 32]>::from(hash.finalize())
         );
+    }
+
+    #[test]
+    fn outgoing_ciphertext_recovers_and_checks_the_committed_note() {
+        let receiver = ReceiverKey::generate().unwrap();
+        let outgoing = OutgoingViewKey::generate();
+        let profile = [0x31; 32];
+        let spend_key_commitment = receiver.spend_key_commitment();
+        let note = NoteOpening {
+            amount: 9001,
+            rho: [0x67; 32],
+        };
+        let commitment = note_commitment(&profile, &spend_key_commitment, &note);
+        let encrypted = encrypt_outgoing_note(
+            &outgoing.public_bytes(),
+            &profile,
+            3,
+            &commitment,
+            &spend_key_commitment,
+            &note,
+        )
+        .unwrap();
+        assert_eq!(
+            decrypt_outgoing_note(&outgoing, &profile, 3, &commitment, &encrypted).unwrap(),
+            (note.clone(), spend_key_commitment)
+        );
+        assert!(decrypt_outgoing_note(&outgoing, &profile, 4, &commitment, &encrypted).is_err());
+
+        let inconsistent_note = NoteOpening {
+            amount: note.amount + 1,
+            rho: note.rho,
+        };
+        let inconsistent = encrypt_outgoing_note(
+            &outgoing.public_bytes(),
+            &profile,
+            3,
+            &commitment,
+            &spend_key_commitment,
+            &inconsistent_note,
+        )
+        .unwrap();
+        assert!(matches!(
+            decrypt_outgoing_note(&outgoing, &profile, 3, &commitment, &inconsistent),
+            Err(NoteDecryptError::CommitmentMismatch)
+        ));
+    }
+
+    #[test]
+    fn recipient_rejects_note_opening_that_does_not_match_commitment() {
+        let receiver = ReceiverKey::generate().unwrap();
+        let profile = [0x32; 32];
+        let spend_key_commitment = receiver.spend_key_commitment();
+        let committed_note = NoteOpening {
+            amount: 700,
+            rho: [0x54; 32],
+        };
+        let wrong_note = NoteOpening {
+            amount: 701,
+            rho: committed_note.rho,
+        };
+        let commitment = note_commitment(&profile, &spend_key_commitment, &committed_note);
+        let wrong_ciphertext = encrypt(
+            &receiver.public_bytes(),
+            &profile,
+            2,
+            &commitment,
+            &encode_note(&wrong_note),
+        )
+        .unwrap();
+        assert!(matches!(
+            decrypt_note(
+                &receiver,
+                &profile,
+                2,
+                &spend_key_commitment,
+                &commitment,
+                &wrong_ciphertext,
+            ),
+            Err(NoteDecryptError::CommitmentMismatch)
+        ));
     }
 }
