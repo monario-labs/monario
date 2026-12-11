@@ -78,14 +78,31 @@ state-model tradeoffs:
 | Lether | Account-based private balances; can coexist conceptually with a transparent UTXO pool, but changes the private state model. | ACM CCS 2026 reports an evaluated artifact and sub-second proof generation/verification, with proofs around 51 KB in its described typical transaction. Account refresh and an account-based state model make it a larger protocol redesign. |
 | Epoch (Shielded Labs) | New design effort for a high-throughput post-quantum shielded pool, exploring binary-field multi-chiplet R1CS with Flock batching. | Announced 25 November 2026 and still in its first circuit-design phase. The team had not yet chosen between a hash-based STARK and lattice-based SNARK; its expected proof-size figures are estimates, not a completed construction or benchmark. |
 
-MatRiCT+ remains the closest paper-level UTXO design to study first, not a
-selected production protocol. Its paper's own implementation link could not be
-inspected in this environment. A separate public implementation labels itself
-a toy and documents unsupported transaction shapes and a dependency bug; it is
-unsuitable for Monario consensus without replacement, verification, and audit.
-Lether's authors report an ACM artifact, but that artifact has not been
-reproduced here. Epoch is a promising new research stream to monitor, not
+MatRiCT+ remains a useful paper-level comparator, not a selected production
+protocol or a drop-in shielded pool. Its published construction is ring-based;
+it does not supply Monario's note recovery, pool-wide membership, address
+derivation, or wallet-scanning rules. I inspected the authors' public source at
+commit `b24f3176d2db15ca55d91c8c9cbe1cef201c5d2d`. It is a BSD Zero Clause
+licensed C benchmark for anonymity sets 1/10, 1/20, and 1/50, and its README
+requires XKCP. The source does not pin an XKCP revision or provide a reproducible
+dependency setup. A local build attempt stopped because the required
+`libXKCP.a.headers/SimpleFIPS202.h` was absent; no Monario benchmark or
+integration was performed. The paper's reported runtimes are not measurements
+of Monario. Lether's authors report an ACM artifact, but that artifact has not
+been reproduced here. Epoch is a promising new research stream to monitor, not
 deployable protocol code.
+
+### Research update (11 December 2026): open full-privacy protocol discussion
+
+The Monero Research Lab opened a public discussion proposing a path toward a
+fully post-quantum private pool. The thread discusses recursive FRI/STARK-style
+proofs, hash-based spend authorization inside proofs, membership proofs, and
+candidate key-exchange and commitment constructions. It is an open research
+discussion, not a selected protocol, reviewed specification, or deployable
+implementation. Its ideas are relevant to Monario's shielded-pool design, but
+each primitive, security assumption, address/recovery flow, state transition,
+and resource cost still needs independent analysis. It does not change the
+current decision to keep experimental shielded work out of consensus.
 
 The Post-Quantum Zcash design work is useful current comparative research, not
 an adopted protocol: its own site says no design has been selected and Kishu is
@@ -383,12 +400,12 @@ PQ-feature test confirms it builds an ML-DSA-locked work packet under the PQ
 verifier. The opt-in `pq-testnet` node CLI selects this verifier for `run` and
 solo `mine` when the chain manifest names `pq-testnet-transparent-v1`; the
 default V6 profile remains unchanged. The node also has a two-node integration
-test using separate node drivers, loopback TCP, generated PQ identities, and
-independent persistent chain databases. One mines a PQ coinbase block and the
-second receives, validates, and persists it over the pinned PQ-only transport.
-This runs both node drivers in threads inside one test process; separate OS
-process interoperability remains an explicit uncompleted test gate. This is a
-test harness, not a production deployment qualification. The wallet scanner
+test using separate OS processes, independent node drivers and persistent chain
+databases, loopback TCP, generated PQ identities, and pinned PQ-only transport.
+One process mines a PQ coinbase block; the other validates and persists it,
+submits a signed payment, and confirms the payment in the next block. This does
+not launch the end-user node CLI, persist encrypted node identities across
+restarts, or qualify a public network deployment. The wallet scanner
 now supports these transparent PQ coinbase/spend encodings only under the same
 opt-in feature. It can incrementally scan and build a locally verified payment
 from mature outputs, including an internal change output. Input claims are
@@ -714,6 +731,8 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Binius64 client-side proving benchmark and reported security parameters](https://hackmd.io/@clientsideproving/Q2-2026-report)
 - [Irreducible's Binius64 announcement and stated roadmap](https://www.irreducible.com/posts/announcing-binius64)
 - [MatRiCT+ (IEEE S&P 2022)](https://doi.org/10.1109/SP46214.2022.9833655)
+- [MatRiCT+ authors' reference implementation](https://gitlab.com/raykzhao/matrict_plus)
+- [Monero Research Lab: fully post-quantum privacy discussion (5 December 2026)](https://github.com/monero-project/research-lab/issues/167)
 - [Public MatRiCT/MatRiCT+ toy implementation and its limitations](https://github.com/GoldSaintEagle/RingCT_Implementation)
 - [Lether (ACM CCS 2026)](https://doi.org/10.1145/3830454.3832716)
 - [Shielded Labs: Introducing Epoch](https://shieldedlabs.net/epoch-post-quantum-shielded-pool/)
