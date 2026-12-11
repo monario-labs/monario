@@ -18,6 +18,7 @@ on:
       - docs/pq-testnet-operator-runbook.md
       - docs/pq-testnet-v2-transport-proposal.md
       - docs/post-quantum-readiness.md
+      - launch/testnet/pq-v2/**
       - tools/pq-shielded-prototype/**
   push:
     branches:
@@ -39,6 +40,7 @@ on:
       - docs/pq-testnet-operator-runbook.md
       - docs/pq-testnet-v2-transport-proposal.md
       - docs/post-quantum-readiness.md
+      - launch/testnet/pq-v2/**
       - tools/pq-shielded-prototype/**
   workflow_dispatch:
 
@@ -137,7 +139,7 @@ jobs:
           stage="$RUNNER_TEMP/monario-pq-testnet-bundle"
           mkdir -p "$stage"
           mkdir -p "$stage/launch/testnet"
-          cp -R "$GITHUB_WORKSPACE/launch/testnet/pq-v1" "$stage/launch/testnet/"
+          cp -R "$GITHUB_WORKSPACE/launch/testnet/pq-v2" "$stage/launch/testnet/"
           cp "$GITHUB_WORKSPACE/docs/pq-testnet-operator-runbook.md" "$stage/"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             binary="$GITHUB_WORKSPACE/target/release/monario-node.exe"
@@ -164,10 +166,10 @@ jobs:
           } > "$stage/README.txt"
           cd "$stage"
           if [[ "$RUNNER_OS" == "macOS" ]]; then
-            shasum -a 256 monario-launch* monario-node* monario-wallet* launch/testnet/pq-v1/* pq-testnet-operator-runbook.md > SHA256SUMS
+            shasum -a 256 monario-launch* monario-node* monario-wallet* launch/testnet/pq-v2/* pq-testnet-operator-runbook.md > SHA256SUMS
             shasum -a 256 -c SHA256SUMS
           else
-            sha256sum monario-launch* monario-node* monario-wallet* launch/testnet/pq-v1/* pq-testnet-operator-runbook.md > SHA256SUMS
+            sha256sum monario-launch* monario-node* monario-wallet* launch/testnet/pq-v2/* pq-testnet-operator-runbook.md > SHA256SUMS
             sha256sum --check SHA256SUMS
           fi
 

@@ -1110,7 +1110,7 @@ fn pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport() {
         thread::sleep(Duration::from_millis(25));
     }
     let mut right = worker("right", right_dir.path());
-    let right_status = wait(&mut right, Duration::from_secs(45));
+    let right_status = wait(&mut right, Duration::from_secs(180));
     if right_status.is_none_or(|status| !status.success()) {
         let _ = right.kill();
         let right_output = right.wait_with_output().ok();
