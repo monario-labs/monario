@@ -26,7 +26,7 @@ monario-pq-consensus = { path = "../pq-consensus", optional = true }
 [features]
 default = []
 pq-testnet = ["dep:ml-dsa", "dep:monario-pq-consensus"]
-pq-shielded-testnet = ["dep:hpke"]
+pq-shielded-testnet = ["dep:hpke", "monario-address/pq-shielded-testnet"]
 
 [dev-dependencies]
 bip32 = { version = "=0.6.0", default-features = false, features = ["secp256k1-ffi", "alloc"] }

@@ -2358,7 +2358,9 @@ dependencies = [
 name = "monario-address"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bech32",
+ "hpke",
  "orchard",
  "sha2 0.11.1",
  "zcash_script",

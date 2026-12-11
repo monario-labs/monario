@@ -243,6 +243,23 @@ pub struct PqShieldedRecipient {
 }
 
 impl PqShieldedRecipient {
+    /// Decode and validate a long-form recipient address for this testnet profile.
+    pub fn decode(encoded: &str, network: Network, profile: [u8; 32]) -> Result<Self, Error> {
+        let address_network = address_network(network)?;
+        let address = monario_address::pq_shielded::PqShieldedAddress::decode(
+            encoded,
+            address_network,
+            profile,
+        )
+        .map_err(|_| Error::Derivation)?;
+        Self::from_parts(
+            network,
+            address.profile(),
+            address.public_key(),
+            address.spend_key_commitment(),
+        )
+    }
+
     /// Validate a recipient descriptor received from an experimental address.
     pub fn from_parts(
         network: Network,
@@ -322,6 +339,18 @@ impl PqShieldedTestnetKey {
         spend_key_commitment(&self.spend_secret)
     }
 
+    /// Encode this receiver as an experimental long-form PQ shielded address.
+    pub fn shielded_address(&self) -> Result<String, Error> {
+        let address = monario_address::pq_shielded::PqShieldedAddress::new(
+            address_network(self.network)?,
+            self.profile,
+            self.spend_key_commitment(),
+            &self.public_key_bytes(),
+        )
+        .map_err(|_| Error::Derivation)?;
+        Ok(address.encode())
+    }
+
     /// Borrow the local spend preimage for a shielded transaction witness.
     pub fn spend_secret(&self) -> &[u8; 32] {
         &self.spend_secret
@@ -356,6 +385,14 @@ impl PqShieldedTestnetKey {
             return Err(Error::Crypto);
         }
         Ok(note)
+    }
+}
+
+fn address_network(network: Network) -> Result<monario_address::Network, Error> {
+    match network {
+        Network::Test => Ok(monario_address::Network::Test),
+        Network::Regtest => Ok(monario_address::Network::Regtest),
+        Network::Main => Err(Error::Derivation),
     }
 }
 
@@ -656,13 +693,17 @@ mod tests {
         ));
 
         let amount = 987;
-        let recipient = PqShieldedRecipient::from_parts(
-            receiver.network(),
-            receiver.profile(),
-            &receiver.public_key_bytes(),
-            receiver.spend_key_commitment(),
-        )
-        .unwrap();
+        let address = receiver.shielded_address().unwrap();
+        assert!(address.len() > 90);
+        let recipient = PqShieldedRecipient::decode(&address, Network::Test, profile).unwrap();
+        assert!(matches!(
+            PqShieldedRecipient::decode(&address, Network::Regtest, profile),
+            Err(Error::Derivation)
+        ));
+        assert!(matches!(
+            PqShieldedRecipient::decode(&address, Network::Test, [0x52; 32]),
+            Err(Error::Derivation)
+        ));
         assert!(matches!(
             outgoing.encrypt_output(9, &recipient, 0),
             Err(Error::Derivation)

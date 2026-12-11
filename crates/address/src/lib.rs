@@ -1,6 +1,8 @@
 //! Network-bound Bech32m payment addresses. This crate handles public receivers
 //! only: it does not generate keys, wallets, transactions or network services.
 pub mod pq;
+#[cfg(feature = "pq-shielded-testnet")]
+pub mod pq_shielded;
 use bech32::{Bech32m, Hrp, primitives::decode::CheckedHrpstring};
 use zcash_script::script::Evaluable;
 /// Existing P2PKH/P2SH receiver semantics, without upstream address-string prefixes.
