@@ -650,13 +650,14 @@ buffers use zeroizing storage. Tests cover stable/scoped derivation,
 testnet-only behavior, both recovery paths for one output, wrong
 account/index/profile/key, and commitment mismatch.
 
-This does **not** derive or parse a production shielded address, scan chain
-outputs, prove that consensus-encrypted bytes contain the committed note, or
-integrate with the actual transaction format, node, mining, or consensus. The
-selected HPKE ML-KEM identifiers follow an IETF draft and the pinned crate
-documents that it has not received a paid audit. Treat this as local testnet
-research only; do not use it to receive or protect funds. As of 11 December
-2026, the IETF HPKE
+The opt-in feature now derives and parses a canonical long-form testnet receiver
+string (1,681 characters) bound to its network and validation profile. This is
+only a wallet/address prototype: it does **not** scan chain outputs, prove that
+consensus-encrypted bytes contain the committed note, or integrate with the
+actual transaction format, node, mining, or consensus. The selected HPKE
+ML-KEM identifiers follow an IETF draft and the pinned crate documents that it
+has not received a paid audit. Treat this as local testnet research only; do not
+use it to receive or protect funds. As of 11 December 2026, the IETF HPKE
 post-quantum extension is still draft-ietf-hpke-pq-05, so these identifiers are
 not yet a finalized cross-wallet wire contract. Run it explicitly with
 `cargo +1.99.1 test --manifest-path Cargo.toml -p monario-wallet --features pq-shielded-testnet`.
