@@ -36,6 +36,18 @@ fn run() -> Result<(), ()> {
             );
             Ok(())
         }
+        #[cfg(feature = "pq-testnet")]
+        [action] if action == "pq-testnet-template" => {
+            let text = manifest::pq_testnet_template().map_err(|_| ())?;
+            write_stdout(&text)?;
+            eprintln!(
+                "PQ testnet manifest template: complete a public root ceremony, then run \
+                 `monario-launch root-check ROOT.json MANIFEST.json` and \
+                 `monario-launch check MANIFEST.json --strict`. This command only emits a \
+                 template; it creates no root, chain database or network."
+            );
+            Ok(())
+        }
         [action] if action == "root-preimage" => {
             let text = root::template().map_err(|_| ())?;
             write_stdout(&text)?;
@@ -72,7 +84,7 @@ fn run() -> Result<(), ()> {
         }
         _ => {
             eprintln!(
-                "usage: monario-launch template | check NAME.json [--strict] | root-preimage | \
+                "usage: monario-launch template | pq-testnet-template | check NAME.json [--strict] | root-preimage | \
                  root-check ROOT.json [NAME.json] | finality-check NAME.json | \
                  bootstrap-check mainnet|testnet DESCRIPTOR.json|--bundled NAME.json"
             );

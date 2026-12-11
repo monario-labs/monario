@@ -235,10 +235,19 @@ fn initialize_with_verifier<V: TransactionVerifier>(
 /// The chain id, root fields and timestamp must be replaced from the launch
 /// ceremony; this function never creates a root or genesis.
 pub fn template() -> Result<String, Error> {
+    template_for(Consensus::V6, "chain.sqlite")
+}
+
+#[cfg(feature = "pq-testnet")]
+pub fn pq_testnet_template() -> Result<String, Error> {
+    template_for(Consensus::PqTestnetTransparentV1, "pq-testnet-v1.sqlite")
+}
+
+fn template_for(consensus: Consensus, chain_file: &str) -> Result<String, Error> {
     let doc = serde_json::json!({
         "version": 1,
-        "consensus": "v6",
-        "chain_file": "chain.sqlite",
+        "consensus": consensus.name(),
+        "chain_file": chain_file,
         "chain_id": PLACEHOLDER_CHAIN_ID,
         "root_id": PLACEHOLDER_ROOT_ID,
         "root_timestamp": 0,
@@ -306,17 +315,14 @@ mod launch_tests {
     #[cfg(feature = "pq-testnet")]
     #[test]
     fn pq_manifest_profile_and_chain_init_use_the_pq_verifier() {
-        let template = template()
+        let template = pq_testnet_template()
             .unwrap()
             .replace(PLACEHOLDER_CHAIN_ID, &"11".repeat(32))
             .replace(PLACEHOLDER_ROOT_ID, &"22".repeat(32))
-            .replace(PLACEHOLDER_ROOT_COMMITMENT, &"33".repeat(32))
-            .replace(
-                "\"consensus\": \"v6\"",
-                "\"consensus\": \"pq-testnet-transparent-v1\"",
-            );
+            .replace(PLACEHOLDER_ROOT_COMMITMENT, &"33".repeat(32));
         let (pq_profile, manifest) = profile(template.as_bytes()).unwrap();
         assert_eq!(manifest.consensus, Consensus::PqTestnetTransparentV1);
+        assert_eq!(manifest.file, "pq-testnet-v1.sqlite");
         assert_ne!(pq_profile, [0; 32]);
 
         let dir = tempfile::tempdir().unwrap();

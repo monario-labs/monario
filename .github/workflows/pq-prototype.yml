@@ -135,14 +135,17 @@ jobs:
           mkdir -p "$stage"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             binary="$GITHUB_WORKSPACE/target/release/monario-node.exe"
+            launcher="$GITHUB_WORKSPACE/target/release/monario-launch.exe"
             wallet="$GITHUB_WORKSPACE/target/release/monario-wallet.exe"
             gui="$GITHUB_WORKSPACE/target/release/monario-wallet-gui.exe"
           else
             binary="$GITHUB_WORKSPACE/target/release/monario-node"
+            launcher="$GITHUB_WORKSPACE/target/release/monario-launch"
             wallet="$GITHUB_WORKSPACE/target/release/monario-wallet"
             gui="$GITHUB_WORKSPACE/target/release/monario-wallet-gui"
           fi
           cp "$binary" "$stage/"
+          cp "$launcher" "$stage/"
           cp "$wallet" "$stage/"
           cp "$gui" "$stage/"
           {
@@ -150,11 +153,11 @@ jobs:
             printf 'Commit: %s\n' "$GITHUB_SHA"
             printf 'Feature: pq-testnet\n'
             printf 'Build runner: %s\n' "$RUNNER_OS"
-            printf 'Includes PQ testnet node, wallet CLI, and wallet GUI binaries.\n'
+            printf 'Includes PQ testnet launch helper, node, wallet CLI, and wallet GUI binaries.\n'
             printf 'See docs/pq-testnet-operator-runbook.md in the matching source commit.\n'
           } > "$stage/README.txt"
           cd "$stage"
-          sha256sum monario-node* monario-wallet* > SHA256SUMS
+          sha256sum monario-launch* monario-node* monario-wallet* > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Upload experimental PQ testnet bundle

@@ -21,6 +21,28 @@ Build both binaries from the same source revision with the experimental
 cargo build --locked --release -p monario-node -p monario-wallet-cli --features pq-testnet
 ```
 
+Generate the consensus manifest template with the feature-enabled launch tool:
+
+```text
+monario-launch pq-testnet-template > pq-testnet-v1.json
+monario-launch root-preimage > pq-root.json
+```
+
+Complete and publish the chain id, root timestamp, and zero-allocation
+commitment through a public ceremony. Copy those exact values and the derived
+root id into both files, then verify them before initializing a chain:
+
+```text
+monario-launch root-check pq-root.json pq-testnet-v1.json
+monario-launch check pq-testnet-v1.json --strict
+```
+
+The generated manifest uses a separate `pq-testnet-v1.sqlite` chain file, so
+it will not overwrite an existing V6 testnet database. `chain-init` creates a
+new height-zero chain; it does not migrate existing balances or change the
+active testnet. Keep this profile opt-in until operators coordinate the new
+root and pinned PQ peer identities.
+
 The CI artifact includes `monario-node` and the `monario-wallet` CLI, with a
 SHA-256 checksum file. These are separate from the desktop wallet and its
 updater. Existing encrypted node identity stores need a one-time independent PQ
