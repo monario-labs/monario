@@ -99,10 +99,38 @@ fully post-quantum private pool. The thread discusses recursive FRI/STARK-style
 proofs, hash-based spend authorization inside proofs, membership proofs, and
 candidate key-exchange and commitment constructions. It is an open research
 discussion, not a selected protocol, reviewed specification, or deployable
-implementation. Its ideas are relevant to Monario's shielded-pool design, but
-each primitive, security assumption, address/recovery flow, state transition,
-and resource cost still needs independent analysis. It does not change the
-current decision to keep experimental shielded work out of consensus.
+implementation. The post describes hidden SPHINCS+ spend authorization inside a
+recursive STARK, with hash commitments, public nullifiers, and a balance
+constraint. It estimates transaction proofs in the hundreds of kilobytes and
+wallet scanning at about 5 ms per on-chain transaction; these are proposal
+estimates, not reproduced benchmarks. Its proposed receive-key exchange pairs
+classical X448 with the much less established MIKE isogeny construction, and the
+authors describe address linkability and large transaction payloads as tradeoffs.
+
+The same discussion includes substantive objections from reviewers: maturity of
+the proposed Poseidon instantiation, proving hash-based multisignature checks,
+and relying on MIKE as a long-term key-exchange primitive. These objections are
+not cryptanalytic breaks, but they identify assumptions that need a clear,
+independent answer before adoption. In particular, Monario should not inherit an
+isogeny-based receive-key dependency just because it appears in a PQ proposal;
+compare standardized ML-KEM and hash-based alternatives, including their
+ciphertext sizes, wallet-scanning behavior, and proof-circuit costs.
+
+The proposal is useful as a checklist for a complete private transaction
+relation: spend authorization, note membership, unique nullifiers, output
+commitments and recoverable encrypted notes, and amount conservation must be
+bound together. Monario's Binius64 experiment currently proves only a subset of
+that relation and uses a prototype SHA-256 tree. Neither it nor the Monero
+discussion establishes a drop-in protocol, a safe migration for existing
+Ironwood funds, or a mainnet-ready performance/security profile. Keep the
+shielded experiment out of consensus until those gaps have a reviewed design,
+reproducible benchmarks, and adversarial test vectors.
+
+Shielded Labs' 25 November 2026 Epoch update describes a related binary-field
+multi-chiplet R1CS direction with Flock batching, while explicitly leaving the
+commitment choice between hash-based STARK and lattice-based SNARK open. This is
+another research stream to monitor, not a selected dependency or ready-made
+Monario implementation.
 
 The Post-Quantum Zcash design work is useful current comparative research, not
 an adopted protocol: its own site says no design has been selected and Kishu is
