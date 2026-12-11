@@ -1,7 +1,7 @@
 //! Testnet-only ML-KEM receiver derivation and encrypted note recovery.
 
 use hpke::{
-    Deserializable, Kem as KemTrait, OpModeR, Serializable, aead::ChaCha20Poly1305,
+    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
     kdf::KdfShake128, kem::MlKem768,
 };
 use sha2::{Digest, Sha256};
@@ -153,6 +153,56 @@ impl PqShieldedOutgoingViewKey {
         self.public_key.to_bytes().to_vec()
     }
 
+    /// Encrypt one note opening to its recipient and this account's outgoing-view key.
+    pub fn encrypt_output(
+        &self,
+        output_index: u32,
+        recipient: &PqShieldedRecipient,
+        amount: u64,
+    ) -> Result<PqShieldedEncryptedOutput, Error> {
+        if self.network != recipient.network || self.profile != recipient.profile || amount == 0 {
+            return Err(Error::Derivation);
+        }
+        let mut rho = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *rho).map_err(|_| Error::Crypto)?;
+        let commitment =
+            note_commitment(&self.profile, amount, &recipient.spend_key_commitment, &rho);
+        let aad = note_aad(&self.profile, output_index, &commitment);
+        let mut recipient_plaintext = Zeroizing::new([0; NOTE_BYTES]);
+        recipient_plaintext[..8].copy_from_slice(&amount.to_be_bytes());
+        recipient_plaintext[8..].copy_from_slice(&rho[..]);
+        let mut outgoing_plaintext = Zeroizing::new([0; OUTGOING_NOTE_BYTES]);
+        outgoing_plaintext[..8].copy_from_slice(&amount.to_be_bytes());
+        outgoing_plaintext[8..40].copy_from_slice(&rho[..]);
+        outgoing_plaintext[40..].copy_from_slice(&recipient.spend_key_commitment);
+
+        let (recipient_encapsulated_key, recipient_ciphertext) =
+            hpke::single_shot_seal::<ChaCha20Poly1305, KdfShake128, MlKem768>(
+                &OpModeS::Base,
+                &recipient.public_key,
+                NOTE_INFO,
+                recipient_plaintext.as_slice(),
+                &aad,
+            )
+            .map_err(|_| Error::Crypto)?;
+        let (outgoing_encapsulated_key, outgoing_ciphertext) =
+            hpke::single_shot_seal::<ChaCha20Poly1305, KdfShake128, MlKem768>(
+                &OpModeS::Base,
+                &self.public_key,
+                OUTGOING_NOTE_INFO,
+                outgoing_plaintext.as_slice(),
+                &aad,
+            )
+            .map_err(|_| Error::Crypto)?;
+        Ok(PqShieldedEncryptedOutput {
+            commitment,
+            recipient_encapsulated_key: recipient_encapsulated_key.to_bytes().to_vec(),
+            recipient_ciphertext,
+            outgoing_encapsulated_key: outgoing_encapsulated_key.to_bytes().to_vec(),
+            outgoing_ciphertext,
+        })
+    }
+
     /// Recover a sender-view note and verify it against the transaction commitment.
     pub fn open_outgoing_note(
         &self,
@@ -181,6 +231,73 @@ impl PqShieldedOutgoingViewKey {
             return Err(Error::Crypto);
         }
         Ok(note)
+    }
+}
+
+/// Validated public recipient data for the experimental testnet note format.
+pub struct PqShieldedRecipient {
+    network: Network,
+    profile: [u8; 32],
+    public_key: <MlKem768 as KemTrait>::PublicKey,
+    spend_key_commitment: [u8; 32],
+}
+
+impl PqShieldedRecipient {
+    /// Validate a recipient descriptor received from an experimental address.
+    pub fn from_parts(
+        network: Network,
+        profile: [u8; 32],
+        public_key: &[u8],
+        spend_key_commitment: [u8; 32],
+    ) -> Result<Self, Error> {
+        if network == Network::Main || profile == [0; 32] || spend_key_commitment == [0; 32] {
+            return Err(Error::Derivation);
+        }
+        let public_key =
+            <<MlKem768 as KemTrait>::PublicKey as Deserializable>::from_bytes(public_key)
+                .map_err(|_| Error::Crypto)?;
+        Ok(Self {
+            network,
+            profile,
+            public_key,
+            spend_key_commitment,
+        })
+    }
+
+    /// Return the public descriptor fields for address encoding.
+    pub fn public_parts(&self) -> (Network, [u8; 32], Vec<u8>, [u8; 32]) {
+        (
+            self.network,
+            self.profile,
+            self.public_key.to_bytes().to_vec(),
+            self.spend_key_commitment,
+        )
+    }
+}
+
+/// Paired recipient and sender ciphertexts committed to the same note opening.
+pub struct PqShieldedEncryptedOutput {
+    commitment: [u8; 32],
+    recipient_encapsulated_key: Vec<u8>,
+    recipient_ciphertext: Vec<u8>,
+    outgoing_encapsulated_key: Vec<u8>,
+    outgoing_ciphertext: Vec<u8>,
+}
+
+impl PqShieldedEncryptedOutput {
+    /// Return the public note commitment.
+    pub fn commitment(&self) -> [u8; 32] {
+        self.commitment
+    }
+
+    /// Return the recipient encapsulated key and ciphertext.
+    pub fn recipient_ciphertext(&self) -> (&[u8], &[u8]) {
+        (&self.recipient_encapsulated_key, &self.recipient_ciphertext)
+    }
+
+    /// Return the sender outgoing-view encapsulated key and ciphertext.
+    pub fn outgoing_ciphertext(&self) -> (&[u8], &[u8]) {
+        (&self.outgoing_encapsulated_key, &self.outgoing_ciphertext)
     }
 }
 
@@ -402,28 +519,6 @@ mod tests {
         (encapsulated_key.to_bytes().to_vec(), ciphertext)
     }
 
-    fn seal_outgoing_note(
-        key: &PqShieldedOutgoingViewKey,
-        output_index: u32,
-        commitment: &[u8; 32],
-        plaintext: &[u8],
-    ) -> (Vec<u8>, Vec<u8>) {
-        let public = <<MlKem768 as KemTrait>::PublicKey as Deserializable>::from_bytes(
-            &key.public_key_bytes(),
-        )
-        .unwrap();
-        let (encapsulated_key, ciphertext) =
-            hpke::single_shot_seal::<ChaCha20Poly1305, KdfShake128, MlKem768>(
-                &OpModeS::Base,
-                &public,
-                OUTGOING_NOTE_INFO,
-                plaintext,
-                &note_aad(&key.profile, output_index, commitment),
-            )
-            .unwrap();
-        (encapsulated_key.to_bytes().to_vec(), ciphertext)
-    }
-
     #[test]
     fn derivation_is_stable_scoped_and_rejects_mainnet() {
         let seed = Seed::from_bytes(&[0x42; 32]).unwrap();
@@ -561,33 +656,76 @@ mod tests {
         ));
 
         let amount = 987;
-        let rho = [0x65; 32];
-        let spend_key_commitment = [0x43; 32];
-        let commitment = note_commitment(&profile, amount, &spend_key_commitment, &rho);
-        let mut plaintext = Zeroizing::new([0; OUTGOING_NOTE_BYTES]);
-        plaintext[..8].copy_from_slice(&amount.to_be_bytes());
-        plaintext[8..40].copy_from_slice(&rho);
-        plaintext[40..].copy_from_slice(&spend_key_commitment);
-        let (encapsulated_key, ciphertext) =
-            seal_outgoing_note(&outgoing, 9, &commitment, plaintext.as_slice());
-
-        let note = outgoing
-            .open_outgoing_note(9, &commitment, &encapsulated_key, &ciphertext)
-            .unwrap();
-        assert_eq!(note.amount(), amount);
-        assert_eq!(note.rho(), &rho);
-        assert_eq!(note.spend_key_commitment(), spend_key_commitment);
-        assert_eq!(note.commitment(), commitment);
+        let recipient = PqShieldedRecipient::from_parts(
+            receiver.network(),
+            receiver.profile(),
+            &receiver.public_key_bytes(),
+            receiver.spend_key_commitment(),
+        )
+        .unwrap();
         assert!(matches!(
-            outgoing.open_outgoing_note(10, &commitment, &encapsulated_key, &ciphertext),
+            outgoing.encrypt_output(9, &recipient, 0),
+            Err(Error::Derivation)
+        ));
+        let encrypted = outgoing.encrypt_output(9, &recipient, amount).unwrap();
+        let second_encrypted = outgoing.encrypt_output(9, &recipient, amount).unwrap();
+        assert_ne!(encrypted.commitment(), second_encrypted.commitment());
+        let commitment = encrypted.commitment();
+        let (recipient_encapsulated_key, recipient_ciphertext) = encrypted.recipient_ciphertext();
+        let (outgoing_encapsulated_key, outgoing_ciphertext) = encrypted.outgoing_ciphertext();
+
+        let received = receiver
+            .open_note(
+                9,
+                &commitment,
+                recipient_encapsulated_key,
+                recipient_ciphertext,
+            )
+            .unwrap();
+        let sent = outgoing
+            .open_outgoing_note(
+                9,
+                &commitment,
+                outgoing_encapsulated_key,
+                outgoing_ciphertext,
+            )
+            .unwrap();
+        assert_eq!(received.amount(), amount);
+        assert_eq!(sent.amount(), amount);
+        assert_eq!(received.rho(), sent.rho());
+        assert_eq!(received.spend_key_commitment(), sent.spend_key_commitment());
+        assert_eq!(received.commitment(), commitment);
+        assert_eq!(sent.commitment(), commitment);
+        assert!(matches!(
+            outgoing.open_outgoing_note(
+                10,
+                &commitment,
+                outgoing_encapsulated_key,
+                outgoing_ciphertext
+            ),
             Err(Error::Crypto)
         ));
-        let wrong_commitment = [0x77; 32];
-        let (encapsulated_key, ciphertext) =
-            seal_outgoing_note(&outgoing, 9, &wrong_commitment, plaintext.as_slice());
+        let mismatched_recipient = PqShieldedRecipient::from_parts(
+            Network::Regtest,
+            profile,
+            &receiver.public_key_bytes(),
+            receiver.spend_key_commitment(),
+        )
+        .unwrap();
         assert!(matches!(
-            outgoing.open_outgoing_note(9, &wrong_commitment, &encapsulated_key, &ciphertext),
-            Err(Error::Crypto)
+            outgoing.encrypt_output(9, &mismatched_recipient, amount),
+            Err(Error::Derivation)
+        ));
+        let wrong_profile_recipient = PqShieldedRecipient::from_parts(
+            Network::Test,
+            [0x52; 32],
+            &receiver.public_key_bytes(),
+            receiver.spend_key_commitment(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outgoing.encrypt_output(9, &wrong_profile_recipient, amount),
+            Err(Error::Derivation)
         ));
     }
 }

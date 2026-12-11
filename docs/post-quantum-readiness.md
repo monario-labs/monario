@@ -63,6 +63,10 @@ accepts transparent ECDSA scripts and Ironwood/Orchard-family proof bundles.
   proof and commitment candidates; no design decision has been adopted there.
   Monario must not copy a research candidate into consensus as if it were a
   production-ready standard.
+  Its current comparative study covers lattice commitments (including Akita),
+  hash-based FRI/STARK-style systems, and hybrid constructions, while flagging
+  open zero-knowledge and performance questions. It is a useful review method,
+  not a ready-to-integrate private-pool implementation.
 
 ## Recommended migration direction
 
@@ -633,23 +637,26 @@ one in code.
 
 ### 3. Private funds
 
-#### Isolated wallet note-recovery path (8 December 2026)
+#### Isolated wallet note construction and recovery (11 December 2026)
 
 The wallet now has an opt-in `pq-shielded-testnet` feature that derives a
 deterministic ML-KEM-768 receiver key from the existing wallet seed, profile,
-network, account, scope, and address index. The feature rejects mainnet. It can
-open a fixed-width experimental note encrypted with the prototype's HPKE
-ML-KEM profile, authenticates profile/index/commitment as associated data, and
-checks the decrypted note against its commitment. Private key and note-secret
-buffers use zeroizing storage. Tests cover stable/scoped derivation, testnet
-only, wrong account/index/profile/key, and commitment mismatch.
+network, account, scope, and address index, plus an account-level outgoing-view
+key. The feature rejects mainnet. It can construct paired recipient and
+sender-view ciphertexts from one fresh note opening, then recover either side
+while authenticating profile/index/commitment as associated data and checking
+the plaintext against its commitment. ML-KEM private keys and note-secret
+buffers use zeroizing storage. Tests cover stable/scoped derivation,
+testnet-only behavior, both recovery paths for one output, wrong
+account/index/profile/key, and commitment mismatch.
 
-This does **not** derive a production shielded address, scan chain outputs,
-prove that consensus-encrypted bytes contain the committed note, or integrate
-with transaction construction, node, mining, or consensus. The selected HPKE
-ML-KEM identifiers follow an IETF draft and the pinned crate documents that it
-has not received a paid audit. Treat this as local testnet research only; do
-not use it to receive or protect funds. As of 11 December 2026, the IETF HPKE
+This does **not** derive or parse a production shielded address, scan chain
+outputs, prove that consensus-encrypted bytes contain the committed note, or
+integrate with the actual transaction format, node, mining, or consensus. The
+selected HPKE ML-KEM identifiers follow an IETF draft and the pinned crate
+documents that it has not received a paid audit. Treat this as local testnet
+research only; do not use it to receive or protect funds. As of 11 December
+2026, the IETF HPKE
 post-quantum extension is still draft-ietf-hpke-pq-05, so these identifiers are
 not yet a finalized cross-wallet wire contract. Run it explicitly with
 `cargo +1.99.1 test --manifest-path Cargo.toml -p monario-wallet --features pq-shielded-testnet`.
