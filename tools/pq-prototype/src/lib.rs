@@ -601,7 +601,11 @@ mod tests {
         .unwrap();
 
         let first_dir = tempfile::tempdir().unwrap();
-        let first_path = first_dir.path().join("first.sqlite");
+        let first_path = first_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("first.sqlite");
         let mut first = DurableChain::open(
             &first_path,
             config.clone(),
@@ -639,7 +643,11 @@ mod tests {
         ));
 
         let second_dir = tempfile::tempdir().unwrap();
-        let second_path = second_dir.path().join("second.sqlite");
+        let second_path = second_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("second.sqlite");
         let mut second = DurableChain::open(
             &second_path,
             config,
