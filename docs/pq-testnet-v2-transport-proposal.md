@@ -1,4 +1,4 @@
-# PQ testnet-v2 transport proposal
+# PQ testnet-v2 transport: implementation status and activation gates
 
 **Status: opt-in PQ-only node transport prototype; not production activated.**
 With the non-default `pq-testnet` feature and explicit `--pq-config`, the node
@@ -132,22 +132,34 @@ retry/backoff without trying Noise or another suite on the same peer attempt.
 ## Prototype evidence and remaining tests
 
 `tools/pq-prototype/src/transport.rs` provides a callable, blocking TCP TLS
-transport prototype. Its tests use concurrent threads over real loopback TCP
-sockets, check the negotiated group and ALPN, exchange versioned ML-DSA-65
-identity announcements and exporter-bound signatures, derive peer IDs, and
-withhold the application Hello until both sides authenticate. The node crate's
-opt-in implementation now stores the identity and certificate persistently,
-parses bounded profile-bound pinned peer configuration, and runs application
-P2P frames through the PQ-only driver with no Noise fallback. Focused tests
-cover config tampering/profile mismatch, identity receipts, persistence,
-handshake authentication, and no-network shutdown. It still lacks a separate
-node-process interoperability test, public testnet rollout, finalized
-wire-format review, fuzzing, and independent security review.
+transport prototype. Its tests check the negotiated group and ALPN, exchange
+versioned ML-DSA-65 identity announcements and exporter-bound signatures,
+derive peer IDs, and withhold the application Hello until both sides
+authenticate. The node crate's opt-in implementation stores the identity and
+certificate persistently, parses bounded profile-bound pinned peer
+configuration, and runs application P2P frames through the PQ-only driver
+with no Noise fallback. Focused tests cover config tampering/profile mismatch,
+identity receipts, persistence, handshake authentication, and no-network
+shutdown.
+
+Separate-process interoperability has now been exercised at two levels. The
+transport test `pq_tls_authenticates_between_independent_processes` starts a
+child server process and checks a pinned authenticated PING/PONG exchange. The
+node integration test
+`pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport` starts
+two independent node processes and checks payment relay over the pinned PQ
+transport. Both are automated tests, not a public network activation. On
+11 December 2026, the GitHub Actions run for commit
+`e2d0938e3b7cccd30ed772cb8a5568e08c58c289` passed the isolated PQ, wallet,
+node, transport, and mining tests and built/uploaded Linux and Windows
+experimental bundles. At the time of this update, the Intel macOS bundle job
+is still running and Apple Silicon was cancelled. The implementation still
+needs finalized wire-format review, fuzzing, resource-exhaustion testing,
+independent cryptographic review, and broader operator testing before
+activation.
 
 Before a transport-v2 testnet is enabled, add and pass at least:
 
-- Two separate node processes using independently provisioned keys and the
-  exact same transport/consensus profiles.
 - Wrong consensus profile, transport ID, peer key, role, and network identity.
 - Modified, truncated, duplicated, reflected, and replayed auth messages.
 - Classical-only peer, old Noise peer, TLS 1.2 peer, and any alternate group:
