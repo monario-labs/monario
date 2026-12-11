@@ -21,27 +21,33 @@ Build both binaries from the same source revision with the experimental
 cargo build --locked --release -p monario-node -p monario-wallet-cli --features pq-testnet
 ```
 
-Generate the consensus manifest template with the feature-enabled launch tool:
+The repository publishes the first shared, zero-allocation PQ testnet root and
+manifest at `launch/testnet/pq-v1/`. Validate those exact files before
+initializing a node:
+
+```text
+monario-launch root-check launch/testnet/pq-v1/root.json launch/testnet/pq-v1/manifest.json
+monario-launch check launch/testnet/pq-v1/manifest.json --strict
+```
+
+The committed manifest uses `pq-testnet-v1.sqlite`; it does not overwrite the
+existing V6 testnet database, migrate balances, or switch the active testnet.
+It starts at height zero with no premine. The profile remains experimental,
+transparent-only, and RandomX-mined. Keep it separate from real funds.
+
+For a future independent testnet root, generate a blank template and conduct a
+public ceremony before using it:
 
 ```text
 monario-launch pq-testnet-template > pq-testnet-v1.json
 monario-launch root-preimage > pq-root.json
-```
-
-Complete and publish the chain id, root timestamp, and zero-allocation
-commitment through a public ceremony. Copy those exact values and the derived
-root id into both files, then verify them before initializing a chain:
-
-```text
 monario-launch root-check pq-root.json pq-testnet-v1.json
 monario-launch check pq-testnet-v1.json --strict
 ```
 
-The generated manifest uses a separate `pq-testnet-v1.sqlite` chain file, so
-it will not overwrite an existing V6 testnet database. `chain-init` creates a
-new height-zero chain; it does not migrate existing balances or change the
-active testnet. Keep this profile opt-in until operators coordinate the new
-root and pinned PQ peer identities.
+Operators must exchange and pin PQ peer identities before enabling network
+transport. See `launch/testnet/pq-v1/README.md` for the root derivation and
+profile limitations.
 
 The CI artifact includes `monario-node` and the `monario-wallet` CLI, with a
 SHA-256 checksum file. These are separate from the desktop wallet and its

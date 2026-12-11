@@ -133,6 +133,9 @@ jobs:
           set -euo pipefail
           stage="$RUNNER_TEMP/monario-pq-testnet-bundle"
           mkdir -p "$stage"
+          mkdir -p "$stage/launch/testnet"
+          cp -R "$GITHUB_WORKSPACE/launch/testnet/pq-v1" "$stage/launch/testnet/"
+          cp "$GITHUB_WORKSPACE/docs/pq-testnet-operator-runbook.md" "$stage/"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             binary="$GITHUB_WORKSPACE/target/release/monario-node.exe"
             launcher="$GITHUB_WORKSPACE/target/release/monario-launch.exe"
@@ -153,11 +156,11 @@ jobs:
             printf 'Commit: %s\n' "$GITHUB_SHA"
             printf 'Feature: pq-testnet\n'
             printf 'Build runner: %s\n' "$RUNNER_OS"
-            printf 'Includes PQ testnet launch helper, node, wallet CLI, and wallet GUI binaries.\n'
-            printf 'See docs/pq-testnet-operator-runbook.md in the matching source commit.\n'
+            printf 'Includes PQ testnet launch helper, node, wallet CLI, wallet GUI, manifest, root record, and operator runbook.\n'
+            printf 'The profile is opt-in, transparent-only, and testnet-only.\n'
           } > "$stage/README.txt"
           cd "$stage"
-          sha256sum monario-launch* monario-node* monario-wallet* > SHA256SUMS
+          sha256sum monario-launch* monario-node* monario-wallet* launch/testnet/pq-v1/* pq-testnet-operator-runbook.md > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Upload experimental PQ testnet bundle

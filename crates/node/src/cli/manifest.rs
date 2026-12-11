@@ -335,6 +335,41 @@ mod launch_tests {
         let chain =
             DurableChain::open(&path, manifest.config, manifest.root, verifier, 1_000_000).unwrap();
         assert_eq!(chain.chain().unwrap().validation_profile(), pq_profile);
+        assert_eq!(chain.chain().unwrap().ledger().supply().atoms(), 0);
+    }
+
+    #[cfg(feature = "pq-testnet")]
+    #[test]
+    fn published_pq_testnet_root_matches_manifest_and_starts_without_premine() {
+        let root_bytes = include_bytes!("../../../../launch/testnet/pq-v1/root.json");
+        let manifest_bytes = include_bytes!("../../../../launch/testnet/pq-v1/manifest.json");
+        let record = super::super::root::parse(root_bytes).unwrap();
+        let (profile, manifest) = profile(manifest_bytes).unwrap();
+
+        assert!(super::super::root::matches_manifest(&record, &manifest));
+        assert!(recommended_mismatches(&manifest).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(&manifest.file);
+        std::fs::File::create(&path).unwrap();
+        assert_eq!(
+            initialize(&path, &manifest, manifest.root.timestamp).unwrap(),
+            profile
+        );
+
+        let verifier =
+            monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+        let chain = DurableChain::open(
+            &path,
+            manifest.config,
+            manifest.root,
+            verifier,
+            manifest.root.timestamp,
+        )
+        .unwrap();
+        let state = chain.chain().unwrap();
+        assert_eq!(state.height(), 0);
+        assert_eq!(state.ledger().supply().atoms(), 0);
     }
 
     #[cfg(not(feature = "pq-testnet"))]
