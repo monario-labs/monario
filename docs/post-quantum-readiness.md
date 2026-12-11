@@ -292,15 +292,41 @@ cryptographic review, and wallet integration remain unresolved. CI now runs the
 profile-mutation rejection case. This change does not activate or upgrade any
 testnet or mainnet consensus.
 
+### Research update (11 December 2026): receiver-owned spend authorization
+
+The isolated spend-membership experiment now binds each output commitment to a
+receiver-provided spend-key commitment. The receiver generates an independent
+32-byte spend preimage with the OS CSPRNG; the sender sees only its domain
+separated SHA-256 commitment and the ML-KEM encryption public key. The spend
+preimage is no longer sender-selected or included in the encrypted note. The
+input circuit proves knowledge of the preimage matching its committed
+spend-key value and uses that value in nullifier derivation. The prototype
+address therefore adds the receiver's 32-byte spend-key commitment (encoded
+length 1,681 characters). The secret is held in a zeroizing wrapper.
+
+The updated Windows x64 run measured setup 1.02 s, proving 1.32 s, verification
+1.95 s, a 385,776-byte proof, 41 public words, and 26,606 AND constraints.
+Unit tests cover receiver-secret commitment derivation, address round-trip,
+and encrypted note recovery; invalid spend secret, membership, balance, and
+mutated public nullifier/profile cases were rejected.
+
+This is still only an isolated witness-binding prototype. The proof does not
+prove that the ML-KEM ciphertext encrypts the exact note opening committed in
+the transaction, so a sender can construct an output that the receiver cannot
+recover. It is not connected to wallet key derivation, scanning, consensus
+nullifier state, or the production Orchard/Ironwood tree and note format. It
+does not change testnet consensus and must not be used for funds.
+
 The isolated `pq_address.rs` prototype carries the full 1,184-byte ML-KEM-768
-public key and 32-byte profile in a versioned Base64URL address with a
-domain-separated 8-byte checksum. Its current encoding is 1,639 characters;
-tests check key encoding, canonical round-trip, network/profile separation, and
-checksum mutation. The existing 90-character address limit cannot carry a full
-PQ receiver key. This format is not integrated, has no QR presentation or
-wallet derivation/recovery path, and is not a selected consensus address. The
-next step is a reviewed address and note protocol, including proof binding,
-wallet scanning/recovery, authenticated ledger state transitions, and
+public key, 32-byte spend-key commitment, and 32-byte profile in a versioned
+Base64URL address with a domain-separated 8-byte checksum. Its current
+encoding is 1,681 characters; tests check key encoding, commitment, canonical
+round-trip, network/profile separation, and checksum mutation. The existing
+90-character address limit cannot carry a full PQ receiver key. This format is
+not integrated, has no QR presentation or wallet derivation/recovery path, and
+is not a selected consensus address. The next step is a reviewed address and
+note protocol, including ciphertext-proof binding, wallet scanning/recovery,
+authenticated ledger state transitions, and
 cross-implementation vectors.
 
 An isolated PQ-primitives experiment lives in `tools/pq-prototype/`. The node

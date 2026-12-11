@@ -7,16 +7,16 @@ use hpke::{
     kdf::KdfShake128, kem::MlKem768,
 };
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 const INFO: &[u8] = b"Monario/testnet/pq-note-encryption/v1";
-const KEY_DOMAIN: [u8; 4] = *b"MNK1";
 const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
-const NOTE_BYTES: usize = 72;
+const SPEND_KEY_DOMAIN: [u8; 4] = *b"MNK1";
+const NOTE_BYTES: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteOpening {
     pub amount: u64,
-    pub secret: [u8; 32],
     pub rho: [u8; 32],
 }
 
@@ -50,16 +50,30 @@ impl From<hpke::HpkeError> for NoteDecryptError {
 pub struct ReceiverKey {
     private: <MlKem768 as KemTrait>::PrivateKey,
     public: <MlKem768 as KemTrait>::PublicKey,
+    spend_secret: Zeroizing<[u8; 32]>,
 }
 
 impl ReceiverKey {
-    pub fn generate() -> Self {
+    pub fn generate() -> Result<Self, getrandom::Error> {
         let (private, public) = MlKem768::gen_keypair();
-        Self { private, public }
+        let mut spend_secret = Zeroizing::new([0; 32]);
+        getrandom::fill(spend_secret.as_mut())?;
+        Ok(Self {
+            private,
+            public,
+            spend_secret,
+        })
     }
 
     pub fn public_bytes(&self) -> Vec<u8> {
         self.public.to_bytes().to_vec()
+    }
+
+    pub fn spend_key_commitment(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(SPEND_KEY_DOMAIN);
+        hash.update(self.spend_secret.as_ref());
+        hash.finalize().into()
     }
 }
 
@@ -68,15 +82,16 @@ pub struct EncryptedNote {
     pub ciphertext: Vec<u8>,
 }
 
-pub fn note_commitment(profile_id: &[u8; 32], note: &NoteOpening) -> [u8; 32] {
-    let mut key_hash = Sha256::new();
-    key_hash.update(KEY_DOMAIN);
-    key_hash.update(note.secret);
+pub fn note_commitment(
+    profile_id: &[u8; 32],
+    spend_key_commitment: &[u8; 32],
+    note: &NoteOpening,
+) -> [u8; 32] {
     let mut commitment = Sha256::new();
     commitment.update(NOTE_DOMAIN);
     commitment.update(profile_id);
     commitment.update(note.amount.to_be_bytes());
-    commitment.update(key_hash.finalize());
+    commitment.update(spend_key_commitment);
     commitment.update(note.rho);
     commitment.finalize().into()
 }
@@ -84,8 +99,7 @@ pub fn note_commitment(profile_id: &[u8; 32], note: &NoteOpening) -> [u8; 32] {
 fn encode_note(note: &NoteOpening) -> [u8; NOTE_BYTES] {
     let mut bytes = [0; NOTE_BYTES];
     bytes[..8].copy_from_slice(&note.amount.to_be_bytes());
-    bytes[8..40].copy_from_slice(&note.secret);
-    bytes[40..].copy_from_slice(&note.rho);
+    bytes[8..].copy_from_slice(&note.rho);
     bytes
 }
 
@@ -99,10 +113,7 @@ fn decode_note(bytes: &[u8]) -> Result<NoteOpening, NoteDecryptError> {
                 .try_into()
                 .map_err(|_| NoteDecryptError::InvalidEncoding)?,
         ),
-        secret: bytes[8..40]
-            .try_into()
-            .map_err(|_| NoteDecryptError::InvalidEncoding)?,
-        rho: bytes[40..]
+        rho: bytes[8..]
             .try_into()
             .map_err(|_| NoteDecryptError::InvalidEncoding)?,
     })
@@ -112,9 +123,10 @@ pub fn encrypt_note(
     receiver_public: &[u8],
     profile_id: &[u8; 32],
     output_index: u32,
+    spend_key_commitment: &[u8; 32],
     note: &NoteOpening,
 ) -> Result<([u8; 32], EncryptedNote), hpke::HpkeError> {
-    let commitment = note_commitment(profile_id, note);
+    let commitment = note_commitment(profile_id, spend_key_commitment, note);
     let encrypted = encrypt(
         receiver_public,
         profile_id,
@@ -129,12 +141,13 @@ pub fn decrypt_note(
     receiver: &ReceiverKey,
     profile_id: &[u8; 32],
     output_index: u32,
+    spend_key_commitment: &[u8; 32],
     commitment: &[u8; 32],
     encrypted: &EncryptedNote,
 ) -> Result<NoteOpening, NoteDecryptError> {
     let plaintext = decrypt(receiver, profile_id, output_index, commitment, encrypted)?;
     let note = decode_note(&plaintext)?;
-    if note_commitment(profile_id, &note) != *commitment {
+    if note_commitment(profile_id, spend_key_commitment, &note) != *commitment {
         return Err(NoteDecryptError::CommitmentMismatch);
     }
     Ok(note)
@@ -196,7 +209,7 @@ mod tests {
 
     #[test]
     fn encrypted_note_round_trip_and_context_binding() {
-        let receiver = ReceiverKey::generate();
+        let receiver = ReceiverKey::generate().unwrap();
         let profile = [0x21; 32];
         let commitment = [0x34; 32];
         let plaintext = b"experimental note: amount=42, rho=example";
@@ -217,7 +230,7 @@ mod tests {
         assert!(decrypt(&receiver, &profile, 8, &commitment, &encrypted).is_err());
         assert!(decrypt(&receiver, &profile, 7, &[0x35; 32], &encrypted).is_err());
 
-        let other_receiver = ReceiverKey::generate();
+        let other_receiver = ReceiverKey::generate().unwrap();
         assert!(decrypt(&other_receiver, &profile, 7, &commitment, &encrypted).is_err());
 
         let mut tampered = EncryptedNote {
@@ -230,21 +243,63 @@ mod tests {
 
     #[test]
     fn note_recovery_checks_the_proof_commitment_opening() {
-        let receiver = ReceiverKey::generate();
+        let receiver = ReceiverKey::generate().unwrap();
         let profile = [0x21; 32];
+        let spend_key_commitment = receiver.spend_key_commitment();
         let note = NoteOpening {
             amount: 42,
-            secret: [0x43; 32],
             rho: [0x65; 32],
         };
-        let (commitment, encrypted) =
-            encrypt_note(&receiver.public_bytes(), &profile, 1, &note).unwrap();
+        let (commitment, encrypted) = encrypt_note(
+            &receiver.public_bytes(),
+            &profile,
+            1,
+            &spend_key_commitment,
+            &note,
+        )
+        .unwrap();
 
-        assert_ne!(commitment, note_commitment(&[0x22; 32], &note));
+        assert_ne!(
+            commitment,
+            note_commitment(&[0x22; 32], &spend_key_commitment, &note)
+        );
         assert_eq!(
-            decrypt_note(&receiver, &profile, 1, &commitment, &encrypted).unwrap(),
+            decrypt_note(
+                &receiver,
+                &profile,
+                1,
+                &spend_key_commitment,
+                &commitment,
+                &encrypted
+            )
+            .unwrap(),
             note
         );
-        assert!(decrypt_note(&receiver, &[0x22; 32], 1, &commitment, &encrypted).is_err());
+        assert!(
+            decrypt_note(
+                &receiver,
+                &[0x22; 32],
+                1,
+                &spend_key_commitment,
+                &commitment,
+                &encrypted
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_note(&receiver, &profile, 1, &[0x77; 32], &commitment, &encrypted).is_err()
+        );
+    }
+
+    #[test]
+    fn receiver_spend_commitment_is_derived_from_receiver_secret() {
+        let receiver = ReceiverKey::generate().unwrap();
+        let mut hash = Sha256::new();
+        hash.update(SPEND_KEY_DOMAIN);
+        hash.update(receiver.spend_secret.as_ref());
+        assert_eq!(
+            receiver.spend_key_commitment(),
+            <[u8; 32]>::from(hash.finalize())
+        );
     }
 }

@@ -28,7 +28,7 @@ struct SpendWitness {
     secret: [u8; 32],
     rho: [u8; 32],
     output_amounts: [u64; 2],
-    output_secrets: [[u8; 32]; 2],
+    output_spend_key_commitments: [[u8; 32]; 2],
     output_rhos: [[u8; 32]; 2],
     siblings: [[u8; 32]; TREE_DEPTH],
     directions: [u8; TREE_DEPTH],
@@ -36,10 +36,10 @@ struct SpendWitness {
 
 struct NoteWires {
     amount: Wire,
-    secret: [Wire; 8],
+    secret: Option<[Wire; 8]>,
+    spend_key_commitment: [Wire; 8],
     rho: [Wire; 8],
     commitment: [Wire; 8],
-    public_commitment: bool,
 }
 
 fn bytes_to_words(bytes: &[u8]) -> Vec<u32> {
@@ -106,17 +106,25 @@ fn add_membership(builder: &CircuitBuilder, leaf: [Wire; 8]) -> ([Wire; 8], Vec<
     (current, siblings, directions)
 }
 
-fn add_note(builder: &CircuitBuilder, profile: [Wire; 8], public_commitment: bool) -> NoteWires {
+fn add_note(
+    builder: &CircuitBuilder,
+    profile: [Wire; 8],
+    input: bool,
+    public_commitment: bool,
+) -> NoteWires {
     let amount = builder.add_witness();
-    let secret: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
+    let secret = input.then(|| std::array::from_fn(|_| builder.add_witness()));
     let rho: [Wire; 8] = std::array::from_fn(|_| builder.add_witness());
-    let key_hash = hash_wires(builder, KEY_DOMAIN, &secret, 36);
+    let spend_key_commitment = secret
+        .as_ref()
+        .map(|secret| hash_wires(builder, KEY_DOMAIN, secret, 36))
+        .unwrap_or_else(|| std::array::from_fn(|_| builder.add_witness()));
     let amount_hi = builder.shr(amount, 32);
     let amount_lo = builder.band(amount, builder.add_constant_64(u32::MAX as u64));
     let mut note_parts = Vec::with_capacity(26);
     note_parts.extend(profile);
     note_parts.extend([amount_hi, amount_lo]);
-    note_parts.extend(key_hash);
+    note_parts.extend(spend_key_commitment);
     note_parts.extend(rho);
     let computed_commitment = hash_wires(builder, NOTE_DOMAIN, &note_parts, 108);
     let commitment = if public_commitment {
@@ -129,35 +137,56 @@ fn add_note(builder: &CircuitBuilder, profile: [Wire; 8], public_commitment: boo
     NoteWires {
         amount,
         secret,
+        spend_key_commitment,
         rho,
         commitment,
-        public_commitment,
     }
 }
 
-fn note_commitment(profile: &[u8; 32], amount: u64, secret: &[u8; 32], rho: &[u8; 32]) -> [u8; 32] {
-    let nk = hash(KEY_DOMAIN, &[secret]);
-    hash(NOTE_DOMAIN, &[profile, &amount.to_be_bytes(), &nk, rho])
+fn note_commitment(
+    profile: &[u8; 32],
+    amount: u64,
+    spend_key_commitment: &[u8; 32],
+    rho: &[u8; 32],
+) -> [u8; 32] {
+    hash(
+        NOTE_DOMAIN,
+        &[profile, &amount.to_be_bytes(), spend_key_commitment, rho],
+    )
 }
 
-fn fill_note(
+fn fill_input_note(
     wires: &NoteWires,
-    profile: &[u8; 32],
     amount: u64,
     secret: &[u8; 32],
     rho: &[u8; 32],
     witness: &mut binius_frontend::WitnessFiller<'_>,
 ) {
     witness[wires.amount] = Word(amount);
-    fill_words(&wires.secret, secret, witness);
+    fill_words(
+        wires.secret.as_ref().expect("input note secret"),
+        secret,
+        witness,
+    );
     fill_words(&wires.rho, rho, witness);
-    if wires.public_commitment {
-        fill_digest(
-            wires.commitment,
-            note_commitment(profile, amount, secret, rho),
-            witness,
-        );
-    }
+}
+
+fn fill_output_note(
+    wires: &NoteWires,
+    profile: &[u8; 32],
+    amount: u64,
+    spend_key_commitment: [u8; 32],
+    rho: &[u8; 32],
+    witness: &mut binius_frontend::WitnessFiller<'_>,
+) {
+    witness[wires.amount] = Word(amount);
+    fill_words(&wires.rho, rho, witness);
+    fill_digest(wires.spend_key_commitment, spend_key_commitment, witness);
+    fill_digest(
+        wires.commitment,
+        note_commitment(profile, amount, &spend_key_commitment, rho),
+        witness,
+    );
 }
 
 fn assert_no_u64_overflow(builder: &CircuitBuilder, name: &str, carry_mask: Wire) {
@@ -203,8 +232,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let profile_id = [0x54; 32];
     let builder = CircuitBuilder::new();
     let profile = public_digest(&builder);
-    let input = add_note(&builder, profile, false);
-    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, profile, true));
+    let input = add_note(&builder, profile, true, false);
+    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, profile, false, true));
     let fee = builder.add_inout();
     let (outputs_sum, output_carry) = builder.iadd(outputs[0].amount, outputs[1].amount);
     assert_no_u64_overflow(&builder, "outputs_sum_no_overflow", output_carry);
@@ -216,11 +245,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         outputs_and_fee,
     );
 
-    let key_hash = hash_wires(&builder, KEY_DOMAIN, &input.secret, 36);
     let nullifier = public_digest(&builder);
     let mut nullifier_parts = Vec::with_capacity(24);
     nullifier_parts.extend(profile);
-    nullifier_parts.extend(key_hash);
+    nullifier_parts.extend(input.spend_key_commitment);
     nullifier_parts.extend(input.rho);
     assert_digest(
         &builder,
@@ -239,7 +267,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         secret: [17; 32],
         rho: [29; 32],
         output_amounts: [20, if invalid_balance { 20 } else { 21 }],
-        output_secrets: [[31; 32], [43; 32]],
+        output_spend_key_commitments: [[0; 32]; 2],
         output_rhos: [[37; 32], [47; 32]],
         siblings: [[0; 32]; TREE_DEPTH],
         directions: [0; TREE_DEPTH],
@@ -247,11 +275,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (index, direction) in path.directions.iter_mut().enumerate() {
         *direction = (index % 2) as u8;
     }
+    let receivers = [
+        note_encryption::ReceiverKey::generate()?,
+        note_encryption::ReceiverKey::generate()?,
+    ];
+    path.output_spend_key_commitments =
+        std::array::from_fn(|index| receivers[index].spend_key_commitment());
     for sibling in &mut path.siblings {
         getrandom::fill(sibling)?;
     }
     let nk = hash(KEY_DOMAIN, &[&path.secret]);
-    let commitment_value = note_commitment(&profile_id, path.amount, &path.secret, &path.rho);
+    let commitment_value = note_commitment(&profile_id, path.amount, &nk, &path.rho);
     let nullifier_value = hash(NULLIFIER_DOMAIN, &[&profile_id, &nk, &path.rho]);
     let root_value = root_for(commitment_value, &path);
     let mut secret_witness = path.secret;
@@ -265,20 +299,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut witness = circuit.new_witness_filler();
     fill_digest(profile, profile_id, &mut witness);
-    fill_note(
+    fill_input_note(
         &input,
-        &profile_id,
         path.amount,
         &secret_witness,
         &path.rho,
         &mut witness,
     );
     for index in 0..outputs.len() {
-        fill_note(
+        fill_output_note(
             &outputs[index],
             &profile_id,
             path.output_amounts[index],
-            &path.output_secrets[index],
+            path.output_spend_key_commitments[index],
             &path.output_rhos[index],
             &mut witness,
         );
@@ -327,33 +360,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     verifier_transcript.finalize()?;
     let verify_time = verify_started.elapsed();
 
-    let receiver = note_encryption::ReceiverKey::generate();
-    let recipient = pq_address::PqShieldedAddress::new(
-        pq_address::Network::Test,
-        profile_id,
-        &receiver.public_bytes(),
-    )
-    .expect("valid experimental ML-KEM-768 public key");
-    assert_eq!(recipient.network(), pq_address::Network::Test);
-    assert_eq!(recipient.profile(), profile_id);
-    let recipient_text = recipient.encode();
-    assert_eq!(recipient_text.len(), 1639);
-    let recipient = pq_address::PqShieldedAddress::decode(
-        &recipient_text,
-        pq_address::Network::Test,
-        profile_id,
-    )
-    .expect("valid experimental recipient address");
+    let recipients: [_; 2] = std::array::from_fn(|index| {
+        pq_address::PqShieldedAddress::new(
+            pq_address::Network::Test,
+            profile_id,
+            receivers[index].spend_key_commitment(),
+            &receivers[index].public_bytes(),
+        )
+        .expect("valid experimental receiver keys")
+    });
+    for recipient in &recipients {
+        assert_eq!(recipient.network(), pq_address::Network::Test);
+        assert_eq!(recipient.profile(), profile_id);
+        let recipient_text = recipient.encode();
+        assert_eq!(recipient_text.len(), 1681);
+        pq_address::PqShieldedAddress::decode(
+            &recipient_text,
+            pq_address::Network::Test,
+            profile_id,
+        )
+        .expect("valid experimental recipient address");
+    }
     for index in 0..2 {
         let output_note = note_encryption::NoteOpening {
             amount: path.output_amounts[index],
-            secret: path.output_secrets[index],
             rho: path.output_rhos[index],
         };
         let (recovered_commitment, ciphertext) = note_encryption::encrypt_note(
-            recipient.public_key(),
+            recipients[index].public_key(),
             &profile_id,
             index as u32,
+            &recipients[index].spend_key_commitment(),
             &output_note,
         )?;
         assert_eq!(
@@ -361,15 +398,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             note_commitment(
                 &profile_id,
                 output_note.amount,
-                &output_note.secret,
+                &path.output_spend_key_commitments[index],
                 &output_note.rho,
             )
         );
         assert_eq!(
             note_encryption::decrypt_note(
-                &receiver,
+                &receivers[index],
                 &profile_id,
                 index as u32,
+                &path.output_spend_key_commitments[index],
                 &recovered_commitment,
                 &ciphertext,
             )
