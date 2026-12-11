@@ -262,9 +262,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_digest(&builder, "membership_root", computed_root, root);
 
     let circuit = builder.build();
+    let receivers = [
+        note_encryption::ReceiverKey::generate()?,
+        note_encryption::ReceiverKey::generate()?,
+    ];
     let mut path = SpendWitness {
         amount: 42,
-        secret: [17; 32],
+        secret: *receivers[0].spend_secret_for_prototype_witness(),
         rho: [29; 32],
         output_amounts: [20, if invalid_balance { 20 } else { 21 }],
         output_spend_key_commitments: [[0; 32]; 2],
@@ -275,10 +279,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (index, direction) in path.directions.iter_mut().enumerate() {
         *direction = (index % 2) as u8;
     }
-    let receivers = [
-        note_encryption::ReceiverKey::generate()?,
-        note_encryption::ReceiverKey::generate()?,
-    ];
     path.output_spend_key_commitments =
         std::array::from_fn(|index| receivers[index].spend_key_commitment());
     for sibling in &mut path.siblings {

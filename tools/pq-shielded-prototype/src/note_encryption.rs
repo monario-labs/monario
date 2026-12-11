@@ -75,6 +75,11 @@ impl ReceiverKey {
         hash.update(self.spend_secret.as_ref());
         hash.finalize().into()
     }
+
+    /// Exposes the preimage only so the isolated proof demo can build a spend witness.
+    pub fn spend_secret_for_prototype_witness(&self) -> &[u8; 32] {
+        &self.spend_secret
+    }
 }
 
 pub struct EncryptedNote {

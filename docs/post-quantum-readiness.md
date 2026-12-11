@@ -302,7 +302,9 @@ preimage is no longer sender-selected or included in the encrypted note. The
 input circuit proves knowledge of the preimage matching its committed
 spend-key value and uses that value in nullifier derivation. The prototype
 address therefore adds the receiver's 32-byte spend-key commitment (encoded
-length 1,681 characters). The secret is held in a zeroizing wrapper.
+length 1,681 characters). The valid spend witness is populated from a
+receiver-generated preimage; the negative case mutates it and is rejected. The
+secret is held in a zeroizing wrapper.
 
 The updated Windows x64 run measured setup 1.02 s, proving 1.32 s, verification
 1.95 s, a 385,776-byte proof, 41 public words, and 26,606 AND constraints.

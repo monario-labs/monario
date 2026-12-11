@@ -40,9 +40,10 @@ amounts to receiver-provided spend-key commitments; and
 fee, nullifier, output commitments, and tree root are public. Receiver spend
 secrets are generated independently from ML-KEM encryption keys; the sender
 uses only their public commitments and cannot choose the spend preimages. The
-binary encrypts and recovers both output openings and confirms their local
-commitment values. This tree uses SHA-256 and does not match Monario's current
-Orchard tree hash or encoding.
+valid input witness uses a receiver-generated preimage, and the binary encrypts
+and recovers both output openings and confirms their local commitment values.
+This tree uses SHA-256 and does not match Monario's current Orchard tree hash
+or encoding.
 
 ```powershell
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership
