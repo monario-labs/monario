@@ -179,7 +179,7 @@ fn create_pq_node(
 fn pq_runtime_manifest() -> Vec<u8> {
     let mut document: serde_json::Value =
         serde_json::from_str(&monario_node::cli::manifest::template().unwrap()).unwrap();
-    document["consensus"] = serde_json::json!("pq-testnet-transparent-v1");
+    document["consensus"] = serde_json::json!("pq-testnet-transparent-v2");
     document["chain_file"] = serde_json::json!("chain.sqlite");
     document["chain_id"] = serde_json::json!("02".repeat(32));
     document["root_id"] = serde_json::json!("03".repeat(32));
@@ -503,7 +503,7 @@ fn executable_pq_consensus_processes_sync_a_mined_block_over_pq_transport() {
     .unwrap();
 
     let payout =
-        monario_address::pq::PqAddress::new(monario_address::Network::Test, profile, [0x95; 32])
+        monario_address::pq::PqAddress::new(monario_address::Network::Test, profile, [0x95; 48])
             .unwrap()
             .encode();
     let mut left = spawn_pq_runtime_process("run", left_dir.path(), left_checkpoint, None);
@@ -693,7 +693,7 @@ fn run_pq_consensus_child() {
                         monario_pq_consensus::transaction_auth::encode_coinbase(
                             plan.height,
                             plan.miner_maximum.atoms(),
-                            [0x95; 32],
+                            [0x95; 48],
                         )
                         .map_err(|_| monario_chain::Error::Coinbase)
                     })

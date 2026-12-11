@@ -74,7 +74,7 @@ fn benchmark_transaction_authorization() {
             .expect("generated public key must encode");
     let effects = TransactionEffects::new(
         vec![Output {
-            key_commitment: [0x61; 32],
+            key_commitment: [0x61; 48],
             value_atoms: 123_456_789,
         }],
         1_000,

@@ -1,4 +1,9 @@
-# Monario PQ transparent testnet v1
+# Monario PQ transparent testnet v1 (superseded)
+
+This profile is retained as a historical testnet record. Its v1 transaction
+and address encodings are no longer accepted by the experimental node build.
+Use the new, incompatible v2 chain and manifest in `launch/testnet/pq-v2/`;
+v1 chain data cannot be reused or migrated automatically.
 
 This is a separate, opt-in testnet identity for the experimental
 `pq-testnet-transparent-v1` profile. It does not change the existing Testnet

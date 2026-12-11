@@ -412,7 +412,7 @@ fn balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward() {
     let dir = private_dir();
     let mut document: serde_json::Value =
         serde_json::from_str(&monario_node::cli::manifest::template().unwrap()).unwrap();
-    document["consensus"] = "pq-testnet-transparent-v1".into();
+    document["consensus"] = "pq-testnet-transparent-v2".into();
     document["chain_id"] = serde_json::json!("11".repeat(32));
     document["root_id"] = serde_json::json!("22".repeat(32));
     document["root_commitment"] = serde_json::json!("33".repeat(32));

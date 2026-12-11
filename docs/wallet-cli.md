@@ -55,7 +55,7 @@ only after it passes bounded UTF-8/printability validation. Spent outputs leave
 the current projection, so this is not a complete transaction history.
 
 `pq-send` is available only in builds with the `pq-testnet` feature and a matching
-`pq-testnet-transparent-v1` chain manifest. It rejects mainnet wallets, supports
+`pq-testnet-transparent-v2` chain manifest. It rejects mainnet wallets, supports
 transparent ML-DSA testnet payments only, and requires an active local inbox whose
 published public key is independently verified. The command validates the local
 chain, automatically chooses mature unreserved funds, persists the reservation and

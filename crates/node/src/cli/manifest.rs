@@ -7,14 +7,14 @@ use serde::Deserialize;
 pub enum Consensus {
     #[default]
     V6,
-    PqTestnetTransparentV1,
+    PqTestnetTransparentV2,
 }
 
 impl Consensus {
     pub fn name(self) -> &'static str {
         match self {
             Self::V6 => "v6",
-            Self::PqTestnetTransparentV1 => "pq-testnet-transparent-v1",
+            Self::PqTestnetTransparentV2 => "pq-testnet-transparent-v2",
         }
     }
 }
@@ -161,7 +161,7 @@ fn build(bytes: &[u8]) -> Result<([u8; 32], Manifest), Error> {
         Consensus::V6 => Chain::new(config.clone(), root, V6Verifier)
             .map_err(|_| Error::Configuration)?
             .validation_profile(),
-        Consensus::PqTestnetTransparentV1 => {
+        Consensus::PqTestnetTransparentV2 => {
             #[cfg(feature = "pq-testnet")]
             {
                 let verifier =
@@ -194,7 +194,7 @@ fn build(bytes: &[u8]) -> Result<([u8; 32], Manifest), Error> {
 pub fn initialize(path: &Path, manifest: &Manifest, now: u64) -> Result<[u8; 32], Error> {
     match manifest.consensus {
         Consensus::V6 => initialize_with_verifier(path, manifest, now, V6Verifier),
-        Consensus::PqTestnetTransparentV1 => {
+        Consensus::PqTestnetTransparentV2 => {
             #[cfg(feature = "pq-testnet")]
             {
                 let placeholder =
@@ -240,7 +240,7 @@ pub fn template() -> Result<String, Error> {
 
 #[cfg(feature = "pq-testnet")]
 pub fn pq_testnet_template() -> Result<String, Error> {
-    template_for(Consensus::PqTestnetTransparentV1, "pq-testnet-v1.sqlite")
+    template_for(Consensus::PqTestnetTransparentV2, "pq-testnet-v2.sqlite")
 }
 
 fn template_for(consensus: Consensus, chain_file: &str) -> Result<String, Error> {
@@ -321,8 +321,8 @@ mod launch_tests {
             .replace(PLACEHOLDER_ROOT_ID, &"22".repeat(32))
             .replace(PLACEHOLDER_ROOT_COMMITMENT, &"33".repeat(32));
         let (pq_profile, manifest) = profile(template.as_bytes()).unwrap();
-        assert_eq!(manifest.consensus, Consensus::PqTestnetTransparentV1);
-        assert_eq!(manifest.file, "pq-testnet-v1.sqlite");
+        assert_eq!(manifest.consensus, Consensus::PqTestnetTransparentV2);
+        assert_eq!(manifest.file, "pq-testnet-v2.sqlite");
         assert_ne!(pq_profile, [0; 32]);
 
         let dir = crate::tests::private_tempdir();
@@ -341,8 +341,8 @@ mod launch_tests {
     #[cfg(feature = "pq-testnet")]
     #[test]
     fn published_pq_testnet_root_matches_manifest_and_starts_without_premine() {
-        let root_bytes = include_bytes!("../../../../launch/testnet/pq-v1/root.json");
-        let manifest_bytes = include_bytes!("../../../../launch/testnet/pq-v1/manifest.json");
+        let root_bytes = include_bytes!("../../../../launch/testnet/pq-v2/root.json");
+        let manifest_bytes = include_bytes!("../../../../launch/testnet/pq-v2/manifest.json");
         let record = super::super::root::parse(root_bytes).unwrap();
         let (profile, manifest) = profile(manifest_bytes).unwrap();
 
@@ -382,7 +382,7 @@ mod launch_tests {
             .replace(PLACEHOLDER_ROOT_COMMITMENT, &"33".repeat(32))
             .replace(
                 "\"consensus\": \"v6\"",
-                "\"consensus\": \"pq-testnet-transparent-v1\"",
+                "\"consensus\": \"pq-testnet-transparent-v2\"",
             );
         assert!(profile(template.as_bytes()).is_err());
     }

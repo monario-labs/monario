@@ -1088,7 +1088,7 @@ fn cli_chain_init_uses_the_manifest_selected_pq_consensus() {
     let root_timestamp = 1_700_000_000_u64;
     let root_commitment = [0x33; 32];
     let root_id = root::derive(&chain_id, root_timestamp, &root_commitment);
-    document["consensus"] = "pq-testnet-transparent-v1".into();
+    document["consensus"] = "pq-testnet-transparent-v2".into();
     document["chain_id"] = hex(&chain_id).into();
     document["root_timestamp"] = root_timestamp.into();
     document["root_commitment"] = hex(&root_commitment).into();
@@ -1122,7 +1122,7 @@ fn cli_chain_init_uses_the_manifest_selected_pq_consensus() {
 
     let output = invoke("chain-init", dir.path(), identity, frame(OLD)).unwrap();
     let receipt: serde_json::Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(receipt["consensus"], "pq-testnet-transparent-v1");
+    assert_eq!(receipt["consensus"], "pq-testnet-transparent-v2");
     assert_eq!(receipt["profile"], hex(&profile));
     assert_eq!(receipt["height"], 0);
     assert_eq!(receipt["network_started"], false);

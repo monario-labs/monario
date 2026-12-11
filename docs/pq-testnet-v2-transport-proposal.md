@@ -31,7 +31,7 @@ quota-limited peer privileges.
 - TLS 1.3 only; disable 0-RTT and session resumption in the first test profile.
 - `X25519MLKEM768` hybrid key agreement as specified in [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html).
 - ML-DSA-65 (FIPS 204) as the initial testnet peer-identity signature candidate.
-  The current prototype uses RustCrypto `ml-dsa` 0.1.2, which is not
+  The current prototype uses RustCrypto `ml-dsa` 0.1.3, which is not
   independently audited. This is a test dependency, not a production selection.
 - Existing Monario application P2P frames remain behind a new, explicit
   transport version. The TLS layer is not wire-compatible with Noise.

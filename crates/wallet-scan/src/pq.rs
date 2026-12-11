@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct WatchAccount {
     id: u32,
     network: Network,
-    commitments: BTreeMap<Hash, (Scope, u32)>,
+    commitments: BTreeMap<[u8; 48], (Scope, u32)>,
 }
 
 impl WatchAccount {
@@ -146,7 +146,7 @@ pub struct Scanner {
     profile: Hash,
     root: Hash,
     network: Network,
-    watched: BTreeMap<Hash, (u32, Scope, u32)>,
+    watched: BTreeMap<[u8; 48], (u32, Scope, u32)>,
     limits: Limits,
     state: State,
 }
@@ -198,7 +198,7 @@ impl Scanner {
     }
 
     fn cache_context(&self) -> Hash {
-        let mut bytes = b"Monario/pq-wallet-scan/v1\0".to_vec();
+        let mut bytes = b"Monario/pq-wallet-scan/v2\0".to_vec();
         bytes.extend(self.profile);
         bytes.extend(self.root);
         bytes.push(match self.network {
@@ -278,7 +278,7 @@ impl Scanner {
                 _ => return Err(Error::InvalidBody),
             };
             let script_len = u16::from_le_bytes(read_bytes::<2>(&mut reader)?) as usize;
-            if script_len != 36 || created_height > height {
+            if script_len != 52 || created_height > height {
                 return Err(Error::InvalidBody);
             }
             let mut script = vec![0; script_len];
@@ -297,7 +297,7 @@ impl Scanner {
             if state.coins.insert(outpoint, coin.clone()).is_some() {
                 return Err(Error::InvalidBody);
             }
-            let commitment: Hash = coin.script[4..]
+            let commitment: [u8; 48] = coin.script[4..]
                 .try_into()
                 .map_err(|_| Error::InvalidBody)?;
             if let Some((account, scope, index)) = self.watched.get(&commitment) {
@@ -334,7 +334,7 @@ impl Scanner {
         let count = u32::try_from(self.state.coins.len()).map_err(|_| Error::Capacity)?;
         encoded.extend(count.to_le_bytes());
         for (outpoint, coin) in &self.state.coins {
-            if coin.script.len() != 36 {
+            if coin.script.len() != 52 {
                 return Err(Error::InvalidBody);
             }
             encoded.extend(outpoint.transaction);
@@ -744,7 +744,7 @@ impl Scanner {
                 if self.state.coins.len() >= self.limits.unspent_coins {
                     return Err(Error::Capacity);
                 }
-                if output.script.len() != 36 || &output.script[..4] != b"MPQO" {
+                if output.script.len() != 52 || &output.script[..4] != b"MPQO" {
                     return Err(Error::InvalidBody);
                 }
                 let outpoint = OutPoint {
@@ -760,7 +760,7 @@ impl Scanner {
                 if self.state.coins.insert(outpoint, coin.clone()).is_some() {
                     return Err(Error::InvalidBody);
                 }
-                let commitment: Hash = coin.script[4..]
+                let commitment: [u8; 48] = coin.script[4..]
                     .try_into()
                     .map_err(|_| Error::InvalidBody)?;
                 if let Some((account, scope, address_index)) = self.watched.get(&commitment) {

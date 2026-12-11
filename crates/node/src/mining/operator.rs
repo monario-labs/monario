@@ -1771,7 +1771,7 @@ mod tests {
                 monario_pq_consensus::transaction_auth::encode_coinbase(
                     plan.height,
                     plan.miner_maximum.atoms(),
-                    [0x95; 32],
+                    [0x95; 48],
                 )
                 .map_err(|_| monario_chain::Error::Coinbase)
             },

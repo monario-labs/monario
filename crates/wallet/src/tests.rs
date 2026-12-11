@@ -11,7 +11,7 @@ fn pq_testnet_derivation_matches_isolated_wallet_vector() {
         .unwrap();
     assert_eq!(
         first.address().encode(),
-        "tpq1q8cqz92vmarj6vvvn8nx32fg6lkuwav6ng7vr0za7l7jrtapll4eclxf9rpetf9kxmmza9amvxqsxsg3y2805"
+        "tpq1qt64sg4jktpgp3vjggl4wj469exw0zsmumlszj4eyd07tj9p6sh4aajgqgdw5yyl33y42eu6xakar2y2wu5zvsutjpg5ml64gq8kc82tv2we0qc7ym423keu9dypr60qp5xq0tu6ma0cpx268pdfy2l5heaqctk5gk"
     );
     let repeated = seed
         .pq_testnet_key(Network::Test, profile, 3, Scope::External, 7)

@@ -376,9 +376,10 @@ key through configuration changes and password rotation. With explicit
 application P2P protocol and rejects fallback to Noise. This transport remains
 optional; the default V6 path still uses Noise.
 
-A separate manifest value, `pq-testnet-transparent-v1`, selects an experimental
+A separate manifest value, `pq-testnet-transparent-v2`, selects an experimental
 testnet consensus verifier for transparent transaction authorization and
-coinbase encoding. The node CLI routes `run` and solo `mine` through that
+coinbase encoding. Its address profile tags, output-key commitments, and
+transaction-effects digests use full 48-byte SHA-384 outputs. The node CLI routes `run` and solo `mine` through that
 verifier. The PQ test suite covers local mining, transaction validation,
 separate-process sync, and PQ-only peer transport. The executable CLI now also
 has a separate-process integration test that runs one node and one miner with a
@@ -386,10 +387,10 @@ PQ consensus manifest and pinned PQ transport, verifies that both report the
 same mined height-one tip, and checks clean shutdown. PQ transport configuration
 is bound to the explicitly selected nonzero manifest profile rather than a
 single unrelated hard-coded profile; wrong profile pins still fail closed.
-This is a prototype profile,
-not a chain-wide PQ upgrade: shielded transaction proofs and wallet scanning
-are not integrated, proof of work and hashing remain classical, and this must
-not be used for funds or mainnet. The PQ runtime rejects the classical scan
+This is a prototype profile, not a chain-wide PQ upgrade: shielded transaction
+proofs remain curve-based, and block/transaction identifiers, profile hashes,
+and proof of work retain 32-byte or classical constructions. It must not be
+used for funds or mainnet. The PQ runtime rejects the classical scan
 endpoint and off-host RPC listener. The default V6 profile and binary remain
 unchanged. The tools prototype remains isolated from production code. It tests
 all three FIPS 204 parameter sets' key/signature sizes and signature round
@@ -409,7 +410,7 @@ exporter-bound ML-DSA proofs, profile/pin rejection, and application-stream
 gating. This remains an isolated thread-level transport experiment with
 generated keys and certificates, separate from the PQ node runtime and not a
 migration of Monario's Noise wire protocol. Both
-RustCrypto `ml-dsa` 0.1.2 and `ml-kem` 0.3.4 document that they have not been
+RustCrypto `ml-dsa` 0.1.3 and `ml-kem` 0.3.4 document that they have not been
 independently audited. The FIPS 205 `fips205` 0.5.0 crate was added strictly as
 a comparative experiment; its documentation describes source-level constant-
 time analysis and known-answer testing, which is not an independent audit or
@@ -490,7 +491,7 @@ submits a mined block to two independent persistent chain databases. The node
 solo mining operator now accepts verifier-specific coinbase construction; a
 PQ-feature test confirms it builds an ML-DSA-locked work packet under the PQ
 verifier. The opt-in `pq-testnet` node CLI selects this verifier for `run` and
-solo `mine` when the chain manifest names `pq-testnet-transparent-v1`; the
+solo `mine` when the chain manifest names `pq-testnet-transparent-v2`; the
 default V6 profile remains unchanged. The node also has a two-node integration
 test using separate OS processes, independent node drivers and persistent chain
 databases, loopback TCP, generated PQ identities, and pinned PQ-only transport.
@@ -585,16 +586,16 @@ and new network identities distinct until a reviewed activation is coordinated.
 
 #### Experimental transparent-spend authorization vector (8 December 2026)
 
-`tools/pq-prototype/src/lib.rs` now defines a non-consensus ML-DSA-65 v1
+`tools/pq-prototype/src/lib.rs` now defines a non-consensus ML-DSA-65 v2
 authorization envelope for a transparent spend. Its domain-separated preimage
 binds the testnet profile, previous outpoint, and a domain-separated digest of
 canonical transaction effects. The effects
 encoding is versioned and bounded to 256 ordered outputs and includes each
 receiver-key commitment, value, fee, and expiry height. Verification also
 checks that the included ML-DSA-65 key hashes to the authorization-key
-commitment supplied by the spent output; the key commitment is SHA-256 with its
-own protocol domain. The strict fixed-width
-authorization encoding is 5,370 bytes (1,952-byte
+commitment supplied by the spent output; address and key commitments use full
+SHA-384 digests with v2 protocol domains. The strict fixed-width
+authorization encoding is 5,386 bytes (1,952-byte
 public key, 3,309-byte signature, and 125-byte header). Tests cover round-trip
 encoding and verification of canonical effects, changed profile/outpoint/
 output/fee/expiry, wrong
@@ -619,7 +620,7 @@ builds a coinbase-only chain template through the real chain engine and confirms
 that an overclaimed payout is rejected. Other checks cover height, key-lock
 output, malformed framing, and invalid commitments.
 The node's `pq-testnet` build now accepts an explicit
-`pq-testnet-transparent-v1` manifest consensus and `chain-init` creates a
+`pq-testnet-transparent-v2` manifest consensus and `chain-init` creates a
 height-zero database with the matching profile-bound verifier. The default
 build rejects that manifest, and the generic `check`, `run`, and `mine` paths
 fail closed for it. A node integration test mines a PQ coinbase, admits and
@@ -725,8 +726,10 @@ candidate 48-byte outputs, not a selected wire format; the profile must retain
 the full output and version every encoding rather than truncating it to the
 current 32-byte `Hash`. NIST categories are resource-comparison benchmarks, not
 a claim of a fixed number of quantum queries or a guarantee against future
-cryptanalysis. The current PQ transparent testnet profile uses 32-byte hashes
-and does not meet this new target. Recompute block, transaction, address,
+cryptanalysis. The PQ transparent testnet v2 profile uses 48-byte digests for
+address profile tags, receiver commitments, and transaction effects, but still
+uses 32-byte block and transaction identifiers and a 32-byte consensus profile.
+It does not meet the chain-wide target. Recompute block, transaction, address,
 commitment-tree, nullifier, and profile encodings together in a separate
 consensus version, and measure storage, bandwidth, sync, and miner costs before
 activation. Define new seed-to-key derivation for PQ keys and a recoverable
@@ -853,7 +856,7 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Post-Quantum Zcash design status and adoption caveat](https://zcash.github.io/pqzcash/)
 - [Zoodles spend authorization, nullifiers, lineage, costs, and open status](https://zcash.github.io/pqzcash/zoodles.html)
 - [Orchard nullifier uniqueness design background](https://zcash.github.io/orchard/design/nullifiers.html)
-- [RustCrypto ML-DSA 0.1.2 security notice](https://docs.rs/ml-dsa/0.1.2/ml_dsa/)
+- [RustCrypto ML-DSA 0.1.3 security notice](https://docs.rs/ml-dsa/0.1.3/ml_dsa/)
 - [RFC 9958: Post-Quantum Cryptography for Engineers](https://www.rfc-editor.org/rfc/rfc9958.html)
 - [RandomX design rationale](https://github.com/tevador/RandomX/blob/master/doc/design.md)
 - [RandomX v2.0.1 specification](https://github.com/tevador/RandomX/blob/master/doc/specs.md)

@@ -35,7 +35,7 @@ mod tests {
             Authorization::key_commitment(expanded.verifying_key().encode().as_slice()).unwrap();
         let effects = TransactionEffects::new(
             vec![Output {
-                key_commitment: [0x61; 32],
+                key_commitment: [0x61; 48],
                 value_atoms: 12_345,
             }],
             100,
@@ -62,7 +62,7 @@ mod tests {
             .unwrap();
 
         let encoded = authorization.encode().unwrap();
-        assert_eq!(encoded.len(), 5_370);
+        assert_eq!(encoded.len(), 5_386);
         assert_eq!(Authorization::decode(&encoded).unwrap(), authorization);
         Authorization::decode(&encoded)
             .unwrap()
@@ -71,7 +71,7 @@ mod tests {
 
         let changed_outputs = TransactionEffects::new(
             vec![Output {
-                key_commitment: [0x61; 32],
+                key_commitment: [0x61; 48],
                 value_atoms: 12_346,
             }],
             100,
@@ -80,7 +80,7 @@ mod tests {
         .unwrap();
         let changed_fee = TransactionEffects::new(
             vec![Output {
-                key_commitment: [0x61; 32],
+                key_commitment: [0x61; 48],
                 value_atoms: 12_345,
             }],
             101,
@@ -89,7 +89,7 @@ mod tests {
         .unwrap();
         let changed_expiry = TransactionEffects::new(
             vec![Output {
-                key_commitment: [0x61; 32],
+                key_commitment: [0x61; 48],
                 value_atoms: 12_345,
             }],
             100,
@@ -117,7 +117,7 @@ mod tests {
             Err(Error::Encoding)
         );
         assert_eq!(
-            authorization.verify(profile, [0x99; 32], previous_transaction, 7, &effects),
+            authorization.verify(profile, [0x99; 48], previous_transaction, 7, &effects),
             Err(Error::Encoding)
         );
 
@@ -128,7 +128,7 @@ mod tests {
         bad_count[5..7].copy_from_slice(&0_u16.to_le_bytes());
         assert_eq!(TransactionEffects::decode(&bad_count), Err(Error::Encoding));
         let mut wrong_effects_version = encoded_effects;
-        wrong_effects_version[4] = 2;
+        wrong_effects_version[4] = 1;
         assert_eq!(
             TransactionEffects::decode(&wrong_effects_version),
             Err(Error::Encoding)
@@ -138,7 +138,7 @@ mod tests {
         trailing_auth.push(0);
         assert_eq!(Authorization::decode(&trailing_auth), Err(Error::Encoding));
         let mut wrong_auth_version = encoded;
-        wrong_auth_version[4] = 2;
+        wrong_auth_version[4] = 1;
         assert_eq!(
             Authorization::decode(&wrong_auth_version),
             Err(Error::Encoding)
@@ -148,7 +148,7 @@ mod tests {
             TransactionEffects::new(
                 (0..=TransactionEffects::MAX_OUTPUTS)
                     .map(|index| Output {
-                        key_commitment: [u8::try_from(index % 255 + 1).unwrap(); 32],
+                        key_commitment: [u8::try_from(index % 255 + 1).unwrap(); 48],
                         value_atoms: 1,
                     })
                     .collect(),
@@ -160,7 +160,7 @@ mod tests {
         assert!(
             TransactionEffects::new(
                 vec![Output {
-                    key_commitment: [0; 32],
+                    key_commitment: [0; 48],
                     value_atoms: 1
                 }],
                 0,
@@ -172,11 +172,11 @@ mod tests {
             TransactionEffects::new(
                 vec![
                     Output {
-                        key_commitment: [1; 32],
+                        key_commitment: [1; 48],
                         value_atoms: u64::MAX
                     },
                     Output {
-                        key_commitment: [2; 32],
+                        key_commitment: [2; 48],
                         value_atoms: 1
                     }
                 ],
@@ -188,7 +188,7 @@ mod tests {
         assert!(
             TransactionEffects::new(
                 vec![Output {
-                    key_commitment: [1; 32],
+                    key_commitment: [1; 48],
                     value_atoms: 1
                 }],
                 0,
@@ -217,7 +217,7 @@ mod tests {
             Authorization::key_commitment(expanded.verifying_key().encode().as_slice()).unwrap();
         let effects = TransactionEffects::new(
             vec![Output {
-                key_commitment: [0x41; 32],
+                key_commitment: [0x41; 48],
                 value_atoms: 900,
             }],
             100,
@@ -270,7 +270,7 @@ mod tests {
 
         let overspending_effects = TransactionEffects::new(
             vec![Output {
-                key_commitment: [0x41; 32],
+                key_commitment: [0x41; 48],
                 value_atoms: 901,
             }],
             100,
@@ -371,7 +371,7 @@ mod tests {
         };
         let effects = TransactionEffects::new(
             vec![Output {
-                key_commitment: [0x74; 32],
+                key_commitment: [0x74; 48],
                 value_atoms: 900,
             }],
             100,
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(verified.outputs[0].value.atoms(), 900);
         assert_eq!(
             verified.outputs[0].script,
-            [b"MPQO".as_slice(), &[0x74; 32]].concat()
+            [b"MPQO".as_slice(), &[0x74; 48]].concat()
         );
         assert!(!verified.has_shielded_bundle);
         assert_eq!(verified.coinbase_height, None);
@@ -441,7 +441,7 @@ mod tests {
             Err(monario_chain::transactions::TransactionError::Invalid)
         );
 
-        let coinbase = super::transaction_auth::encode_coinbase(49, 500, [0x79; 32]).unwrap();
+        let coinbase = super::transaction_auth::encode_coinbase(49, 500, [0x79; 48]).unwrap();
         assert_eq!(
             verifier.transaction_length(&coinbase).unwrap(),
             coinbase.len()
@@ -452,12 +452,12 @@ mod tests {
         assert_eq!(verified_coinbase.outputs[0].value.atoms(), 500);
         assert_eq!(
             verified_coinbase.outputs[0].script,
-            [b"MPQO".as_slice(), &[0x79; 32]].concat()
+            [b"MPQO".as_slice(), &[0x79; 48]].concat()
         );
         assert!(
             verifier
                 .verify(
-                    &super::transaction_auth::encode_coinbase(48, 500, [0x79; 32]).unwrap(),
+                    &super::transaction_auth::encode_coinbase(48, 500, [0x79; 48]).unwrap(),
                     context(&state),
                 )
                 .is_err()
@@ -469,7 +469,7 @@ mod tests {
                 .verify(&trailing_coinbase, context(&state))
                 .is_err()
         );
-        assert!(super::transaction_auth::encode_coinbase(49, 500, [0; 32]).is_err());
+        assert!(super::transaction_auth::encode_coinbase(49, 500, [0; 48]).is_err());
 
         let block_transactions = [(verified.id, verified.authorization_digest)];
         assert_ne!(
@@ -507,7 +507,7 @@ mod tests {
         let chain = Chain::new(config, root, verifier).unwrap();
         let template = chain
             .build_template(root.id, 1_010, 1_010, Vec::new(), |plan| {
-                encode_coinbase(plan.height, plan.miner_maximum.atoms(), [0x84; 32])
+                encode_coinbase(plan.height, plan.miner_maximum.atoms(), [0x84; 48])
                     .map_err(|_| monario_chain::Error::Coinbase)
             })
             .unwrap();
@@ -517,7 +517,7 @@ mod tests {
 
         assert!(matches!(
             chain.build_template(root.id, 1_010, 1_010, Vec::new(), |plan| {
-                encode_coinbase(plan.height, plan.miner_maximum.atoms() + 1, [0x84; 32])
+                encode_coinbase(plan.height, plan.miner_maximum.atoms() + 1, [0x84; 48])
                     .map_err(|_| monario_chain::Error::Coinbase)
             }),
             Err(monario_chain::Error::OverclaimedReward)
@@ -542,7 +542,7 @@ mod tests {
             timestamp: 1_000,
             commitment: [0x93; 32],
         };
-        let receiver_commitment = [0x94; 32];
+        let receiver_commitment = [0x94; 48];
         let verifier = TestnetVerifier::new(profile).unwrap();
         let pq_profile = Chain::new(config.clone(), root, TestnetVerifier::new(profile).unwrap())
             .unwrap()

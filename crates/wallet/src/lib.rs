@@ -8,6 +8,8 @@ use hmac::{Hmac, KeyInit, Mac};
 pub use monario_address::{Address, Network};
 use monario_address::{PrivateReceiver, Receiver, TransparentReceiver};
 use sha2::{Digest, Sha256, Sha512};
+#[cfg(feature = "pq-testnet")]
+use sha2::Sha384;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Provisional numeric derivation coin type; not a SLIP-44 registration.
@@ -109,10 +111,10 @@ impl Seed {
             &ml_dsa::Seed::from(*seed_bytes),
         );
         let public_key = signing_key.verifying_key().encode();
-        let mut hash = Sha256::new();
-        hash.update(b"Monario/PQ-transparent-key/v1\0");
+        let mut hash = Sha384::new();
+        hash.update(b"Monario/PQ-transparent-key/v2\0");
         hash.update(public_key.as_slice());
-        let key_commitment: [u8; 32] = hash.finalize().into();
+        let key_commitment: [u8; 48] = hash.finalize().into();
         let address = monario_address::pq::PqAddress::new(network, profile, key_commitment)
             .map_err(|_| Error::Derivation)?;
         Ok(PqTransparentKey {

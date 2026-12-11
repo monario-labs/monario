@@ -151,7 +151,7 @@ pub(super) fn execute(
 ) -> Result<BalanceOutput, Error> {
     #[cfg(feature = "pq-testnet")]
     if selected_consensus(&options)?
-        == monario_node::cli::manifest::Consensus::PqTestnetTransparentV1
+        == monario_node::cli::manifest::Consensus::PqTestnetTransparentV2
     {
         return execute_pq(store, account, &options);
     }
@@ -322,7 +322,7 @@ pub(super) fn open_pq(
         .map_err(|_| Error::Scan)?;
     let manifest =
         monario_node::cli::manifest::parse(&bytes, options.profile).map_err(|_| Error::Scan)?;
-    if manifest.consensus != monario_node::cli::manifest::Consensus::PqTestnetTransparentV1 {
+    if manifest.consensus != monario_node::cli::manifest::Consensus::PqTestnetTransparentV2 {
         return Err(Error::Scan);
     }
     let path = root.join(manifest.file);

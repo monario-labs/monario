@@ -5,13 +5,15 @@ pub mod transaction_auth {
         EncodedSignature, ExpandedSigningKey, MlDsa65, Signature, SignatureEncoding, Verifier,
         signature::RandomizedSigner,
     };
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha256, Sha384};
+
+    const HASH_BYTES: usize = 48;
 
     /// One canonical transparent output in the isolated spend prototype.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Output {
         /// Domain-separated hash of the receiver's ML-DSA-65 public key.
-        pub key_commitment: [u8; 32],
+        pub key_commitment: [u8; HASH_BYTES],
         /// Value in the prototype's smallest denomination.
         pub value_atoms: u64,
     }
@@ -26,8 +28,8 @@ pub mod transaction_auth {
 
     impl TransactionEffects {
         const MAGIC: &'static [u8; 4] = b"MPTE";
-        const VERSION: u8 = 1;
-        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-effects/v1\0";
+        const VERSION: u8 = 2;
+        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-effects/v2\0";
         pub const MAX_OUTPUTS: usize = 256;
         const HEADER_BYTES: usize = 4 + 1 + 2 + 8 + 8;
 
@@ -40,9 +42,9 @@ pub mod transaction_auth {
             if outputs.is_empty()
                 || outputs.len() > Self::MAX_OUTPUTS
                 || expiry_height == 0
-                || outputs
-                    .iter()
-                    .any(|output| output.key_commitment == [0; 32] || output.value_atoms == 0)
+                || outputs.iter().any(|output| {
+                    output.key_commitment == [0; HASH_BYTES] || output.value_atoms == 0
+                })
                 || outputs
                     .iter()
                     .try_fold(0_u64, |sum, output| sum.checked_add(output.value_atoms))
@@ -57,15 +59,14 @@ pub mod transaction_auth {
             })
         }
 
-        /// Return the canonical, bounded v1 effects encoding.
+        /// Return the canonical, bounded v2 effects encoding.
         pub fn encode(&self) -> Result<Vec<u8>, Error> {
             if self.outputs.is_empty()
                 || self.outputs.len() > Self::MAX_OUTPUTS
                 || self.expiry_height == 0
-                || self
-                    .outputs
-                    .iter()
-                    .any(|output| output.key_commitment == [0; 32] || output.value_atoms == 0)
+                || self.outputs.iter().any(|output| {
+                    output.key_commitment == [0; HASH_BYTES] || output.value_atoms == 0
+                })
                 || self
                     .outputs
                     .iter()
@@ -75,7 +76,7 @@ pub mod transaction_auth {
                 return Err(Error::Encoding);
             }
             let output_count = u16::try_from(self.outputs.len()).map_err(|_| Error::Encoding)?;
-            let mut bytes = Vec::with_capacity(Self::HEADER_BYTES + self.outputs.len() * 40);
+            let mut bytes = Vec::with_capacity(Self::HEADER_BYTES + self.outputs.len() * 56);
             bytes.extend_from_slice(Self::MAGIC);
             bytes.push(Self::VERSION);
             bytes.extend_from_slice(&output_count.to_le_bytes());
@@ -91,7 +92,7 @@ pub mod transaction_auth {
         /// Parse exact canonical bytes; reject extra bytes and noncanonical lengths.
         pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
             if bytes.len() < Self::HEADER_BYTES
-                || bytes.len() > Self::HEADER_BYTES + Self::MAX_OUTPUTS * 40
+                || bytes.len() > Self::HEADER_BYTES + Self::MAX_OUTPUTS * 56
                 || &bytes[..4] != Self::MAGIC
                 || bytes[4] != Self::VERSION
             {
@@ -101,18 +102,18 @@ pub mod transaction_auth {
                 u16::from_le_bytes(bytes[5..7].try_into().map_err(|_| Error::Encoding)?) as usize;
             if output_count == 0
                 || output_count > Self::MAX_OUTPUTS
-                || bytes.len() != Self::HEADER_BYTES + output_count * 40
+                || bytes.len() != Self::HEADER_BYTES + output_count * 56
             {
                 return Err(Error::Encoding);
             }
             let mut outputs = Vec::with_capacity(output_count);
             let mut cursor = 7;
             for _ in 0..output_count {
-                let key_commitment = bytes[cursor..cursor + 32]
+                let key_commitment = bytes[cursor..cursor + HASH_BYTES]
                     .try_into()
                     .map_err(|_| Error::Encoding)?;
                 let value_atoms = u64::from_le_bytes(
-                    bytes[cursor + 32..cursor + 40]
+                    bytes[cursor + HASH_BYTES..cursor + HASH_BYTES + 8]
                         .try_into()
                         .map_err(|_| Error::Encoding)?,
                 );
@@ -120,7 +121,7 @@ pub mod transaction_auth {
                     key_commitment,
                     value_atoms,
                 });
-                cursor += 40;
+                cursor += 56;
             }
             let fee_atoms = u64::from_le_bytes(
                 bytes[cursor..cursor + 8]
@@ -136,9 +137,9 @@ pub mod transaction_auth {
         }
 
         /// Hash canonical effects with a dedicated domain separator.
-        pub fn digest(&self) -> Result<[u8; 32], Error> {
+        pub fn digest(&self) -> Result<[u8; HASH_BYTES], Error> {
             let encoded = self.encode()?;
-            let mut digest = Sha256::new();
+            let mut digest = Sha384::new();
             digest.update(Self::DOMAIN);
             digest.update(encoded);
             Ok(digest.finalize().into())
@@ -151,7 +152,7 @@ pub mod transaction_auth {
         profile: [u8; 32],
         previous_transaction: [u8; 32],
         previous_index: u32,
-        effects_digest: [u8; 32],
+        effects_digest: [u8; HASH_BYTES],
         public_key: Vec<u8>,
         signature: Vec<u8>,
     }
@@ -178,7 +179,7 @@ pub mod transaction_auth {
     /// Minimal UTXO data needed to validate one prototype transparent spend.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct LockedOutput {
-        pub key_commitment: [u8; 32],
+        pub key_commitment: [u8; HASH_BYTES],
         pub value_atoms: u64,
     }
 
@@ -193,10 +194,10 @@ pub mod transaction_auth {
     impl SpendTransaction {
         pub const MAX_INPUTS: usize = 128;
         const MAGIC: &'static [u8; 4] = b"MPST";
-        const VERSION: u8 = 1;
-        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-txid/v1\0";
+        const VERSION: u8 = 2;
+        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-txid/v2\0";
         const HEADER_BYTES: usize = 4 + 1 + 2 + 4;
-        const INPUT_BYTES: usize = 32 + 4 + 5_370;
+        const INPUT_BYTES: usize = 32 + 4 + 5_386;
 
         pub fn new(inputs: Vec<SpendInput>, effects: TransactionEffects) -> Result<Self, Error> {
             if inputs.is_empty()
@@ -236,7 +237,7 @@ pub mod transaction_auth {
                 let authorization = input.authorization.encode()?;
                 if input.authorization.previous_transaction != input.previous_transaction
                     || input.authorization.previous_index != input.previous_index
-                    || authorization.len() != 5_370
+                    || authorization.len() != 5_386
                 {
                     return Err(Error::Encoding);
                 }
@@ -256,7 +257,7 @@ pub mod transaction_auth {
                     > Self::HEADER_BYTES
                         + Self::MAX_INPUTS * Self::INPUT_BYTES
                         + TransactionEffects::HEADER_BYTES
-                        + TransactionEffects::MAX_OUTPUTS * 40
+                        + TransactionEffects::MAX_OUTPUTS * 56
                 || &bytes[..4] != Self::MAGIC
                 || bytes[4] != Self::VERSION
             {
@@ -293,7 +294,7 @@ pub mod transaction_auth {
                         .map_err(|_| Error::Encoding)?,
                 );
                 cursor += 36;
-                let authorization = Authorization::decode(&bytes[cursor..cursor + 5_370])?;
+                let authorization = Authorization::decode(&bytes[cursor..cursor + 5_386])?;
                 if authorization.previous_transaction != previous_transaction
                     || authorization.previous_index != previous_index
                 {
@@ -304,7 +305,7 @@ pub mod transaction_auth {
                     previous_index,
                     authorization,
                 });
-                cursor += 5_370;
+                cursor += 5_386;
             }
             let effects = TransactionEffects::decode(&bytes[effects_start..])?;
             Self::new(inputs, effects)
@@ -391,7 +392,7 @@ pub mod transaction_auth {
             let maximum = Self::HEADER_BYTES
                 .checked_add(Self::MAX_INPUTS * Self::INPUT_BYTES)
                 .and_then(|n| n.checked_add(TransactionEffects::HEADER_BYTES))
-                .and_then(|n| n.checked_add(TransactionEffects::MAX_OUTPUTS * 40))
+                .and_then(|n| n.checked_add(TransactionEffects::MAX_OUTPUTS * 56))
                 .ok_or(Error::Encoding)?;
             if total_len > maximum || bytes.len() < total_len {
                 return Err(Error::Encoding);
@@ -399,13 +400,13 @@ pub mod transaction_auth {
 
             for input_index in 0..input_count {
                 let start = Self::HEADER_BYTES + input_index * Self::INPUT_BYTES + 36;
-                let auth = &bytes[start..start + 5_370];
+                let auth = &bytes[start..start + 5_386];
                 if &auth[..4] != Authorization::MAGIC
                     || auth[4] != Authorization::VERSION
-                    || u16::from_le_bytes(auth[105..107].try_into().map_err(|_| Error::Encoding)?)
+                    || u16::from_le_bytes(auth[121..123].try_into().map_err(|_| Error::Encoding)?)
                         as usize
                         != 1_952
-                    || u16::from_le_bytes(auth[107..109].try_into().map_err(|_| Error::Encoding)?)
+                    || u16::from_le_bytes(auth[123..125].try_into().map_err(|_| Error::Encoding)?)
                         as usize
                         != 3_309
                 {
@@ -424,7 +425,7 @@ pub mod transaction_auth {
                 u16::from_le_bytes(effects[5..7].try_into().map_err(|_| Error::Encoding)?) as usize;
             if output_count == 0
                 || output_count > TransactionEffects::MAX_OUTPUTS
-                || effects.len() != TransactionEffects::HEADER_BYTES + output_count * 40
+                || effects.len() != TransactionEffects::HEADER_BYTES + output_count * 56
             {
                 return Err(Error::Encoding);
             }
@@ -434,12 +435,12 @@ pub mod transaction_auth {
 
     const PQ_OUTPUT_LOCK: &[u8; 4] = b"MPQO";
 
-    fn output_lock(commitment: [u8; 32]) -> Vec<u8> {
+    fn output_lock(commitment: [u8; HASH_BYTES]) -> Vec<u8> {
         [PQ_OUTPUT_LOCK.as_slice(), commitment.as_slice()].concat()
     }
 
-    fn output_key_commitment(script: &[u8]) -> Option<[u8; 32]> {
-        if script.len() != 36 || &script[..4] != PQ_OUTPUT_LOCK {
+    fn output_key_commitment(script: &[u8]) -> Option<[u8; HASH_BYTES]> {
+        if script.len() != 4 + HASH_BYTES || &script[..4] != PQ_OUTPUT_LOCK {
             return None;
         }
         script[4..].try_into().ok()
@@ -453,17 +454,17 @@ pub mod transaction_auth {
     }
 
     const PQ_COINBASE_MAGIC: &[u8; 4] = b"MPQC";
-    const PQ_COINBASE_VERSION: u8 = 1;
-    const PQ_COINBASE_BYTES: usize = 4 + 1 + 8 + 8 + 32;
+    const PQ_COINBASE_VERSION: u8 = 2;
+    const PQ_COINBASE_BYTES: usize = 4 + 1 + 8 + 8 + HASH_BYTES;
 
     /// Encode a prototype coinbase paying a committed ML-DSA key. Chain rules
     /// still enforce the block height and maximum miner reward.
     pub fn encode_coinbase(
         height: u64,
         value_atoms: u64,
-        key_commitment: [u8; 32],
+        key_commitment: [u8; HASH_BYTES],
     ) -> Result<Vec<u8>, Error> {
-        if height == 0 || value_atoms == 0 || key_commitment == [0; 32] {
+        if height == 0 || value_atoms == 0 || key_commitment == [0; HASH_BYTES] {
             return Err(Error::Encoding);
         }
         let mut bytes = Vec::with_capacity(PQ_COINBASE_BYTES);
@@ -497,7 +498,7 @@ pub mod transaction_auth {
 
     impl monario_chain::transactions::TransactionVerifier for TestnetVerifier {
         fn consensus_id(&self) -> [u8; 32] {
-            chain_hash(b"Monario/PQ-testnet-transparent-consensus/v1\0", &[])
+            chain_hash(b"Monario/PQ-testnet-transparent-consensus/v2\0", &[])
         }
 
         fn transaction_length(
@@ -563,19 +564,20 @@ pub mod transaction_auth {
                     u64::from_le_bytes(bytes[5..13].try_into().map_err(|_| ChainError::Invalid)?);
                 let value_atoms =
                     u64::from_le_bytes(bytes[13..21].try_into().map_err(|_| ChainError::Invalid)?);
-                let key_commitment: [u8; 32] =
-                    bytes[21..53].try_into().map_err(|_| ChainError::Invalid)?;
-                if height == 0 || height != context.height || key_commitment == [0; 32] {
+                let key_commitment: [u8; HASH_BYTES] = bytes[21..21 + HASH_BYTES]
+                    .try_into()
+                    .map_err(|_| ChainError::Invalid)?;
+                if height == 0 || height != context.height || key_commitment == [0; HASH_BYTES] {
                     return Err(ChainError::Invalid);
                 }
                 let value = Amount::from_atoms(value_atoms).map_err(|_| ChainError::Invalid)?;
                 return Ok(VerifiedTransaction {
                     id: chain_hash(
-                        b"Monario/PQ-testnet-coinbase-id/v1\0",
+                        b"Monario/PQ-testnet-coinbase-id/v2\0",
                         &[&self.profile, bytes],
                     ),
                     authorization_digest: chain_hash(
-                        b"Monario/PQ-testnet-coinbase-authorization/v1\0",
+                        b"Monario/PQ-testnet-coinbase-authorization/v2\0",
                         &[&self.profile, bytes],
                     ),
                     coinbase_height: Some(height),
@@ -619,7 +621,7 @@ pub mod transaction_auth {
                 })?;
 
             let id = transaction.id().map_err(|_| ChainError::Invalid)?;
-            let mut authorizations = Vec::with_capacity(transaction.inputs.len() * 5_370);
+            let mut authorizations = Vec::with_capacity(transaction.inputs.len() * 5_386);
             let mut inputs = Vec::with_capacity(transaction.inputs.len());
             for input in &transaction.inputs {
                 authorizations.extend_from_slice(
@@ -634,7 +636,7 @@ pub mod transaction_auth {
                 });
             }
             let authorization_digest = chain_hash(
-                b"Monario/PQ-testnet-authorization-digest/v1\0",
+                b"Monario/PQ-testnet-authorization-digest/v2\0",
                 &[&authorizations],
             );
             let outputs = transaction
@@ -683,7 +685,7 @@ pub mod transaction_auth {
                 entries.extend_from_slice(authorization);
             }
             Ok(chain_hash(
-                b"Monario/PQ-testnet-block-commitment/v1\0",
+                b"Monario/PQ-testnet-block-commitment/v2\0",
                 &[
                     &self.profile,
                     &parent,
@@ -697,21 +699,21 @@ pub mod transaction_auth {
 
     impl Authorization {
         const MAGIC: &'static [u8; 4] = b"MPQA";
-        const VERSION: u8 = 1;
-        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-spend-auth/v1\0";
+        const VERSION: u8 = 2;
+        const DOMAIN: &'static [u8] = b"Monario/PQ-transparent-spend-auth/v2\0";
         const PUBLIC_KEY_BYTES: usize = 1_952;
         const SIGNATURE_BYTES: usize = 3_309;
-        const MAX_BYTES: usize = 5_500;
+        const MAX_BYTES: usize = 5_516;
 
         /// Hash a canonical ML-DSA-65 public key for a transparent output lock.
-        pub fn key_commitment(public_key: &[u8]) -> Result<[u8; 32], Error> {
+        pub fn key_commitment(public_key: &[u8]) -> Result<[u8; HASH_BYTES], Error> {
             if public_key.len() != Self::PUBLIC_KEY_BYTES
                 || ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(public_key).is_err()
             {
                 return Err(Error::Encoding);
             }
-            let mut digest = Sha256::new();
-            digest.update(b"Monario/PQ-transparent-key/v1\0");
+            let mut digest = Sha384::new();
+            digest.update(b"Monario/PQ-transparent-key/v2\0");
             digest.update(public_key);
             Ok(digest.finalize().into())
         }
@@ -756,7 +758,7 @@ pub mod transaction_auth {
         pub fn verify(
             &self,
             expected_profile: [u8; 32],
-            expected_key_commitment: [u8; 32],
+            expected_key_commitment: [u8; HASH_BYTES],
             expected_previous_transaction: [u8; 32],
             expected_previous_index: u32,
             effects: &TransactionEffects,
@@ -769,7 +771,7 @@ pub mod transaction_auth {
                 || self.profile == [0; 32]
                 || Self::key_commitment(&self.public_key)? != expected_key_commitment
                 || self.previous_transaction == [0; 32]
-                || self.effects_digest == [0; 32]
+                || self.effects_digest == [0; HASH_BYTES]
                 || self.public_key.len() != Self::PUBLIC_KEY_BYTES
                 || self.signature.len() != Self::SIGNATURE_BYTES
             {
@@ -818,9 +820,9 @@ pub mod transaction_auth {
             Ok(bytes)
         }
 
-        /// Parse only the exact v1 canonical length; trailing bytes are forbidden.
+        /// Parse only the exact v2 canonical length; trailing bytes are forbidden.
         pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-            const HEADER: usize = 4 + 1 + 32 + 32 + 4 + 32 + 2 + 2;
+            const HEADER: usize = 4 + 1 + 32 + 32 + 4 + HASH_BYTES + 2 + 2;
             if bytes.len() != HEADER + Self::PUBLIC_KEY_BYTES + Self::SIGNATURE_BYTES
                 || bytes.len() > Self::MAX_BYTES
                 || &bytes[..4] != Self::MAGIC
@@ -832,18 +834,24 @@ pub mod transaction_auth {
             let previous_transaction = bytes[37..69].try_into().map_err(|_| Error::Encoding)?;
             let previous_index =
                 u32::from_le_bytes(bytes[69..73].try_into().map_err(|_| Error::Encoding)?);
-            let effects_digest = bytes[73..105].try_into().map_err(|_| Error::Encoding)?;
-            let public_key_len =
-                u16::from_le_bytes(bytes[105..107].try_into().map_err(|_| Error::Encoding)?)
-                    as usize;
-            let signature_len =
-                u16::from_le_bytes(bytes[107..109].try_into().map_err(|_| Error::Encoding)?)
-                    as usize;
+            let effects_digest = bytes[73..73 + HASH_BYTES]
+                .try_into()
+                .map_err(|_| Error::Encoding)?;
+            let public_key_len = u16::from_le_bytes(
+                bytes[73 + HASH_BYTES..75 + HASH_BYTES]
+                    .try_into()
+                    .map_err(|_| Error::Encoding)?,
+            ) as usize;
+            let signature_len = u16::from_le_bytes(
+                bytes[75 + HASH_BYTES..77 + HASH_BYTES]
+                    .try_into()
+                    .map_err(|_| Error::Encoding)?,
+            ) as usize;
             if public_key_len != Self::PUBLIC_KEY_BYTES
                 || signature_len != Self::SIGNATURE_BYTES
                 || profile == [0; 32]
                 || previous_transaction == [0; 32]
-                || effects_digest == [0; 32]
+                || effects_digest == [0; HASH_BYTES]
             {
                 return Err(Error::Encoding);
             }
@@ -862,9 +870,9 @@ pub mod transaction_auth {
             profile: [u8; 32],
             previous_transaction: [u8; 32],
             previous_index: u32,
-            effects_digest: [u8; 32],
+            effects_digest: [u8; HASH_BYTES],
         ) -> Vec<u8> {
-            let mut preimage = Vec::with_capacity(Self::DOMAIN.len() + 32 + 32 + 4 + 32);
+            let mut preimage = Vec::with_capacity(Self::DOMAIN.len() + 32 + 32 + 4 + HASH_BYTES);
             preimage.extend_from_slice(Self::DOMAIN);
             preimage.extend_from_slice(&profile);
             preimage.extend_from_slice(&previous_transaction);
@@ -906,7 +914,7 @@ pub mod transaction_auth {
         fn make_effects(value_atoms: u64, expiry_height: u64) -> TransactionEffects {
             TransactionEffects::new(
                 vec![Output {
-                    key_commitment: [9; 32],
+                    key_commitment: [9; HASH_BYTES],
                     value_atoms,
                 }],
                 1,

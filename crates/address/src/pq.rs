@@ -1,11 +1,14 @@
 //! Versioned Bech32m addresses for the isolated post-quantum transparent prototype.
 use crate::{AddressError, Network};
 use bech32::{Bech32m, Hrp, primitives::decode::CheckedHrpstring};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 
-const VERSION: u8 = 1;
-const PAYLOAD_BYTES: usize = 1 + 16 + 32;
-const PROFILE_TAG_DOMAIN: &[u8] = b"Monario/PQ-wallet-profile-tag/v1\0";
+const VERSION: u8 = 2;
+const HASH_BYTES: usize = 48;
+const PAYLOAD_BYTES: usize = 1 + HASH_BYTES + HASH_BYTES;
+/// Maximum length of the version-2 PQ Bech32m address encoding.
+pub const MAX_PQ_ADDRESS_LEN: usize = 180;
+const PROFILE_TAG_DOMAIN: &[u8] = b"Monario/PQ-wallet-profile-tag/v2\0";
 
 fn hrp(network: Network) -> Hrp {
     let value = match network {
@@ -20,8 +23,8 @@ fn hrp(network: Network) -> Hrp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqAddress {
     network: Network,
-    profile_tag: [u8; 16],
-    key_commitment: [u8; 32],
+    profile_tag: [u8; HASH_BYTES],
+    key_commitment: [u8; HASH_BYTES],
 }
 
 impl PqAddress {
@@ -29,9 +32,9 @@ impl PqAddress {
     pub fn new(
         network: Network,
         profile: [u8; 32],
-        key_commitment: [u8; 32],
+        key_commitment: [u8; HASH_BYTES],
     ) -> Result<Self, AddressError> {
-        if profile == [0; 32] || key_commitment == [0; 32] {
+        if profile == [0; 32] || key_commitment == [0; HASH_BYTES] {
             return Err(AddressError::InvalidReceiver);
         }
         Ok(Self {
@@ -42,7 +45,7 @@ impl PqAddress {
     }
 
     /// Return the receiver's committed public-key digest.
-    pub fn key_commitment(self) -> [u8; 32] {
+    pub fn key_commitment(self) -> [u8; HASH_BYTES] {
         self.key_commitment
     }
 
@@ -55,8 +58,8 @@ impl PqAddress {
     pub fn encode(self) -> String {
         let mut payload = [0; PAYLOAD_BYTES];
         payload[0] = VERSION;
-        payload[1..17].copy_from_slice(&self.profile_tag);
-        payload[17..].copy_from_slice(&self.key_commitment);
+        payload[1..1 + HASH_BYTES].copy_from_slice(&self.profile_tag);
+        payload[1 + HASH_BYTES..].copy_from_slice(&self.key_commitment);
         bech32::encode::<Bech32m>(hrp(self.network), &payload)
             .expect("fixed bounded address payload")
     }
@@ -67,7 +70,7 @@ impl PqAddress {
         expected_network: Network,
         expected_profile: [u8; 32],
     ) -> Result<Self, AddressError> {
-        if encoded.is_empty() || encoded.len() > super::MAX_ADDRESS_LEN || !encoded.is_ascii() {
+        if encoded.is_empty() || encoded.len() > MAX_PQ_ADDRESS_LEN || !encoded.is_ascii() {
             return Err(AddressError::Encoding);
         }
         let checked =
@@ -86,30 +89,28 @@ impl PqAddress {
             *out = byte;
         }
         if payload[0] != VERSION
-            || payload[1..17] != profile_tag(expected_profile)
-            || payload[17..] == [0; 32]
+            || payload[1..1 + HASH_BYTES] != profile_tag(expected_profile)
+            || payload[1 + HASH_BYTES..] == [0; HASH_BYTES]
         {
             return Err(AddressError::InvalidReceiver);
         }
         Ok(Self {
             network: expected_network,
-            profile_tag: payload[1..17]
+            profile_tag: payload[1..1 + HASH_BYTES]
                 .try_into()
                 .map_err(|_| AddressError::Encoding)?,
-            key_commitment: payload[17..]
+            key_commitment: payload[1 + HASH_BYTES..]
                 .try_into()
                 .map_err(|_| AddressError::Encoding)?,
         })
     }
 }
 
-fn profile_tag(profile: [u8; 32]) -> [u8; 16] {
-    let mut hash = Sha256::new();
+fn profile_tag(profile: [u8; 32]) -> [u8; HASH_BYTES] {
+    let mut hash = Sha384::new();
     hash.update(PROFILE_TAG_DOMAIN);
     hash.update(profile);
-    hash.finalize()[..16]
-        .try_into()
-        .expect("fixed digest width")
+    hash.finalize().into()
 }
 
 #[cfg(test)]
@@ -118,13 +119,13 @@ mod tests {
 
     #[test]
     fn versioned_address_vector_round_trips_for_explicit_profile() {
-        let address = PqAddress::new(Network::Test, [0x51; 32], [0x61; 32]).unwrap();
+        let address = PqAddress::new(Network::Test, [0x51; 32], [0x61; HASH_BYTES]).unwrap();
         let encoded = address.encode();
         assert_eq!(
             encoded,
-            "tpq1q8cqz92vmarj6vvvn8nx32fg6lkkzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzcgwwxd8r"
+            "tpq1qt64sg4jktpgp3vjggl4wj469exw0zsmumlszj4eyd07tj9p6sh4aajgqgdw5yyl33y42eu6xakar2rpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9ss0a4kky"
         );
-        assert!(encoded.len() <= super::super::MAX_ADDRESS_LEN);
+        assert!(encoded.len() <= MAX_PQ_ADDRESS_LEN);
         assert_eq!(
             PqAddress::decode(&encoded, Network::Test, [0x51; 32]),
             Ok(address)
@@ -133,7 +134,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_network_profile_and_modified_address() {
-        let address = PqAddress::new(Network::Test, [0x51; 32], [0x61; 32]).unwrap();
+        let address = PqAddress::new(Network::Test, [0x51; 32], [0x61; HASH_BYTES]).unwrap();
         let encoded = address.encode();
         assert_eq!(
             PqAddress::decode(&encoded, Network::Main, [0x51; 32]),
@@ -158,11 +159,11 @@ mod tests {
     #[test]
     fn rejects_zero_profile_and_identity_commitment() {
         assert_eq!(
-            PqAddress::new(Network::Test, [0; 32], [0x61; 32]),
+            PqAddress::new(Network::Test, [0; 32], [0x61; HASH_BYTES]),
             Err(AddressError::InvalidReceiver)
         );
         assert_eq!(
-            PqAddress::new(Network::Test, [0x51; 32], [0; 32]),
+            PqAddress::new(Network::Test, [0x51; 32], [0; HASH_BYTES]),
             Err(AddressError::InvalidReceiver)
         );
     }

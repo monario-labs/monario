@@ -1438,7 +1438,7 @@ pub fn wallet_pq_send(
     source.validate()?;
     target.validate()?;
     if recipient.is_empty()
-        || recipient.len() > monario_address::MAX_ADDRESS_LEN
+        || recipient.len() > monario_address::pq::MAX_PQ_ADDRESS_LEN
         || recipient.trim() != recipient
     {
         return Err(BackendError::Invalid(

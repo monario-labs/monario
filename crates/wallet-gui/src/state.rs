@@ -65,7 +65,7 @@ pub(crate) fn source_uses_pq_testnet(source: &ChainSource) -> Result<bool, Strin
     match manifest.get("consensus") {
         None => Ok(false),
         Some(value) if value.as_str() == Some("v6") => Ok(false),
-        Some(value) if value.as_str() == Some("pq-testnet-transparent-v1") => {
+        Some(value) if value.as_str() == Some("pq-testnet-transparent-v2") => {
             #[cfg(feature = "pq-testnet")]
             {
                 let (actual_profile, parsed) = monario_node::cli::manifest::profile(&bytes)
@@ -74,7 +74,7 @@ pub(crate) fn source_uses_pq_testnet(source: &ChainSource) -> Result<bool, Strin
                     .ok_or("the selected chain profile is invalid")?;
                 if actual_profile != expected_profile
                     || parsed.consensus
-                        != monario_node::cli::manifest::Consensus::PqTestnetTransparentV1
+                        != monario_node::cli::manifest::Consensus::PqTestnetTransparentV2
                 {
                     return Err(
                         "the PQ testnet manifest does not match the selected profile".into(),
@@ -1298,12 +1298,12 @@ mod manifest_tests {
         let dir = root("pq-consensus-routing");
         let mut manifest: serde_json::Value =
             serde_json::from_str(TESTNET_MANIFEST).expect("bundled manifest is valid");
-        manifest["consensus"] = serde_json::json!("pq-testnet-transparent-v1");
+        manifest["consensus"] = serde_json::json!("pq-testnet-transparent-v2");
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let (profile, parsed) = monario_node::cli::manifest::profile(&bytes).unwrap();
         assert_eq!(
             parsed.consensus,
-            monario_node::cli::manifest::Consensus::PqTestnetTransparentV1
+            monario_node::cli::manifest::Consensus::PqTestnetTransparentV2
         );
         std::fs::write(dir.join("chain.json"), bytes).unwrap();
         let profile_hex = profile

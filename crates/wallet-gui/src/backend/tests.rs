@@ -285,7 +285,7 @@ fn pq_send_uses_validated_testnet_selection_and_pinned_inbox() {
     };
     let node_key = target.node_public_key.clone();
     let pq_recipient =
-        monario_address::pq::PqAddress::new(monario_address::Network::Test, [0x33; 32], [0x55; 32])
+        monario_address::pq::PqAddress::new(monario_address::Network::Test, [0x33; 32], [0x55; 48])
             .unwrap()
             .encode();
     let spec = wallet_pq_send(
@@ -387,7 +387,7 @@ fn pq_balance_does_not_request_unsupported_legacy_input_inventory() {
     let manifest = serde_json::json!({
         "version": 1,
         "chain_file": "chain.dat",
-        "consensus": "pq-testnet-transparent-v1",
+        "consensus": "pq-testnet-transparent-v2",
         "chain_id": "4d2b45ffd0dc9350bad7773f3d9e3f85f81e986eac95d885d20b275b8c615109",
         "root_id": "0995e5a8bfbc74c98b944d4ccd019b36b44148b363c561696d805b3c5b69dee2",
         "root_commitment": "f8bf8414271d6350d4b80b89122d8446e0b0e5ee87b26f0e5ce8a9e7a034a15f",

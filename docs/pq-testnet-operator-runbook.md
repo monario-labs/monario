@@ -2,7 +2,7 @@
 
 This runbook covers two separate, opt-in testnet prototypes: a PQ-only peer
 transport selected with `--pq-config`, and the experimental
-`pq-testnet-transparent-v1` consensus selected by a chain manifest. The latter
+`pq-testnet-transparent-v2` consensus selected by a chain manifest. The latter
 uses post-quantum authorization for transparent transactions and PQ coinbase
 encoding. The PQ-enabled wallet CLI can scan transparent balances for this
 profile using an encrypted incremental scan cache. Its experimental `pq-send`
@@ -22,15 +22,15 @@ cargo build --locked --release -p monario-node -p monario-wallet-cli -p monario-
 ```
 
 The repository publishes the first shared, zero-allocation PQ testnet root and
-manifest at `launch/testnet/pq-v1/`. Validate those exact files before
+manifest at `launch/testnet/pq-v2/`. Validate those exact files before
 initializing a node:
 
 ```text
-monario-launch root-check launch/testnet/pq-v1/root.json launch/testnet/pq-v1/manifest.json
-monario-launch check launch/testnet/pq-v1/manifest.json --strict
+monario-launch root-check launch/testnet/pq-v2/root.json launch/testnet/pq-v2/manifest.json
+monario-launch check launch/testnet/pq-v2/manifest.json --strict
 ```
 
-The committed manifest uses `pq-testnet-v1.sqlite`; it does not overwrite the
+The committed manifest uses `pq-testnet-v2.sqlite`; it does not overwrite the
 existing V6 testnet database, migrate balances, or switch the active testnet.
 It starts at height zero with no premine. The profile remains experimental,
 transparent-only, and RandomX-mined. Keep it separate from real funds.
@@ -39,14 +39,14 @@ For a future independent testnet root, generate a blank template and conduct a
 public ceremony before using it:
 
 ```text
-monario-launch pq-testnet-template > pq-testnet-v1.json
+monario-launch pq-testnet-template > pq-testnet-v2.json
 monario-launch root-preimage > pq-root.json
-monario-launch root-check pq-root.json pq-testnet-v1.json
-monario-launch check pq-testnet-v1.json --strict
+monario-launch root-check pq-root.json pq-testnet-v2.json
+monario-launch check pq-testnet-v2.json --strict
 ```
 
 Operators must exchange and pin PQ peer identities before enabling network
-transport. See `launch/testnet/pq-v1/README.md` for the root derivation and
+transport. See `launch/testnet/pq-v2/README.md` for the root derivation and
 profile limitations.
 
 The CI artifact includes `monario-node`, `monario-launch`, the `monario-wallet`
@@ -102,7 +102,7 @@ wrong profile pins, oversized files, and zero pins.
 ## Start
 
 Build with `--features pq-testnet`, initialize the chain from a manifest that
-explicitly selects `pq-testnet-transparent-v1`, then use the normal `run` or
+explicitly selects `pq-testnet-transparent-v2`, then use the normal `run` or
 `mine` command. `run` requires `--pq-config pq-peers.json`; networked mining
 uses it with `--enable-network`. Local-only solo mining does not open a peer
 transport. The PQ transport is strict and does not fall back to Noise. Both the

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "consensus": "pq-testnet-transparent-v2",
+  "chain_file": "pq-testnet-v2.sqlite",
+  "chain_id": "602865fb353f94293597b4261f4c7c244b30ce3bce26c778eea5585f5b856f54",
+  "root_id": "9cb6475ea6da4e69ee8482c4f2111e2850be968dae2a97e7ec62d17a4d9db422",
+  "root_timestamp": 1797021156,
+  "root_commitment": "b4b6cb9484388b12a75351208355728311f97a88aa307dc68db01070ef977398",
+  "initial_bits": 553713663,
+  "pow_limit_bits": 553713663,
+  "half_life_seconds": 21600,
+  "seed_interval": 2048,
+  "seed_lag": 64,
+  "max_future_seconds": 600,
+  "retained_blocks": 10000,
+  "transaction_bytes": 2000000,
+  "transactions": 10000,
+  "inputs_per_transaction": 10000,
+  "outputs_per_transaction": 10000,
+  "script_bytes": 10000
+}

@@ -530,7 +530,7 @@ impl Command {
                 return Err(Error::Arguments);
             }
             let address = options.remove("--miner-address").map(|value| text(Some(value))).transpose()?.unwrap_or_default();
-            if address.len() > 128 {
+            if address.len() > monario_address::pq::MAX_PQ_ADDRESS_LEN {
                 return Err(Error::Arguments);
             }
             let network = match text(options.remove("--miner-network"))?.as_str() {
@@ -1338,7 +1338,7 @@ pub fn execute(
     stop: &Arc<AtomicBool>,
 ) -> Result<(), Error> {
     let consensus = selected_consensus(&command)?;
-    if consensus == manifest::Consensus::PqTestnetTransparentV1
+    if consensus == manifest::Consensus::PqTestnetTransparentV2
         && matches!(command.action, Action::Run | Action::Mine)
     {
         return execute_pq_runtime(command, input, output, stop);
@@ -1705,7 +1705,7 @@ fn execute_pq_runtime(
         .map_err(|_| Error::Configuration)?;
     let file = command.manifest.as_deref().ok_or(Error::Configuration)?;
     let manifest = manifest::parse(&bounded(&root, file, 16_384)?, command.profile)?;
-    if manifest.consensus != manifest::Consensus::PqTestnetTransparentV1
+    if manifest.consensus != manifest::Consensus::PqTestnetTransparentV2
         || command.action == Action::Mine
             && command
                 .mining
@@ -1984,7 +1984,7 @@ fn execute_pq_runtime(
             timestamp_seconds: 60,
             mode: mining.mode,
         };
-        let mut operator = Operator::new_with_coinbase(config, 53, move |plan| {
+        let mut operator = Operator::new_with_coinbase(config, 69, move |plan| {
             monario_pq_consensus::transaction_auth::encode_coinbase(
                 plan.height,
                 plan.miner_maximum.atoms(),
@@ -2213,7 +2213,7 @@ fn execute_with_pool(
             )
             .replace(
                 "Run also requires: --enable-network;",
-                "Run also requires: --enable-network; optional --pq-config NAME.json selects the strict PQ-only testnet transport (build with --features pq-testnet). PQ config is versioned and bound to the consensus profile; obtain the peer_id and certificate_fingerprint from identity-info on each node and exchange them out of band. No Noise fallback occurs. The separate pq-testnet-transparent-v1 manifest consensus is experimental; shielded transactions, the wallet scanner and proof of work are not post-quantum.",
+                "Run also requires: --enable-network; optional --pq-config NAME.json selects the strict PQ-only testnet transport (build with --features pq-testnet). PQ config is versioned and bound to the consensus profile; obtain the peer_id and certificate_fingerprint from identity-info on each node and exchange them out of band. No Noise fallback occurs. The separate pq-testnet-transparent-v2 manifest consensus is experimental; chain identifiers and proof of work remain 32-byte/classical and shielded transactions are not post-quantum.",
             )
             .replace(
                 "Existing identity: --public-key HEX --revision N",

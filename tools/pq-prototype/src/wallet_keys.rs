@@ -103,7 +103,7 @@ mod tests {
         let first = derive_key(&seed, Network::Test, profile, 3, 7).unwrap();
         assert_eq!(
             first.address().encode(),
-            "tpq1q8cqz92vmarj6vvvn8nx32fg6lkugfspeh5cxqu7y6w6tp64etxvalqs9w73wtxjef27yx3uqnqp6nqyj4c99"
+            "tpq1qt64sg4jktpgp3vjggl4wj469exw0zsmumlszj4eyd07tj9p6sh4aajgqgdw5yyl33y42eu6xakar2zll4lgsep8g8csgx3qyqwff620q6dm52uuv39pel7nfj2y9ged8tj89n0devqsnz8dfyz793r2g49sqrgxkw"
         );
         let repeated = derive_key(&seed, Network::Test, profile, 3, 7).unwrap();
         assert_eq!(first.address(), repeated.address());
@@ -132,7 +132,7 @@ mod tests {
             .unwrap()
             .address();
         let encoded = address.encode();
-        assert!(encoded.len() <= monario_address::MAX_ADDRESS_LEN);
+        assert!(encoded.len() <= monario_address::pq::MAX_PQ_ADDRESS_LEN);
         assert_eq!(
             PqAddress::decode(&encoded, Network::Test, [0x63; 32]),
             Ok(address)
