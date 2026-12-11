@@ -7,6 +7,20 @@ use monario_chain::transactions::{
     TransactionContext, TransactionError, TransactionVerifier, VerifiedTransaction,
 };
 
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn pq_testnet_profile_rejects_legacy_transparent_and_shielded_transactions() {
+    let verifier =
+        monario_pq_consensus::transaction_auth::TestnetVerifier::new([0x5a; 32]).unwrap();
+    for legacy in [
+        include_bytes!("../../../v6/tests/fixtures/signed-v6.bin").as_slice(),
+        include_bytes!("../../../v6/tests/fixtures/private-v6.bin").as_slice(),
+    ] {
+        assert!(verifier.transaction_length(legacy).is_err());
+        assert!(verifier.transaction_references(legacy).is_err());
+    }
+}
+
 struct ForwardingVerifier;
 
 impl TransactionVerifier for ForwardingVerifier {
