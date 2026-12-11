@@ -15,6 +15,16 @@ const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
 const SPEND_KEY_DOMAIN: [u8; 4] = *b"MNK1";
 const NOTE_BYTES: usize = 40;
 const OUTGOING_NOTE_BYTES: usize = NOTE_BYTES + 32;
+const ENCRYPTED_OUTPUT_VERSION: u8 = 1;
+const MLKEM768_ENCAPSULATION_BYTES: usize = 1088;
+const RECIPIENT_CIPHERTEXT_BYTES: usize = NOTE_BYTES + 16;
+const OUTGOING_CIPHERTEXT_BYTES: usize = OUTGOING_NOTE_BYTES + 16;
+const ENCRYPTED_OUTPUT_BYTES: usize = 1
+    + 32
+    + MLKEM768_ENCAPSULATION_BYTES
+    + RECIPIENT_CIPHERTEXT_BYTES
+    + MLKEM768_ENCAPSULATION_BYTES
+    + OUTGOING_CIPHERTEXT_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteOpening {
@@ -115,6 +125,60 @@ pub struct EncryptedOutput {
     pub commitment: [u8; 32],
     pub recipient_ciphertext: EncryptedNote,
     pub outgoing_ciphertext: OutgoingNoteCiphertext,
+}
+
+impl EncryptedOutput {
+    /// Encode one fixed-width, versioned experimental encrypted output.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut encoded = Vec::with_capacity(ENCRYPTED_OUTPUT_BYTES);
+        encoded.push(ENCRYPTED_OUTPUT_VERSION);
+        encoded.extend_from_slice(&self.commitment);
+        encoded.extend_from_slice(&self.recipient_ciphertext.encapsulated_key);
+        encoded.extend_from_slice(&self.recipient_ciphertext.ciphertext);
+        encoded.extend_from_slice(&self.outgoing_ciphertext.encapsulated_key);
+        encoded.extend_from_slice(&self.outgoing_ciphertext.ciphertext);
+        encoded
+    }
+
+    /// Decode an exact-width output, rejecting unsupported versions and malformed framing.
+    pub fn decode(encoded: &[u8]) -> Result<Self, NoteDecryptError> {
+        if encoded.len() != ENCRYPTED_OUTPUT_BYTES || encoded[0] != ENCRYPTED_OUTPUT_VERSION {
+            return Err(NoteDecryptError::InvalidEncoding);
+        }
+        let mut offset = 1;
+        let commitment = encoded[offset..offset + 32]
+            .try_into()
+            .map_err(|_| NoteDecryptError::InvalidEncoding)?;
+        offset += 32;
+        let recipient_encapsulation = &encoded[offset..offset + MLKEM768_ENCAPSULATION_BYTES];
+        <<MlKem768 as KemTrait>::EncappedKey as Deserializable>::from_bytes(
+            recipient_encapsulation,
+        )
+        .map_err(|_| NoteDecryptError::InvalidEncoding)?;
+        offset += MLKEM768_ENCAPSULATION_BYTES;
+        let recipient_ciphertext = encoded[offset..offset + RECIPIENT_CIPHERTEXT_BYTES].to_vec();
+        offset += RECIPIENT_CIPHERTEXT_BYTES;
+        let outgoing_encapsulation = &encoded[offset..offset + MLKEM768_ENCAPSULATION_BYTES];
+        <<MlKem768 as KemTrait>::EncappedKey as Deserializable>::from_bytes(outgoing_encapsulation)
+            .map_err(|_| NoteDecryptError::InvalidEncoding)?;
+        offset += MLKEM768_ENCAPSULATION_BYTES;
+        let outgoing_ciphertext = encoded[offset..offset + OUTGOING_CIPHERTEXT_BYTES].to_vec();
+        let decoded = Self {
+            commitment,
+            recipient_ciphertext: EncryptedNote {
+                encapsulated_key: recipient_encapsulation.to_vec(),
+                ciphertext: recipient_ciphertext,
+            },
+            outgoing_ciphertext: OutgoingNoteCiphertext {
+                encapsulated_key: outgoing_encapsulation.to_vec(),
+                ciphertext: outgoing_ciphertext,
+            },
+        };
+        if decoded.encode() != encoded {
+            return Err(NoteDecryptError::InvalidEncoding);
+        }
+        Ok(decoded)
+    }
 }
 
 pub fn note_commitment(
@@ -332,6 +396,72 @@ fn associated_data(profile_id: &[u8; 32], output_index: u32, commitment: &[u8; 3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_output_encoding_is_versioned_fixed_width_and_round_trips() {
+        let receiver = ReceiverKey::generate().unwrap();
+        let outgoing = OutgoingViewKey::generate();
+        let profile = [0x29; 32];
+        let note = NoteOpening {
+            amount: 73,
+            rho: [0x61; 32],
+        };
+        let spend_key_commitment = receiver.spend_key_commitment();
+        let output = encrypt_output(
+            &receiver.public_bytes(),
+            &outgoing.public_bytes(),
+            &profile,
+            2,
+            &spend_key_commitment,
+            &note,
+        )
+        .unwrap();
+        let encoded = output.encode();
+        assert_eq!(encoded.len(), ENCRYPTED_OUTPUT_BYTES);
+        assert_eq!(encoded[0], ENCRYPTED_OUTPUT_VERSION);
+
+        let decoded = EncryptedOutput::decode(&encoded).unwrap();
+        assert_eq!(decoded.encode(), encoded);
+        assert_eq!(decoded.commitment, output.commitment);
+        assert_eq!(
+            decrypt_note(
+                &receiver,
+                &profile,
+                2,
+                &spend_key_commitment,
+                &decoded.commitment,
+                &decoded.recipient_ciphertext,
+            )
+            .unwrap(),
+            note
+        );
+        assert_eq!(
+            decrypt_outgoing_note(
+                &outgoing,
+                &profile,
+                2,
+                &decoded.commitment,
+                &decoded.outgoing_ciphertext,
+            )
+            .unwrap(),
+            (note, spend_key_commitment)
+        );
+
+        assert!(matches!(
+            EncryptedOutput::decode(&encoded[..encoded.len() - 1]),
+            Err(NoteDecryptError::InvalidEncoding)
+        ));
+        assert!(matches!(
+            EncryptedOutput::decode(&[encoded.as_slice(), &[0]].concat()),
+            Err(NoteDecryptError::InvalidEncoding)
+        ));
+        let mut unsupported_version = encoded;
+        unsupported_version[0] ^= 1;
+        assert!(matches!(
+            EncryptedOutput::decode(&unsupported_version),
+            Err(NoteDecryptError::InvalidEncoding)
+        ));
+    }
 
     #[test]
     fn encrypted_note_round_trip_and_context_binding() {

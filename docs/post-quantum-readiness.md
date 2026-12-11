@@ -335,14 +335,21 @@ scanning, consensus nullifier state, or the production Orchard/Ironwood tree
 and note format. It does not change testnet consensus and must not be used for
 funds.
 
-The next circuit experiment adds a public, domain-separated digest of the
-canonical two-output bundle: note commitments plus length-prefixed recipient
-and outgoing-view ML-KEM encapsulations and ciphertexts. The proof now binds to
-these exact bytes; a test mutates a recipient ciphertext, recomputes the digest,
-and confirms the original proof is rejected. This closes post-proof byte
+Each encrypted output now has a strict version-1, 2,353-byte encoding with a
+32-byte note commitment, two 1,088-byte ML-KEM-768 encapsulations, a 56-byte
+recipient ciphertext, and an 88-byte outgoing-view ciphertext. Its decoder
+rejects wrong versions, truncation, trailing data, and invalid fixed-width
+framing. The circuit experiment adds a public, domain-separated digest of the
+canonical two-output bundle. The proof now binds to these exact bytes; a test
+mutates a recipient ciphertext, recomputes the digest, and confirms the original
+proof is rejected. This closes post-proof byte
 substitution only. It does not prove that a sender-created ciphertext decrypts
 to the note opening used by the proof; HPKE encryption correctness remains
 outside the circuit and receiver-side commitment validation remains necessary.
+The verifier simulation now decodes output records and sources output
+commitments from those records. A separate mutation changes a decoded
+commitment and its public input and bundle digest together; the existing proof
+is rejected. CI runs both output-mutation cases.
 The updated local run measured setup 1.05 s, proving 1.33 s, verification
 1.94 s, a 385,776-byte proof, 49 public words, and 26,606 AND constraints.
 CI now runs this ciphertext-mutation rejection case. No node, wallet scanner,

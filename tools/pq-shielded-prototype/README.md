@@ -58,6 +58,7 @@ cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.tom
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-public-nullifier
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-public-profile
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-output-ciphertext
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-output-commitment
 ```
 
 The public-claim mutation cases generate a valid proof, change one public
@@ -67,13 +68,20 @@ and nullifiers, and is authenticated as note-encryption context. This exercises
 statement binding in the pinned library for this circuit; it is not a
 substitute for upstream review, cryptanalysis, or a consensus audit.
 
-The public statement also includes a domain-separated digest of both canonical
-encrypted outputs: commitments, recipient encapsulations/ciphertexts, and
-outgoing-view encapsulations/ciphertexts. The `--mutate-output-ciphertext` case
+Each encrypted output now has a strict version-1 fixed-width encoding (2,353
+bytes): a 32-byte commitment, two 1,088-byte ML-KEM-768 encapsulations, a
+56-byte recipient ciphertext, and an 88-byte outgoing-view ciphertext. Decode
+rejects unknown versions, truncation, trailing bytes, and invalid fixed-width
+framing. The proof's public statement includes a
+domain-separated digest of the canonical bytes for both outputs. The
+`--mutate-output-ciphertext` case
 changes one ciphertext, recomputes the public digest as a transaction verifier
 would, and requires the existing proof to fail verification. This prevents
 post-proof output substitution; it does **not** prove that HPKE ciphertexts
 decrypt to the note openings in the proof. A receiver still checks that locally.
+The verifier simulation also decodes the output records and sources the public
+commitments from those records. `--mutate-output-commitment` changes a decoded
+commitment and its public input/digest together; the proof must still reject it.
 
 The relation remains a prototype, not a valid transaction or selected
 cryptographic design. It does not establish global nullifier uniqueness in

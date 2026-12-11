@@ -60,30 +60,20 @@ fn hash(domain: [u8; 4], parts: &[&[u8]]) -> [u8; 32] {
 
 fn encrypted_bundle_digest(
     outputs: &[note_encryption::EncryptedOutput; 2],
-    mutate_first_recipient_ciphertext: bool,
+    mutate_first_output_at: Option<usize>,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"Monario/testnet/pq-encrypted-output-bundle/v1\0");
     for (index, output) in outputs.iter().enumerate() {
         hasher.update((index as u32).to_be_bytes());
-        hasher.update(output.commitment);
-        for (field_index, field) in [
-            &output.recipient_ciphertext.encapsulated_key,
-            &output.recipient_ciphertext.ciphertext,
-            &output.outgoing_ciphertext.encapsulated_key,
-            &output.outgoing_ciphertext.ciphertext,
-        ]
-        .into_iter()
-        .enumerate()
+        let mut encoded = output.encode();
+        if index == 0
+            && let Some(offset) = mutate_first_output_at
         {
-            hasher.update((field.len() as u32).to_be_bytes());
-            if mutate_first_recipient_ciphertext && index == 0 && field_index == 1 {
-                hasher.update([field[0] ^ 1]);
-                hasher.update(&field[1..]);
-            } else {
-                hasher.update(field);
-            }
+            encoded[offset] ^= 1;
         }
+        hasher.update((encoded.len() as u32).to_be_bytes());
+        hasher.update(encoded);
     }
     hasher.finalize().into()
 }
@@ -260,6 +250,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mutate_public_nullifier = args.iter().any(|arg| arg == "--mutate-public-nullifier");
     let mutate_public_profile = args.iter().any(|arg| arg == "--mutate-public-profile");
     let mutate_output_ciphertext = args.iter().any(|arg| arg == "--mutate-output-ciphertext");
+    let mutate_output_commitment = args.iter().any(|arg| arg == "--mutate-output-commitment");
     let profile_id = [0x54; 32];
     let receivers = [
         note_encryption::ReceiverKey::generate()?,
@@ -294,7 +285,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             rho: path.output_rhos[1],
         },
     ];
-    let encrypted_outputs = [
+    let generated_outputs = [
         note_encryption::encrypt_output(
             &receivers[0].public_bytes(),
             &outgoing_view_key.public_bytes(),
@@ -312,7 +303,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             &output_notes[1],
         )?,
     ];
-    let bundle_digest_value = encrypted_bundle_digest(&encrypted_outputs, false);
+    let encrypted_outputs = [
+        note_encryption::EncryptedOutput::decode(&generated_outputs[0].encode())?,
+        note_encryption::EncryptedOutput::decode(&generated_outputs[1].encode())?,
+    ];
+    let bundle_digest_value = encrypted_bundle_digest(&encrypted_outputs, None);
     let builder = CircuitBuilder::new();
     let profile = public_digest(&builder);
     let input = add_note(&builder, profile, true, false);
@@ -410,8 +405,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     if mutate_public_profile {
         public[0].0 ^= 1;
     }
-    if mutate_output_ciphertext {
-        let mutated_digest = encrypted_bundle_digest(&encrypted_outputs, true);
+    if mutate_output_ciphertext || mutate_output_commitment {
+        for (index, output) in encrypted_outputs.iter().enumerate() {
+            let mut encoded = output.encode();
+            if mutate_output_commitment && index == 0 {
+                encoded[1] ^= 1;
+            }
+            let transaction_output = note_encryption::EncryptedOutput::decode(&encoded)?;
+            let commitment_start = 8 + index * 8;
+            for (word, value) in public[commitment_start..commitment_start + 8]
+                .iter_mut()
+                .zip(bytes_to_words(&transaction_output.commitment))
+            {
+                word.0 = u64::from(value);
+            }
+        }
+        let mutation_offset = if mutate_output_ciphertext {
+            Some(1 + 32 + 1088)
+        } else if mutate_output_commitment {
+            Some(1)
+        } else {
+            None
+        };
+        let mutated_digest = encrypted_bundle_digest(&encrypted_outputs, mutation_offset);
         for (word, value) in public[41..49]
             .iter_mut()
             .zip(bytes_to_words(&mutated_digest))
@@ -420,7 +436,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let verification = verifier.verify(&public, &mut verifier_transcript);
-    if mutate_public_nullifier || mutate_public_profile || mutate_output_ciphertext {
+    if mutate_public_nullifier
+        || mutate_public_profile
+        || mutate_output_ciphertext
+        || mutate_output_commitment
+    {
         assert!(
             verification.is_err(),
             "verifier accepted a mutated public input"
@@ -441,9 +461,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .expect("valid experimental receiver keys")
     });
-    for recipient in &recipients {
+    for (index, recipient) in recipients.iter().enumerate() {
         assert_eq!(recipient.network(), pq_address::Network::Test);
         assert_eq!(recipient.profile(), profile_id);
+        assert_eq!(
+            recipient.public_key(),
+            receivers[index].public_bytes().as_slice()
+        );
+        assert_eq!(
+            recipient.spend_key_commitment(),
+            path.output_spend_key_commitments[index]
+        );
         let recipient_text = recipient.encode();
         assert_eq!(recipient_text.len(), 1681);
         pq_address::PqShieldedAddress::decode(
