@@ -33,17 +33,18 @@ mod checkpoints;
 #[path = "transaction_tests.rs"]
 mod construction;
 fn private_dir() -> tempfile::TempDir {
+    let temp_root = std::env::temp_dir().canonicalize().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(temp_root)
             .unwrap()
     }
     #[cfg(not(unix))]
     {
-        tempfile::tempdir().unwrap()
+        tempfile::Builder::new().tempdir_in(temp_root).unwrap()
     }
 }
 fn wallet(path: &Path) -> WalletStore {
