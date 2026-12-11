@@ -94,6 +94,11 @@ jobs:
       - name: Run PQ wallet signing interoperability tests
         run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet --features pq-testnet pq_testnet_
         shell: bash
+
+      - name: Run PQ shielded wallet receiver tests
+        run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet --features pq-shielded-testnet pq_shielded::tests --lib
+        shell: bash
+
       - name: Run PQ wallet address persistence tests
         run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet-cli --features pq-testnet pq_address_cli_
         shell: bash

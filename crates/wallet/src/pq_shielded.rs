@@ -114,7 +114,7 @@ impl PqShieldedTestnetKey {
             )
             .map_err(|_| Error::Crypto)?,
         );
-        let note = decode_note(&plaintext)?;
+        let note = decode_note(&plaintext, self.profile)?;
         if note.commitment() != *commitment {
             return Err(Error::Crypto);
         }
@@ -124,6 +124,7 @@ impl PqShieldedTestnetKey {
 
 /// A decrypted experimental note opening with zeroizing secret fields.
 pub struct PqShieldedNote {
+    profile: [u8; 32],
     amount: u64,
     spend_secret: Zeroizing<[u8; 32]>,
     rho: Zeroizing<[u8; 32]>,
@@ -147,7 +148,7 @@ impl PqShieldedNote {
 
     /// Recompute the commitment checked during decryption.
     pub fn commitment(&self) -> [u8; 32] {
-        note_commitment(self.amount, &self.spend_secret, &self.rho)
+        note_commitment(&self.profile, self.amount, &self.spend_secret, &self.rho)
     }
 }
 
@@ -159,19 +160,25 @@ fn note_aad(profile: &[u8; 32], output_index: u32, commitment: &[u8; 32]) -> [u8
     aad
 }
 
-fn note_commitment(amount: u64, spend_secret: &[u8; 32], rho: &[u8; 32]) -> [u8; 32] {
+fn note_commitment(
+    profile: &[u8; 32],
+    amount: u64,
+    spend_secret: &[u8; 32],
+    rho: &[u8; 32],
+) -> [u8; 32] {
     let mut key_hash = Sha256::new();
     key_hash.update(KEY_HASH_DOMAIN);
     key_hash.update(spend_secret);
     let mut commitment = Sha256::new();
     commitment.update(NOTE_DOMAIN);
+    commitment.update(profile);
     commitment.update(amount.to_be_bytes());
     commitment.update(key_hash.finalize());
     commitment.update(rho);
     commitment.finalize().into()
 }
 
-fn decode_note(bytes: &[u8]) -> Result<PqShieldedNote, Error> {
+fn decode_note(bytes: &[u8], profile: [u8; 32]) -> Result<PqShieldedNote, Error> {
     if bytes.len() != NOTE_BYTES {
         return Err(Error::Crypto);
     }
@@ -179,6 +186,7 @@ fn decode_note(bytes: &[u8]) -> Result<PqShieldedNote, Error> {
     let spend_secret = Zeroizing::new(bytes[8..40].try_into().map_err(|_| Error::Crypto)?);
     let rho = Zeroizing::new(bytes[40..72].try_into().map_err(|_| Error::Crypto)?);
     Ok(PqShieldedNote {
+        profile,
         amount,
         spend_secret,
         rho,
@@ -262,7 +270,11 @@ mod tests {
         let amount = 42;
         let spend_secret = [0x43; 32];
         let rho = [0x65; 32];
-        let commitment = note_commitment(amount, &spend_secret, &rho);
+        let commitment = note_commitment(&profile, amount, &spend_secret, &rho);
+        assert_ne!(
+            commitment,
+            note_commitment(&[0x52; 32], amount, &spend_secret, &rho)
+        );
         let mut plaintext = Zeroizing::new([0; NOTE_BYTES]);
         plaintext[..8].copy_from_slice(&amount.to_be_bytes());
         plaintext[8..40].copy_from_slice(&spend_secret);
