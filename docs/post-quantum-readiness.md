@@ -335,6 +335,19 @@ scanning, consensus nullifier state, or the production Orchard/Ironwood tree
 and note format. It does not change testnet consensus and must not be used for
 funds.
 
+The next circuit experiment adds a public, domain-separated digest of the
+canonical two-output bundle: note commitments plus length-prefixed recipient
+and outgoing-view ML-KEM encapsulations and ciphertexts. The proof now binds to
+these exact bytes; a test mutates a recipient ciphertext, recomputes the digest,
+and confirms the original proof is rejected. This closes post-proof byte
+substitution only. It does not prove that a sender-created ciphertext decrypts
+to the note opening used by the proof; HPKE encryption correctness remains
+outside the circuit and receiver-side commitment validation remains necessary.
+The updated local run measured setup 1.05 s, proving 1.33 s, verification
+1.94 s, a 385,776-byte proof, 49 public words, and 26,606 AND constraints.
+CI now runs this ciphertext-mutation rejection case. No node, wallet scanner,
+transaction format, or consensus code consumes this statement.
+
 The isolated `pq_address.rs` prototype carries the full 1,184-byte ML-KEM-768
 public key, 32-byte spend-key commitment, and 32-byte profile in a versioned
 Base64URL address with a domain-separated 8-byte checksum. Its current

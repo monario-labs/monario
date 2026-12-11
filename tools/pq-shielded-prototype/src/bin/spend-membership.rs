@@ -58,6 +58,36 @@ fn hash(domain: [u8; 4], parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn encrypted_bundle_digest(
+    outputs: &[note_encryption::EncryptedOutput; 2],
+    mutate_first_recipient_ciphertext: bool,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"Monario/testnet/pq-encrypted-output-bundle/v1\0");
+    for (index, output) in outputs.iter().enumerate() {
+        hasher.update((index as u32).to_be_bytes());
+        hasher.update(output.commitment);
+        for (field_index, field) in [
+            &output.recipient_ciphertext.encapsulated_key,
+            &output.recipient_ciphertext.ciphertext,
+            &output.outgoing_ciphertext.encapsulated_key,
+            &output.outgoing_ciphertext.ciphertext,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hasher.update((field.len() as u32).to_be_bytes());
+            if mutate_first_recipient_ciphertext && index == 0 && field_index == 1 {
+                hasher.update([field[0] ^ 1]);
+                hasher.update(&field[1..]);
+            } else {
+                hasher.update(field);
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
 fn hash_wires(
     builder: &CircuitBuilder,
     domain: [u8; 4],
@@ -229,7 +259,60 @@ fn main() -> Result<(), Box<dyn Error>> {
     let invalid_balance = args.iter().any(|arg| arg == "--invalid-balance");
     let mutate_public_nullifier = args.iter().any(|arg| arg == "--mutate-public-nullifier");
     let mutate_public_profile = args.iter().any(|arg| arg == "--mutate-public-profile");
+    let mutate_output_ciphertext = args.iter().any(|arg| arg == "--mutate-output-ciphertext");
     let profile_id = [0x54; 32];
+    let receivers = [
+        note_encryption::ReceiverKey::generate()?,
+        note_encryption::ReceiverKey::generate()?,
+    ];
+    let outgoing_view_key = note_encryption::OutgoingViewKey::generate();
+    let mut path = SpendWitness {
+        amount: 42,
+        secret: *receivers[0].spend_secret_for_prototype_witness(),
+        rho: [29; 32],
+        output_amounts: [20, if invalid_balance { 20 } else { 21 }],
+        output_spend_key_commitments: std::array::from_fn(|index| {
+            receivers[index].spend_key_commitment()
+        }),
+        output_rhos: [[37; 32], [47; 32]],
+        siblings: [[0; 32]; TREE_DEPTH],
+        directions: [0; TREE_DEPTH],
+    };
+    for (index, direction) in path.directions.iter_mut().enumerate() {
+        *direction = (index % 2) as u8;
+    }
+    for sibling in &mut path.siblings {
+        getrandom::fill(sibling)?;
+    }
+    let output_notes = [
+        note_encryption::NoteOpening {
+            amount: path.output_amounts[0],
+            rho: path.output_rhos[0],
+        },
+        note_encryption::NoteOpening {
+            amount: path.output_amounts[1],
+            rho: path.output_rhos[1],
+        },
+    ];
+    let encrypted_outputs = [
+        note_encryption::encrypt_output(
+            &receivers[0].public_bytes(),
+            &outgoing_view_key.public_bytes(),
+            &profile_id,
+            0,
+            &path.output_spend_key_commitments[0],
+            &output_notes[0],
+        )?,
+        note_encryption::encrypt_output(
+            &receivers[1].public_bytes(),
+            &outgoing_view_key.public_bytes(),
+            &profile_id,
+            1,
+            &path.output_spend_key_commitments[1],
+            &output_notes[1],
+        )?,
+    ];
+    let bundle_digest_value = encrypted_bundle_digest(&encrypted_outputs, false);
     let builder = CircuitBuilder::new();
     let profile = public_digest(&builder);
     let input = add_note(&builder, profile, true, false);
@@ -260,31 +343,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = public_digest(&builder);
     let (computed_root, siblings, directions) = add_membership(&builder, input.commitment);
     assert_digest(&builder, "membership_root", computed_root, root);
+    let encrypted_bundle = public_digest(&builder);
 
     let circuit = builder.build();
-    let receivers = [
-        note_encryption::ReceiverKey::generate()?,
-        note_encryption::ReceiverKey::generate()?,
-    ];
-    let outgoing_view_key = note_encryption::OutgoingViewKey::generate();
-    let mut path = SpendWitness {
-        amount: 42,
-        secret: *receivers[0].spend_secret_for_prototype_witness(),
-        rho: [29; 32],
-        output_amounts: [20, if invalid_balance { 20 } else { 21 }],
-        output_spend_key_commitments: [[0; 32]; 2],
-        output_rhos: [[37; 32], [47; 32]],
-        siblings: [[0; 32]; TREE_DEPTH],
-        directions: [0; TREE_DEPTH],
-    };
-    for (index, direction) in path.directions.iter_mut().enumerate() {
-        *direction = (index % 2) as u8;
-    }
-    path.output_spend_key_commitments =
-        std::array::from_fn(|index| receivers[index].spend_key_commitment());
-    for sibling in &mut path.siblings {
-        getrandom::fill(sibling)?;
-    }
     let nk = hash(KEY_DOMAIN, &[&path.secret]);
     let commitment_value = note_commitment(&profile_id, path.amount, &nk, &path.rho);
     let nullifier_value = hash(NULLIFIER_DOMAIN, &[&profile_id, &nk, &path.rho]);
@@ -318,6 +379,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     witness[fee] = Word(1);
+    fill_digest(encrypted_bundle, bundle_digest_value, &mut witness);
     fill_digest(nullifier, nullifier_value, &mut witness);
     fill_digest(root, root_value, &mut witness);
     fill_words(&siblings, &siblings_witness.concat(), &mut witness);
@@ -348,8 +410,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     if mutate_public_profile {
         public[0].0 ^= 1;
     }
+    if mutate_output_ciphertext {
+        let mutated_digest = encrypted_bundle_digest(&encrypted_outputs, true);
+        for (word, value) in public[41..49]
+            .iter_mut()
+            .zip(bytes_to_words(&mutated_digest))
+        {
+            word.0 = u64::from(value);
+        }
+    }
     let verification = verifier.verify(&public, &mut verifier_transcript);
-    if mutate_public_nullifier || mutate_public_profile {
+    if mutate_public_nullifier || mutate_public_profile || mutate_output_ciphertext {
         assert!(
             verification.is_err(),
             "verifier accepted a mutated public input"
@@ -383,18 +454,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .expect("valid experimental recipient address");
     }
     for index in 0..2 {
-        let output_note = note_encryption::NoteOpening {
-            amount: path.output_amounts[index],
-            rho: path.output_rhos[index],
-        };
-        let encrypted_output = note_encryption::encrypt_output(
-            recipients[index].public_key(),
-            &outgoing_view_key.public_bytes(),
-            &profile_id,
-            index as u32,
-            &recipients[index].spend_key_commitment(),
-            &output_note,
-        )?;
+        let output_note = &output_notes[index];
+        let encrypted_output = &encrypted_outputs[index];
         assert_eq!(
             encrypted_output.commitment,
             note_commitment(
@@ -414,7 +475,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &encrypted_output.recipient_ciphertext,
             )
             .expect("valid experimental output ciphertext and commitment"),
-            output_note
+            output_note.clone()
         );
         assert_eq!(
             note_encryption::decrypt_outgoing_note(
@@ -425,7 +486,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &encrypted_output.outgoing_ciphertext,
             )
             .expect("valid experimental outgoing ciphertext and commitment"),
-            (output_note, path.output_spend_key_commitments[index])
+            (
+                output_note.clone(),
+                path.output_spend_key_commitments[index]
+            )
         );
     }
 
