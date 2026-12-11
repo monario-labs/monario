@@ -718,13 +718,27 @@ The current transport-only testnet-v2 profile proposal is documented in
 
 ### 5. Hashes, wallet derivation, and proof of work
 
-Set a stated post-quantum security target for hash preimages and collisions;
-choose digest lengths and domain-separated identifiers accordingly. Recompute
-block, transaction, address, commitment-tree, nullifier, and profile encodings
-as one versioned design. Define new seed-to-key derivation for PQ keys and a
-recoverable backup format; never reinterpret existing secp256k1 scalars as PQ
-secret keys. Model quantum search against RandomX and the difficulty adjustment,
-but avoid claiming any proof-of-work algorithm is immune to quantum search.
+For a future chain-wide PQ profile, use NIST post-quantum security Category 4's
+collision-search benchmark (collision search on a 384-bit hash) as the minimum
+design target for consensus-critical hash domains. SHA-384 and SHA3-384 are
+candidate 48-byte outputs, not a selected wire format; the profile must retain
+the full output and version every encoding rather than truncating it to the
+current 32-byte `Hash`. NIST categories are resource-comparison benchmarks, not
+a claim of a fixed number of quantum queries or a guarantee against future
+cryptanalysis. The current PQ transparent testnet profile uses 32-byte hashes
+and does not meet this new target. Recompute block, transaction, address,
+commitment-tree, nullifier, and profile encodings together in a separate
+consensus version, and measure storage, bandwidth, sync, and miner costs before
+activation. Define new seed-to-key derivation for PQ keys and a recoverable
+backup format; never reinterpret existing secp256k1 scalars as PQ secret keys.
+Model quantum search against RandomX and the difficulty adjustment separately;
+this hash target does not make proof of work quantum-resistant.
+
+NIST IR 8547 defines Category 4 using collision search on a 384-bit hash
+function. The generic BHT collision algorithm motivates treating digest length
+as a separate design constraint; its query complexity alone is not a practical
+resource estimate. See [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final)
+and [NIST's PQC security categories](https://csrc.nist.gov/projects/post-quantum-cryptography/evaluation-criteria/security-%28evaluation-criteria%29).
 
 #### Current mining assessment (8 December 2026)
 
