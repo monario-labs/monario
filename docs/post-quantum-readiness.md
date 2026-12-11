@@ -568,6 +568,42 @@ the FIPS 203 page currently carries an errata notice and a KEM does not
 authenticate peers. Any transport design must address authentication and
 downgrade resistance separately.
 
+#### Research update (11 December 2026): ZKPoSP for legacy HD addresses
+
+The newly published ZKPoSP paper proposes proof-based signing for BIP32-secp256k1,
+BIP32-Ed25519, and SLIP-10/Ed25519 while preserving the existing public keys.
+It separates a reusable derivation certificate from a message-specific signing
+proof. This could be relevant to a future transparent-wallet migration because
+Monario's transparent wallet uses BIP32-secp256k1, but it does not make the
+existing ECDSA consensus rule safe: every verifier would need a new canonical
+proof format and validation rule, and the wallet's exact derivation paths,
+exported extended public keys, address commitments, and legacy-fund policy must
+be audited against the paper's conditions.
+
+The paper reports, for its Binius64 implementation, roughly 0.23 seconds to
+prove and 0.20 seconds to verify a derivation certificate (about 0.4 MB), then
+about 70 ms to prove and 80 ms to verify a signing proof (about 0.28 MB). These
+are the authors' measurements, not Monario benchmarks. More importantly, the
+paper estimates about 100 bits of classical soundness but roughly 64 bits for
+the query phase against quantum provers under its stated analysis. It also
+identifies true-simulation extractability in the quantum random-oracle model
+as an assumption not established for the concrete Binius64 instantiation, and
+states that the work is covered by pending patent applications with no license
+implied. Those are blocking production questions for a consensus-critical
+signature system.
+
+Treat ZKPoSP as a research candidate for address-preserving migration, not as a
+replacement for the current ML-DSA testnet profile or a chain activation. Do not
+adopt it until a license is resolved, the proof security target is raised and
+independently reviewed, Monario path/export compatibility is verified, and
+consensus-level malleability, replay, encoding, resource-limit, and migration
+tests are specified. Direct ML-DSA changes addresses and requires migration,
+but has a standardized signature construction and much smaller signatures;
+ZKPoSP trades that migration for significantly larger proof objects and a new
+proof-system assumption.
+
+Source: [ZKPoSP, IACR ePrint 2026/1508 (7 December 2026)](https://opencryptology.org/2026/1508/text).
+
 Accordingly, the safe implementation sequence is: first specify and prototype
 the transparent PQ output and wallet key format behind a new isolated testnet
 profile; in parallel define the private pool from a reviewed hash-based or
