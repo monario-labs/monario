@@ -119,6 +119,34 @@ pub struct PoolHistory {
     spent: Vec<[u8; 32]>,
 }
 
+/// Validate the bounded wire layout before slicing a batch from a block.
+pub fn batch_layout(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
+    let count = usize::from(*bytes.get(92).ok_or(Error::Derivation)?);
+    if !(2..=4).contains(&count) || !bytes.starts_with(b"MPB5") {
+        return Err(Error::Derivation);
+    }
+    let offset = 93 + 32 * count;
+    let size = u32::from_be_bytes(
+        bytes
+            .get(offset..offset + 4)
+            .ok_or(Error::Derivation)?
+            .try_into()
+            .map_err(|_| Error::Derivation)?,
+    ) as usize;
+    if !(1..=850000).contains(&size) {
+        return Err(Error::Derivation);
+    }
+    let paths = offset + 4 + size;
+    let end = paths + count * 8192;
+    if bytes.len() < end
+        || (1..count)
+            .any(|i| bytes[93 + (i - 1) * 32..93 + i * 32] >= bytes[93 + i * 32..125 + i * 32])
+    {
+        return Err(Error::Derivation);
+    }
+    Ok((offset, paths, end))
+}
+
 impl PoolHistory {
     /// Apply only a transaction from the authenticated v5 chain.
     pub fn apply_verified(&mut self, tx: &[u8]) -> Result<(), Error> {
@@ -131,7 +159,19 @@ impl PoolHistory {
             ) as usize)
         };
         let deposit = tx.starts_with(b"MPD4");
-        if tx.len() > 400_000 {
+        if tx.starts_with(b"MPB5") {
+            let (offset, _, end) = batch_layout(tx)?;
+            if tx.len() != end || tx[4..36] != self.tip {
+                return Err(Error::Derivation);
+            }
+            for chunk in tx[93..offset].chunks_exact(32) {
+                self.spent
+                    .push(chunk.try_into().map_err(|_| Error::Derivation)?);
+            }
+            self.tip = pool_id(tx);
+            return Ok(());
+        }
+        if tx.len() > 400_000 && (deposit || tx.starts_with(b"MPS4") || tx.starts_with(b"MPE5")) {
             return Err(Error::Derivation);
         }
         let records = if deposit {
@@ -170,6 +210,80 @@ impl PoolHistory {
         self.outputs.extend(decoded);
         self.tip = pool_id(tx);
         Ok(())
+    }
+
+    /// Withdraw two to four whole notes in one atomic payment. Only the
+    /// aggregate debit is public. The trusted local prover receives secret material.
+    pub fn withdraw_notes(
+        &self,
+        positions: &[(&PqShieldedTestnetKey, u32)],
+        address: &str,
+        prove: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        if !(2..=4).contains(&positions.len()) {
+            return Err(Error::Derivation);
+        }
+        let key = positions[0].0;
+        let destination =
+            monario_address::pq::PqAddress::decode(address, key.network(), key.profile())
+                .map_err(|_| Error::Derivation)?
+                .key_commitment();
+        let mut selected = std::collections::BTreeMap::new();
+        let mut total = 0u64;
+        for &(owner, pos) in positions {
+            if owner.profile() != key.profile() || owner.network() != key.network() {
+                return Err(Error::Derivation);
+            }
+            let (index, record) = self.outputs.get(pos as usize).ok_or(Error::Derivation)?;
+            let (enc, ct) = record.recipient_ciphertext();
+            let note = owner.open_note(*index, &record.commitment(), enc, ct)?;
+            let nf = owner.nullifier(&note, pos)?;
+            if self.spent.contains(&nf) {
+                return Err(Error::Derivation);
+            }
+            total = total.checked_add(note.amount()).ok_or(Error::Derivation)?;
+            selected.insert(nf, (owner, pos, note));
+        }
+        if selected.len() != positions.len() || total <= 1 {
+            return Err(Error::Derivation);
+        }
+        let mut tx = [
+            b"MPB5".as_slice(),
+            &self.tip,
+            &total.to_be_bytes(),
+            &destination,
+            &[positions.len() as u8],
+        ]
+        .concat();
+        let mut spent = self.spent.clone();
+        let mut paths = Vec::new();
+        for nf in selected.keys() {
+            tx.extend(nf);
+            paths.extend(exclusion(&spent, *nf));
+            spent.push(*nf);
+        }
+        let mut witness = Zeroizing::new(Vec::with_capacity(5000));
+        for (key, pos, note) in selected.values() {
+            let (root, path) = membership(self.leaves(), *pos as usize);
+            if witness.is_empty() {
+                witness.extend(key.profile());
+                witness.extend(root);
+                witness.extend(&tx[4..]);
+            }
+            witness.extend(pos.to_be_bytes());
+            witness.extend(note.amount().to_be_bytes());
+            witness.extend(key.spend_secret());
+            witness.extend(note.rho());
+            witness.extend(path);
+        }
+        let proof = prove(&witness).ok_or(Error::Derivation)?;
+        if !(1..=850000).contains(&proof.len()) {
+            return Err(Error::Derivation);
+        }
+        tx.extend((proof.len() as u32).to_be_bytes());
+        tx.extend(proof);
+        tx.extend(paths);
+        Ok(tx)
     }
 
     /// Withdraw one entire note minus the fixed one-atom fee. The trusted local
@@ -409,19 +523,41 @@ impl PoolHistory {
         external: u32,
         internal: u32,
     ) -> Result<u64, Error> {
+        self.account_notes(seed, network, profile, account, external, internal)?
+            .into_iter()
+            .try_fold(0u64, |total, (_, value)| {
+                total.checked_add(value).ok_or(Error::Derivation)
+            })
+    }
+
+    /// Number of leaves in the current authenticated history.
+    pub fn output_count(&self) -> usize {
+        self.outputs.len()
+    }
+
+    /// Return only canonical unspent positions and values for the wallet UI.
+    pub fn account_notes(
+        &self,
+        seed: &Seed,
+        network: Network,
+        profile: Hash,
+        account: u32,
+        external: u32,
+        internal: u32,
+    ) -> Result<Vec<(u32, u64)>, Error> {
         if external > 10_000 || internal > 10_000 || external + internal == 0 {
             return Err(Error::Index);
         }
-        let mut total = 0u64;
+        let mut notes = Vec::new();
         for (scope, count) in [(Scope::External, external), (Scope::Internal, internal)] {
             for index in 0..count {
                 let key = seed.pq_shielded_testnet_key(network, profile, account, scope, index)?;
-                for (_, note) in self.recover(&key)? {
-                    total = total.checked_add(note.amount()).ok_or(Error::Derivation)?;
+                for (position, note) in self.recover(&key)? {
+                    notes.push((position, note.amount()));
                 }
             }
         }
-        Ok(total)
+        Ok(notes)
     }
 
     /// Latest shared output transaction identifier.

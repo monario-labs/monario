@@ -33,7 +33,7 @@ non-membership path. Both nodes verify locally.
 | 3 | Deposit 42 to wallet B in the same pool | 84 |
 | 4 | A spends 42 into 20 and 21, paying 1 fee | 83 |
 | 5 | B spends 42 into 20 and 21, paying 1 fee | 82 |
-| 6 | B withdraws an entire 21-atom note into 20 transparent atoms and pays 1 fee | 61 |
+| 6 | B withdraws two 21-atom notes into 41 transparent atoms and pays 1 fee | 40 |
 
 Deposits pay a separate 10-atom funding fee. A domain-separated ML-DSA
 signature binds the parent, encrypted record and proof. The proof checks
@@ -41,7 +41,7 @@ the public amount against the note commitment without publishing the
 opening. Spends bind the current parent, payout and encrypted records.
 The fixture derives keys from disposable seeds and scans canonical blocks
 before spending. The receiving process exits without closing its SQLite handle after commit.
-Both stores reopen at height 6 with balances 40 and 21.
+Both stores reopen at height 6 with balances 40 and 0.
 On one store a heavier fork from height 5 removes the payout and restores
 balances 40 and 42. The detached spend verifies again and the replacement
 chain is reopened from disk.
@@ -51,7 +51,7 @@ chain is reopened from disk.
 Build the helper above first. A separately compiled node with the
 `pq-shielded-testnet` feature accepts a `pq-testnet-shielded-v5` manifest.
 Use a disposable chain and a separate store with full block history, at least
-400,000 transaction bytes and at least 1,064 script bytes. The v5 binary
+900,000 transaction bytes and at least 1,064 script bytes. The v5 binary
 checks the adjacent helper against a build-time SHA-256 pin at startup and
 on each verification. The following PowerShell commands pin the local test
 build only. They do not authenticate a release.
@@ -72,20 +72,41 @@ canonical transactions after a fork. Deposit signing requires a distinct
 change key. The caller must derive fresh internal change keys and supply a
 trusted local prover. Never send private witnesses to a remote service.
 
-**Do not launch.** Pool updates serialize and proofs become stale when
-the parent changes. Public funding, payout, amount, timing and a small
-anonymity set can link transfers. MPE5 publicly distinguishes an entire
-note withdrawal. It spends one note above the one-atom fee, without
-creating dummy change. It does not combine notes or recover fee-sized dust.
-The first reward still bootstraps the pool. Replay requires full history.
-A wallet CLI built with `pq-shielded-testnet` reads v5 balances with the
-same pinned helper beside the executable. Supply the full external and
-internal private receiver ranges. This path replays history and does not
-yet cache private balances. The GUI and CLI payment flow are not connected
-to the new wallet library APIs.
-The external proof process still needs resource isolation, secret lifetime
-controls and a reviewed distribution mechanism. Independent proof, privacy
-and consensus review remain outstanding.
+**Do not launch.** This batch profile changes the consensus identifier.
+Use new, isolated stores and recompute the validation profile. The public
+testnet and standard release bundles have not been migrated.
+
+Build the GUI, CLI and node with `pq-shielded-testnet` and the same
+`MONARIO_PQ_VERIFIER_SHA256`. Install the pinned helper alongside the
+executables. Select a matching v5 source. Receive can reserve a private
+index (`pq-address --type private`). Send uses transparent funds by default.
+Selecting shielded funds sets `--private-funds` with a one-atom fee.
+The wallet submits bound bytes to the local inbox. Confirm separately
+on the active chain. A queued transaction might never be mined.
+
+* The first reward bootstraps the shared pool. Deposits use one mature
+  transparent input and require fresh change. Private transfers consume one
+  note and create two encrypted outputs, including positive private change.
+* MPE5 withdraws one whole note. MPB5 withdraws two to four whole notes
+  from one account across receiving and change addresses. The payout must
+  equal their sum less one atom. Selection
+  checks all singles and searches at most 128 notes and 8,256 partial sums
+  per account. It can miss a combination. Nullifiers are sorted. The proof
+  checks the aggregate without publishing each input value.
+* Public deposits, payouts, timing, transaction type, input count and a
+  small anonymity set still allow correlation. Pool updates serialize.
+  Private spends are tied to the pool parent and have no height expiry.
+  Stale or interrupted payments can leave reservations requiring review.
+* Receive lists unspent outputs with their canonical height and confirmations.
+  The encrypted balance cache is reused for the same tip, profile, account,
+  wallet revision and receiver ranges. New tips, forks or `--rescan` require
+  full history. This does not cache proofs or skip chain validation.
+  Supply sufficient external and internal ranges after seed recovery.
+* Each proof process has a fresh working directory, restricted environment,
+  two Rayon threads, bounded pipe data and a 60-second deadline. The helper
+  sees secret witnesses and runs with the user's privileges. This is not
+  an OS sandbox. Hard memory limits, trusted installation, independent
+  proof and privacy review, and end-to-end UI testing remain outstanding.
 
 Run the balanced proof and verifier:
 

@@ -811,8 +811,8 @@ fn pq_testnet_node_process_worker() {
     config.pow_limit_bits = 0x207f_ffff;
     config.coinbase_maturity = 1;
     if bridge_mode {
-        config.limits.block_bytes = 450_000;
-        config.limits.transaction_bytes = 400_000;
+        config.limits.block_bytes = 950_000;
+        config.limits.transaction_bytes = 900_000;
         config.limits.script_bytes = 1200;
     }
     let verifier = bridge::Verifier::new(profile, bridge_mode);
@@ -828,8 +828,8 @@ fn pq_testnet_node_process_worker() {
         store,
         crate::Limits {
             peers: 4,
-            receive_bytes: 1_000_000,
-            send_bytes: 1_000_000,
+            receive_bytes: 2_000_000,
+            send_bytes: 2_000_000,
             messages_per_window: 128,
             bytes_per_window: 2_000_000,
             tx_checks_per_window: 16,
@@ -1064,6 +1064,9 @@ fn pq_testnet_node_process_worker() {
                 if height == 5 {
                     // Both the original and modified amounts fit the available pool.
                     // Only the original debit and payout are bound to this proof.
+                    let mut repeated = spend.clone();
+                    repeated.copy_within(93..125, 125);
+                    assert!(node.submit_transaction(repeated, clock).is_err());
                     let mut wrong_amount = spend.clone();
                     wrong_amount[43] ^= 1;
                     assert!(node.submit_transaction(wrong_amount, clock).is_err());
@@ -1083,7 +1086,7 @@ fn pq_testnet_node_process_worker() {
                     .map_err(|_| crate::Error::Storage)?;
                 let received_payment = if bridge_mode {
                     bridge::check_withdrawal(chain.ledger(), &block.transactions[1], profile);
-                    bridge::check_recovery(node.source(), profile, 61);
+                    bridge::check_recovery(node.source(), profile, 40);
                     true
                 } else {
                     block.transactions.iter().any(|raw| {
@@ -1176,8 +1179,8 @@ fn run_payment_nodes(bridge_mode: bool) {
     config.pow_limit_bits = 0x207f_ffff;
     config.coinbase_maturity = 1;
     if bridge_mode {
-        config.limits.block_bytes = 450_000;
-        config.limits.transaction_bytes = 400_000;
+        config.limits.block_bytes = 950_000;
+        config.limits.transaction_bytes = 900_000;
         config.limits.script_bytes = 1200;
     }
     let verifier = bridge::Verifier::new([9; 32], bridge_mode);
@@ -1278,9 +1281,9 @@ fn run_payment_nodes(bridge_mode: bool) {
             assert_eq!(serde_json::json!(chain.tip()), result["tip"]);
             let block = store.stored_block(chain.tip()).unwrap();
             bridge::check_withdrawal(chain.ledger(), &block.transactions[1], profile);
-            bridge::check_recovery(store, profile, 61);
+            bridge::check_recovery(store, profile, 40);
         }
-        bridge::check_transparent_scan(&right_chain, profile, 20);
+        bridge::check_transparent_scan(&right_chain, profile, 41);
         bridge::check_reorg(left_chain, now, profile);
         let reopened = DurableChain::open(
             &left_dir.path().join("chain.sqlite"), config, root(),

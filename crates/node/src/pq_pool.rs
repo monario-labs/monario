@@ -158,6 +158,16 @@ pub(crate) fn pinned_helper() -> Result<std::path::PathBuf, Error> {
     Ok(path)
 }
 
+/// Only fixed proving operations can be requested by the local wallet.
+pub fn prove(mode: &str, witness: &[u8]) -> Option<Vec<u8>> {
+    match mode {
+        "--export-bridge" | "--export-exit" | "--prove-deposit" | "--prove-batch" => {
+            helper(mode, witness).ok()
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn helper(mode: &str, bytes: &[u8]) -> Result<Vec<u8>, Error> {
     #[cfg(not(test))]
     let path = pinned_helper()?;
@@ -165,24 +175,88 @@ pub(crate) fn helper(mode: &str, bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools/pq-shielded-prototype/target/debug")
         .join(format!("spend-membership{}", std::env::consts::EXE_SUFFIX));
-    let mut child = Command::new(path)
-        .arg(mode)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| Error::BackendUnavailable)?;
-    let sent = child
-        .stdin
-        .take()
-        .ok_or(Error::BackendUnavailable)?
-        .write_all(bytes);
-    let output = child
-        .wait_with_output()
-        .map_err(|_| Error::BackendUnavailable)?;
-    if sent.is_err() || !output.status.success() {
+    run_worker(
+        Command::new(path).arg(mode),
+        bytes,
+        std::time::Duration::from_secs(60),
+    )
+}
+
+// The prover may hold a note secret. Never inherit wallet environment variables,
+// a writable working directory shared with other jobs, or diagnostic streams.
+fn run_worker(
+    command: &mut Command,
+    bytes: &[u8],
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, Error> {
+    use std::{
+        io::Read,
+        time::{Duration, Instant},
+    };
+    const LIMIT: usize = 900_000;
+    if bytes.len() > LIMIT {
         return Err(Error::Invalid);
     }
-    Ok(output.stdout)
+    let dir = tempfile::tempdir().map_err(|_| Error::BackendUnavailable)?;
+    command
+        .env_clear()
+        .current_dir(dir.path())
+        .env("RAYON_NUM_THREADS", "2")
+        .env("TMP", dir.path())
+        .env("TEMP", dir.path())
+        .env("TMPDIR", dir.path());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Error::BackendUnavailable)?;
+    let mut stdin = child.stdin.take().ok_or(Error::BackendUnavailable)?;
+    let stdout = child.stdout.take().ok_or(Error::BackendUnavailable)?;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(bytes));
+        let reader = scope.spawn(move || {
+            let mut output = Vec::new();
+            stdout
+                .take(LIMIT as u64 + 1)
+                .read_to_end(&mut output)
+                .map(|_| output)
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = child.kill();
+                    child.wait().map_err(|_| Error::BackendUnavailable)?;
+                    return Err(Error::BackendUnavailable);
+                }
+            }
+        };
+        writer
+            .join()
+            .map_err(|_| Error::BackendUnavailable)?
+            .map_err(|_| Error::Invalid)?;
+        let result = reader
+            .join()
+            .map_err(|_| Error::BackendUnavailable)?
+            .map_err(|_| Error::BackendUnavailable)?;
+        if !status.success() || result.len() > LIMIT {
+            return Err(Error::Invalid);
+        }
+        Ok(result)
+    })
 }
 
 pub(crate) fn deposit_profile(profile: Hash) -> Hash {
@@ -215,6 +289,14 @@ pub struct Verifier {
 pub fn scan(
     store: &monario_chain::storage::DurableChain<Verifier>,
 ) -> Result<monario_wallet::pq_shielded::PoolHistory, Error> {
+    scan_indexed(store).map(|(history, _)| history)
+}
+
+/// Return the creating block height and transaction ID for each canonical note.
+pub fn scan_indexed(
+    store: &monario_chain::storage::DurableChain<Verifier>,
+) -> Result<(monario_wallet::pq_shielded::PoolHistory, Vec<(u64, Hash)>), Error> {
+    let mut origins = Vec::new();
     let mut history = monario_wallet::pq_shielded::PoolHistory::default();
     let chain = store.chain().map_err(|_| Error::BackendUnavailable)?;
     if !chain.verifier().enabled {
@@ -231,9 +313,10 @@ pub fn scan(
             .map_err(|_| Error::Invalid)?;
         for tx in block.transactions {
             history.apply_verified(&tx).map_err(|_| Error::Invalid)?;
+            origins.resize(history.output_count(), (height, history.tip()));
         }
     }
-    Ok(history)
+    Ok((history, origins))
 }
 
 impl Verifier {
@@ -258,7 +341,7 @@ impl Verifier {
 impl TransactionVerifier for Verifier {
     fn consensus_id(&self) -> Hash {
         if self.enabled {
-            id(b"shared-pool-v5")
+            id(b"shared-pool-v5-batch")
         } else {
             self.base.consensus_id()
         }
@@ -289,6 +372,11 @@ impl TransactionVerifier for Verifier {
                 return Err(Error::Invalid);
             }
             return Ok(offset + self.base.transaction_length(signed)?);
+        }
+        if self.enabled && bytes.starts_with(b"MPB5") {
+            return monario_wallet::pq_shielded::batch_layout(bytes)
+                .map(|(_, _, end)| end)
+                .map_err(|_| Error::Invalid);
         }
         if self.enabled && bytes.starts_with(b"MPE5") {
             let size = u32::from_be_bytes(
@@ -329,7 +417,11 @@ impl TransactionVerifier for Verifier {
             }
             return Ok(inputs);
         }
-        if self.enabled && (bytes.starts_with(b"MPE5") || bytes.starts_with(b"MPS4")) {
+        if self.enabled
+            && (bytes.starts_with(b"MPE5")
+                || bytes.starts_with(b"MPB5")
+                || bytes.starts_with(b"MPS4"))
+        {
             return Ok(vec![OutPoint {
                 transaction: bytes[4..36].try_into().map_err(|_| Error::Invalid)?,
                 index: 0,
@@ -342,7 +434,8 @@ impl TransactionVerifier for Verifier {
         bytes: &[u8],
         context: TransactionContext<'_>,
     ) -> Result<VerifiedTransaction, Error> {
-        let exit = bytes.starts_with(b"MPE5");
+        let batch = bytes.starts_with(b"MPB5");
+        let exit = batch || bytes.starts_with(b"MPE5");
         if !self.enabled || !(exit || bytes.starts_with(b"MPD4") || bytes.starts_with(b"MPS4")) {
             return self.base.verify(bytes, context);
         }
@@ -406,23 +499,42 @@ impl TransactionVerifier for Verifier {
             {
                 return Err(Error::Invalid);
             }
-            state.mark(nf.try_into().unwrap(), &bytes[end..])?;
-            let request = [
-                self.profile.as_slice(),
-                &state.root(),
-                &bytes[4..36],
-                &record[..88],
-                &record[if exit { 92 } else { 88 }..],
-            ]
-            .concat();
-            let response = helper(
-                if exit {
-                    "--verify-exit"
-                } else {
-                    "--verify-bridge"
-                },
-                &request,
-            )?;
+            let response = if batch {
+                let (offset, paths, _) =
+                    monario_wallet::pq_shielded::batch_layout(bytes).map_err(|_| Error::Invalid)?;
+                for (nf, path) in bytes[93..offset]
+                    .chunks_exact(32)
+                    .zip(bytes[paths..].chunks_exact(PATH))
+                {
+                    state.mark(nf.try_into().map_err(|_| Error::Invalid)?, path)?;
+                }
+                let request = [
+                    self.profile.as_slice(),
+                    &state.root(),
+                    &bytes[4..offset],
+                    &bytes[offset + 4..paths],
+                ]
+                .concat();
+                helper("--verify-batch", &request)?
+            } else {
+                state.mark(nf.try_into().unwrap(), &bytes[end..])?;
+                let request = [
+                    self.profile.as_slice(),
+                    &state.root(),
+                    &bytes[4..36],
+                    &record[..88],
+                    &record[if exit { 92 } else { 88 }..],
+                ]
+                .concat();
+                helper(
+                    if exit {
+                        "--verify-exit"
+                    } else {
+                        "--verify-bridge"
+                    },
+                    &request,
+                )?
+            };
             if response != b"verified\n" && response != b"verified\r\n" {
                 return Err(Error::Invalid);
             }
@@ -454,4 +566,32 @@ impl TransactionVerifier for Verifier {
             ironwood: None,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pq_worker_deadline_and_input_limit() {
+    use std::time::{Duration, Instant};
+    fn child() -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "pq_pool::pq_worker_wait", "--ignored"]);
+        cmd
+    }
+    assert!(matches!(
+        run_worker(&mut child(), &vec![0; 900_001], Duration::from_secs(1)),
+        Err(Error::Invalid)
+    ));
+    let start = Instant::now();
+    assert!(matches!(
+        run_worker(&mut child(), &[], Duration::from_millis(150)),
+        Err(Error::BackendUnavailable)
+    ));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "child process for proof deadline test"]
+fn pq_worker_wait() {
+    std::thread::sleep(std::time::Duration::from_secs(10));
 }

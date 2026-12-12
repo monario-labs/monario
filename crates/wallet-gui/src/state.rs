@@ -23,6 +23,14 @@ pub const TESTNET_PROFILE: &str =
 /// testnet receive-address request to the matching PQ-enabled wallet CLI.
 /// The CLI still validates the complete manifest and profile before issuance.
 pub(crate) fn source_uses_pq_testnet(source: &ChainSource) -> Result<bool, String> {
+    pq_kind(source).map(|kind| kind.is_some())
+}
+
+pub(crate) fn source_is_shielded(source: &ChainSource) -> bool {
+    matches!(pq_kind(source), Ok(Some(true)))
+}
+
+fn pq_kind(source: &ChainSource) -> Result<Option<bool>, String> {
     source
         .validate_chain()
         .map_err(|_| "the selected chain source is invalid")?;
@@ -63,9 +71,14 @@ pub(crate) fn source_uses_pq_testnet(source: &ChainSource) -> Result<bool, Strin
     crate::backend::validate_filename(chain_file)
         .map_err(|_| "the selected chain manifest is malformed")?;
     match manifest.get("consensus") {
-        None => Ok(false),
-        Some(value) if value.as_str() == Some("v6") => Ok(false),
-        Some(value) if value.as_str() == Some("pq-testnet-transparent-v2") => {
+        None => Ok(None),
+        Some(value) if value.as_str() == Some("v6") => Ok(None),
+        Some(value)
+            if matches!(
+                value.as_str(),
+                Some("pq-testnet-transparent-v2" | "pq-testnet-shielded-v5")
+            ) =>
+        {
             #[cfg(feature = "pq-testnet")]
             {
                 let (actual_profile, parsed) = monario_node::cli::manifest::profile(&bytes)
@@ -73,14 +86,13 @@ pub(crate) fn source_uses_pq_testnet(source: &ChainSource) -> Result<bool, Strin
                 let expected_profile = decode_hex::<32>(&source.profile)
                     .ok_or("the selected chain profile is invalid")?;
                 if actual_profile != expected_profile
-                    || parsed.consensus
-                        != monario_node::cli::manifest::Consensus::PqTestnetTransparentV2
+                    || parsed.consensus.name() != value.as_str().unwrap_or_default()
                 {
                     return Err(
                         "the PQ testnet manifest does not match the selected profile".into(),
                     );
                 }
-                Ok(true)
+                Ok(Some(parsed.consensus.name() == "pq-testnet-shielded-v5"))
             }
             #[cfg(not(feature = "pq-testnet"))]
             {

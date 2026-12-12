@@ -27,6 +27,7 @@ pub(super) enum Options {
 
 #[cfg(feature = "pq-testnet")]
 pub(super) struct PqPaymentOptions {
+    private_funds: bool,
     recipient: String,
     amount_atoms: u64,
     fee_atoms: u64,
@@ -42,6 +43,7 @@ impl PqPaymentOptions {
             return Err(Error::Arguments);
         }
         Ok(Self {
+            private_funds: options.remove("--private-funds").is_some(),
             recipient,
             amount_atoms: number(&text(options.remove("--amount-atoms"))?)?,
             fee_atoms: number(&text(options.remove("--fee-atoms"))?)?,
@@ -76,12 +78,38 @@ pub(super) fn pq_payment(
     payment_options: PqPaymentOptions,
 ) -> Result<PqPaymentOutput, Error> {
     payment_options.destination.check(options.profile)?;
+    #[cfg(feature = "pq-shielded-testnet")]
+    if balance::selected_consensus(options)?
+        == monario_node::cli::manifest::Consensus::PqTestnetShieldedV5
+    {
+        return shielded_payment::send(store, account, options, payment_options);
+    }
+    if payment_options.private_funds {
+        return Err(Error::Arguments);
+    }
     let source = balance::open_pq(options)?;
-    let (mut scanner, _, _, _) = balance::prepare_pq(store, account, options, &source, true)?;
+    transparent_payment(store, account, options, payment_options, &source, true)
+}
+
+#[cfg(feature = "pq-shielded-testnet")]
+#[path = "shielded_payment.rs"]
+mod shielded_payment;
+
+#[cfg(feature = "pq-testnet")]
+fn transparent_payment(
+    store: &mut WalletStore,
+    account: u32,
+    options: &balance::Options,
+    payment_options: PqPaymentOptions,
+    source: &DurableChain<impl monario_chain::transactions::TransactionVerifier>,
+    cache: bool,
+) -> Result<PqPaymentOutput, Error> {
+    let (mut scanner, _, _, _) =
+        balance::prepare_profile(store, account, options, source, true, cache)?;
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let payment = scanner
         .construct_payment(
-            &source,
+            source,
             store,
             account,
             &payment_options.recipient,

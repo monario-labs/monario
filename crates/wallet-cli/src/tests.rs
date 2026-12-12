@@ -88,6 +88,25 @@ fn pq_address_cli_reserves_profile_bound_index_and_reopens() {
     );
 }
 
+#[cfg(feature = "pq-shielded-testnet")]
+#[test]
+fn pq_private_address_round_trip() {
+    let (root, initial) = fixture();
+    let mut values = args("pq-address", root.path(), initial);
+    values.extend(["--type".into(), "private".into()]);
+    let mut out = Vec::new();
+    execute(parse(values), &mut Cursor::new(frames(&[OLD])), &mut out).unwrap();
+    let first: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(first["address_type"], "private");
+    let address = first["address"].as_str().unwrap();
+    monario_wallet::pq_shielded::PqShieldedRecipient::decode(address, initial.network, [0x51; 32])
+        .unwrap();
+    assert_eq!(
+        run("pq-address", root.path(), checkpoint(&first), &[OLD]).unwrap()["index"],
+        1
+    );
+}
+
 #[cfg(feature = "pq-testnet")]
 #[test]
 fn pq_send_requires_explicit_payment_fields_and_validated_scan_configuration() {

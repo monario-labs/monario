@@ -11,7 +11,7 @@ use monario_chain::{
 };
 use monario_monetary::Amount;
 use monario_pq_consensus::transaction_auth::{
-    Authorization, Output, SpendInput, SpendTransaction, TestnetVerifier, TransactionEffects,
+    Authorization, Output, SpendInput, SpendTransaction, TransactionEffects,
 };
 use monario_wallet::{
     Network, Scope, Seed,
@@ -457,7 +457,7 @@ impl Scanner {
     /// payment using only this account's mature, unreserved outputs.
     pub fn construct_payment(
         &mut self,
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
         wallet: &mut WalletStore,
         account: u32,
         recipient: &str,

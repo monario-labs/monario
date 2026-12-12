@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
+pq-shielded-testnet = ["pq-testnet", "monario-node/pq-shielded-testnet", "monario-wallet/pq-shielded-testnet"]
 pq-testnet = ["dep:monario-node", "monario-node/pq-testnet"]
 
 [dependencies]

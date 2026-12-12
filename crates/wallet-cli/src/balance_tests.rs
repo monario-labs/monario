@@ -555,12 +555,21 @@ fn check_pq_balance<V: monario_chain::transactions::TransactionVerifier>(
     assert_eq!(output["confirmed_transparent_atoms"], "0");
     assert_eq!(output["immature_coinbase_atoms"], reward.get().to_string());
     assert_eq!(output["receipt_count"], 1);
+    assert_eq!(output["receipts"][0]["height"], "1");
+    assert_eq!(output["receipts"][0]["confirmations"], "1");
     assert_eq!(output["full_chain_replay"], replay);
     let resumed =
-        serde_json::to_value(crate::balance::execute(&store, 0, options).unwrap()).unwrap();
+        serde_json::to_value(crate::balance::execute(&store, 0, options.clone()).unwrap()).unwrap();
     assert_eq!(resumed["height"], "1");
     assert_eq!(resumed["immature_coinbase_atoms"], reward.get().to_string());
-    assert_eq!(resumed["full_chain_replay"], replay);
+    assert_eq!(resumed["full_chain_replay"], false);
+    if replay {
+        let mut changed = options;
+        changed.external += 1;
+        let result =
+            serde_json::to_value(crate::balance::execute(&store, 0, changed).unwrap()).unwrap();
+        assert_eq!(result["full_chain_replay"], true);
+    }
 }
 
 #[test]

@@ -698,7 +698,8 @@ impl GuiApp {
         let pq_testnet = crate::state::source_uses_pq_testnet(&self.state.source) == Ok(true);
         #[cfg(not(feature = "pq-testnet"))]
         let pq_testnet = false;
-        if pq_testnet {
+        let pq_shielded = pq_testnet && crate::state::source_is_shielded(&self.state.source);
+        if pq_testnet && !pq_shielded {
             chosen = backend::FundingPool::Transparent;
         }
         let mode = chosen;
@@ -756,7 +757,9 @@ impl GuiApp {
                         if ui
                             .add_enabled_ui(!busy, |ui| {
                                 ui.add_enabled_ui(
-                                    !pq_testnet || option == backend::FundingPool::Transparent,
+                                    !pq_testnet
+                                        || pq_shielded
+                                        || option == backend::FundingPool::Transparent,
                                     |ui| {
                                         ui.selectable_label(
                                             chosen == option,
@@ -801,6 +804,12 @@ impl GuiApp {
                     {
                         app.page = Page::Node;
                     }
+                } else if pq_shielded {
+                    ui.label(theme::caption(if mode == backend::FundingPool::Shielded {
+                        "Withdraw up to four whole notes from this account. The payout and note count are public. Private transfers need one note with change."
+                    } else {
+                        "Shielding uses one eligible output with change. The deposit amount is public."
+                    }));
                 } else if pq_testnet {
                     ui.label(theme::caption(
                         "Transparent inputs are selected automatically from the validated chain when you send.",
@@ -939,9 +948,11 @@ impl GuiApp {
 
         let mut payment = |app: &mut Self, ui: &mut egui::Ui| {
             let balance_atoms: u64 = if pq_testnet {
-                app.balance
-                    .as_ref()
-                    .map_or(0, |balance| balance.transparent)
+                if mode == backend::FundingPool::Shielded {
+                    private_balance
+                } else {
+                    transparent_balance
+                }
             } else {
                 match mode {
                     backend::FundingPool::Transparent => app
@@ -963,7 +974,13 @@ impl GuiApp {
                     Network::Test => ("testmont1", "testmonz1"),
                     Network::Regtest => ("rmont1", "rmonz1"),
                 };
-                if pq_testnet {
+                if pq_shielded {
+                    theme::field(
+                        ui,
+                        &mut app.send_address,
+                        "PQ private or transparent address",
+                    );
+                } else if pq_testnet {
                     theme::field(ui, &mut app.send_address, "tpq1…");
                     ui.label(theme::caption(
                         "Enter a transparent PQ testnet address bound to this chain profile.",
@@ -1021,10 +1038,16 @@ impl GuiApp {
                     ui.columns(3, |columns| {
                         columns[0].label(theme::caption("Max fee (MONAR)"));
                         theme::field(&mut columns[0], &mut app.send_max_fee, "0.01");
+                        if pq_shielded && mode == backend::FundingPool::Shielded {
+                            columns[1].label(theme::caption("No height expiry"));
+                            return;
+                        }
                         columns[1].label(theme::caption("Expires after (blocks)"));
                         theme::field(&mut columns[1], &mut app.send_expiry, "20");
                         columns[2].label(theme::caption("Change"));
-                        if mode == backend::FundingPool::Shielded {
+                        if pq_testnet {
+                            columns[2].label(theme::caption("Transparent"));
+                        } else if mode == backend::FundingPool::Shielded {
                             columns[2].label(theme::caption("Private, required"));
                         } else {
                             columns[2]
@@ -1036,7 +1059,11 @@ impl GuiApp {
                 ui.add_space(6.0);
                 theme::key_value(
                     ui,
-                    "Selected inputs",
+                    if pq_testnet {
+                        "Confirmed balance"
+                    } else {
+                        "Selected inputs"
+                    },
                     &format!("{} MONAR", backend::format_monar(balance_atoms)),
                 );
                 let ready = match mode {
@@ -1088,6 +1115,12 @@ impl GuiApp {
                             }
                         }
                         enough
+                    }
+                    backend::FundingPool::Shielded if pq_shielded => {
+                        ui.label(theme::caption("Fee is one atom. A new pool transaction can invalidate this payment before confirmation."));
+                        backend::parse_monar(&app.send_amount)
+                            .is_ok_and(|amount| amount > 0 && amount < balance_atoms)
+                            && backend::parse_monar(&app.send_fee).ok() == Some(1)
                     }
                     backend::FundingPool::Shielded => match app.shielded_draft() {
                         Ok(plan) => {
@@ -1147,9 +1180,12 @@ impl GuiApp {
         if restore_auto_selection.get() {
             self.select_send_inputs_for_amount();
         }
-        if pq_testnet {
+        if pq_testnet && !pq_shielded {
             self.send_mode = backend::FundingPool::Transparent;
         } else if chosen != self.send_mode {
+            if pq_shielded && chosen == backend::FundingPool::Shielded {
+                self.send_fee = backend::format_monar(1);
+            }
             self.set_send_mode(chosen);
         }
 
@@ -1171,7 +1207,11 @@ impl GuiApp {
                 theme::key_value(ui, "Transaction id", &GuiApp::short(transaction_id));
                 theme::key_value(ui, "Fee", &atom_text(*fee_atoms));
                 theme::key_value(ui, "Change", &atom_text(*change_atoms));
-                theme::key_value(ui, "Expiry height", &expiry_height.to_string());
+                if pq_shielded && *funding == backend::FundingPool::Shielded {
+                    theme::key_value(ui, "Validity", "Current pool state only");
+                } else {
+                    theme::key_value(ui, "Expiry height", &expiry_height.to_string());
+                }
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if sent {

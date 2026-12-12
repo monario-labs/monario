@@ -1437,10 +1437,7 @@ pub fn wallet_pq_send(
     }
     source.validate()?;
     target.validate()?;
-    if recipient.is_empty()
-        || recipient.len() > monario_address::pq::MAX_PQ_ADDRESS_LEN
-        || recipient.trim() != recipient
-    {
+    if recipient.is_empty() || recipient.len() > 4096 || recipient.trim() != recipient {
         return Err(BackendError::Invalid(
             "enter a valid PQ testnet receiver".into(),
         ));
@@ -1450,14 +1447,24 @@ pub fn wallet_pq_send(
         *byte = u8::from_str_radix(&source.profile[index * 2..index * 2 + 2], 16)
             .map_err(|_| BackendError::Invalid("invalid PQ testnet profile".into()))?;
     }
-    monario_address::pq::PqAddress::decode(
-        recipient,
-        address_network(wallet.network),
-        profile,
-    )
-    .map_err(|_| {
-        BackendError::Invalid("receiver does not match the selected PQ testnet profile".into())
-    })?;
+    #[cfg(feature = "pq-shielded-testnet")]
+    let private = crate::state::source_is_shielded(source)
+        && monario_wallet::pq_shielded::PqShieldedRecipient::decode(
+            recipient,
+            monario_wallet::Network::Test,
+            profile,
+        )
+        .is_ok();
+    #[cfg(not(feature = "pq-shielded-testnet"))]
+    let private = false;
+    if !private {
+        monario_address::pq::PqAddress::decode(recipient, address_network(wallet.network), profile)
+            .map_err(|_| {
+                BackendError::Invalid(
+                    "receiver does not match the selected PQ testnet profile".into(),
+                )
+            })?;
+    }
     if amount_atoms == 0 || fee_atoms == 0 || expiry_height == 0 {
         return Err(BackendError::Invalid(
             "amount, fee, and expiry height must be greater than zero".into(),

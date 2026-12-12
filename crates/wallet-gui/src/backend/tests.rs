@@ -420,6 +420,68 @@ fn pq_balance_does_not_request_unsupported_legacy_input_inventory() {
     test_wallet.network = Network::Test;
     let spec = wallet_balance(&test_wallet, &source, &pw("aaaaaaaaaaaa")).unwrap();
     assert!(!spec.args.iter().any(|arg| arg == "--with-inputs"));
+    #[cfg(feature = "pq-shielded-testnet")]
+    {
+        let mut v5 = manifest;
+        v5["consensus"] = "pq-testnet-shielded-v5".into();
+        std::fs::write(chain.join("chain.json"), v5.to_string()).unwrap();
+        assert!(crate::state::source_uses_pq_testnet(&source).is_err());
+        source.profile = monario_node::cli::manifest::profile(&serde_json::to_vec(&v5).unwrap())
+            .unwrap()
+            .0
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect();
+        let profile = monario_node::cli::manifest::profile(&serde_json::to_vec(&v5).unwrap())
+            .unwrap()
+            .0;
+        let private = monario_wallet::Seed::from_bytes(&[42; 32])
+            .unwrap()
+            .pq_shielded_testnet_key(
+                monario_wallet::Network::Test,
+                profile,
+                0,
+                monario_wallet::Scope::External,
+                0,
+            )
+            .unwrap()
+            .shielded_address()
+            .unwrap();
+        let target = SubmitTarget {
+            node_directory: "C:/Monario/node".into(),
+            inbox: "wallet".into(),
+            node_public_key: "44".repeat(32),
+        };
+        assert!(
+            wallet_pq_send(
+                &test_wallet,
+                &source,
+                &target,
+                &private,
+                100,
+                1,
+                2400,
+                &pw("aaaaaaaaaaaa")
+            )
+            .is_ok()
+        );
+        assert!(
+            wallet_pq_send(
+                &test_wallet,
+                &source,
+                &target,
+                &private[..100],
+                100,
+                1,
+                2400,
+                &pw("aaaaaaaaaaaa")
+            )
+            .is_err()
+        );
+        assert!(crate::state::source_is_shielded(&source));
+        let spec = wallet_balance(&test_wallet, &source, &pw("aaaaaaaaaaaa")).unwrap();
+        assert!(!spec.args.iter().any(|arg| arg == "--with-inputs"));
+    }
 }
 
 #[test]

@@ -250,12 +250,13 @@ impl Command {
                     | "--expiry-height"
                     | "--worker"
                     | "--with-inputs"
+                    | "--private-funds"
             ) {
                 return Err(Error::Arguments);
             }
             let value = if matches!(
                 flag,
-                "--password-stdin" | "--rescan" | "--worker" | "--with-inputs"
+                "--password-stdin" | "--rescan" | "--worker" | "--with-inputs" | "--private-funds"
             ) {
                 OsString::new()
             } else {
@@ -343,6 +344,13 @@ impl Command {
             });
         }
         if action == Action::PqAddress {
+            #[cfg(feature = "pq-shielded-testnet")]
+            if let Some(kind) = options.remove("--type") {
+                if kind != "private" {
+                    return Err(Error::Arguments);
+                }
+                command.kind = Some(AddressKind::Private);
+            }
             command.profile = Some(balance::hash(&text(options.remove("--profile"))?)?);
         }
         let account_action = matches!(
@@ -726,7 +734,7 @@ pub fn execute(
         #[cfg(feature = "pq-testnet")]
         output
             .write_all(
-                b"PQ testnet builds: pq-address --profile HEX reserves an experimental ML-DSA-65 receiver. pq-send uses the same chain, profile and scan flags as balance, plus --recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N --node-directory DIR --submission-inbox NAME --node-public-key HEX. It automatically selects mature, unreserved transparent inputs, durably reserves and signs, then queues the exact bytes in the pinned local node inbox. Inbox admission is not network broadcast or chain confirmation. PQ shielded transactions and mainnet spending are unsupported.\n",
+                b"PQ testnet builds: pq-address --profile HEX reserves an experimental ML-DSA-65 receiver. pq-send uses the same chain, profile and scan flags as balance, plus --recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N --node-directory DIR --submission-inbox NAME --node-public-key HEX. It automatically selects mature, unreserved transparent inputs, durably reserves and signs, then queues the exact bytes in the pinned local node inbox. Inbox admission is not network broadcast or chain confirmation. The optional pq-shielded-testnet build supports pq-address --type private and pq-send --private-funds on v5. Private spends require a one-atom fee and the current pool parent, with no height expiry. Mainnet spending is unsupported.\n",
             )
             .map_err(|_| Error::Output)?;
         return Ok(());
@@ -1050,6 +1058,31 @@ pub fn execute(
             let issued = store
                 .next_pq_address(command.account, Scope::External, profile)
                 .map_err(storage)?;
+            #[cfg(feature = "pq-shielded-testnet")]
+            if matches!(command.kind, Some(AddressKind::Private)) {
+                let address = store
+                    .expose_seed()
+                    .map_err(storage)?
+                    .pq_shielded_testnet_key(
+                        issued.checkpoint.network,
+                        profile,
+                        command.account,
+                        Scope::External,
+                        issued.index,
+                    )
+                    .and_then(|key| key.shielded_address())
+                    .map_err(|_| Error::Configuration)?;
+                return report(
+                    &PqAddressOutput {
+                        checkpoint: receipt(issued.checkpoint, false),
+                        account: command.account,
+                        index: issued.index,
+                        address_type: "private",
+                        address,
+                    },
+                    output,
+                );
+            }
             return report(
                 &PqAddressOutput {
                     checkpoint: receipt(issued.checkpoint, false),

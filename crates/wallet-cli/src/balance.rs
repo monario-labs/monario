@@ -25,8 +25,8 @@ pub(super) struct Options {
     directory: PathBuf,
     manifest: String,
     pub(super) profile: [u8; 32],
-    external: u32,
-    internal: u32,
+    pub(super) external: u32,
+    pub(super) internal: u32,
     blocks: usize,
     pub(super) checkpoint: Option<[u8; 32]>,
     rescan: bool,
@@ -162,21 +162,116 @@ pub(super) fn execute(
             monario_node::cli::manifest::Consensus::PqTestnetShieldedV5,
             verifier,
         )?;
+        use sha2::{Digest, Sha256};
+        let chain = source.chain().map_err(|_| Error::Scan)?;
+        let checkpoint = store.checkpoint().map_err(storage)?;
+        let progress = store
+            .account_progress()
+            .map_err(storage)?
+            .get(&account)
+            .copied()
+            .unwrap_or_default();
+        let external = options
+            .external
+            .max(u32::try_from(progress.pq_external).map_err(|_| Error::Scan)?);
+        let internal = options
+            .internal
+            .max(u32::try_from(progress.pq_internal).map_err(|_| Error::Scan)?);
+        let context = Sha256::new()
+            .chain_update(b"Monario/v5/balance-cache/v2")
+            .chain_update(options.profile)
+            .chain_update(chain.tip())
+            .chain_update(checkpoint.revision.to_be_bytes())
+            .chain_update(account.to_be_bytes())
+            .chain_update(external.to_be_bytes())
+            .chain_update(internal.to_be_bytes())
+            .finalize()
+            .into();
+        if !options.rescan
+            && let Ok(Some(bytes)) = store.load_scan_cache(context)
+            && let Ok(cached) = serde_json::from_slice::<CachedBalance>(&bytes)
+        {
+            return Ok(BalanceOutput {
+                checkpoint: receipt(checkpoint, store.recovery_required().map_err(storage)?),
+                account,
+                transparent_external_count: cached.external,
+                transparent_internal_count: cached.internal,
+                validation_profile: hex(&options.profile),
+                validated_tip: hex(&chain.tip()),
+                height: chain.height().to_string(),
+                complete_to_local_tip: true,
+                units: "atoms",
+                confirmed_transparent_atoms: cached.transparent.to_string(),
+                confirmed_private_atoms: cached.private.to_string(),
+                immature_coinbase_atoms: cached.immature.to_string(),
+                pending_reservations: store
+                    .reservations()
+                    .map_err(storage)?
+                    .values()
+                    .filter(|r| r.profile == options.profile)
+                    .count(),
+                excludes_pending: true,
+                chain_checkpoint: options.checkpoint.map(|v| hex(&v)),
+                full_chain_replay: false,
+                receipt_limit: RECEIPT_LIMIT,
+                receipt_count: cached.receipts.len(),
+                receipts: cached.receipts,
+                inputs: None,
+            });
+        }
         let mut output = pq_output(store, account, &options, &source, false)?;
-        let history = monario_node::pq_pool::scan(&source).map_err(|_| Error::Scan)?;
+        let (history, origins) =
+            monario_node::pq_pool::scan_indexed(&source).map_err(|_| Error::Scan)?;
         let seed = store.expose_seed().map_err(storage)?;
         let network = store.checkpoint().map_err(storage)?.network;
-        output.confirmed_private_atoms = history
-            .account_balance(
-                seed,
-                network,
-                options.profile,
-                account,
-                options.external,
-                options.internal,
-            )
-            .map_err(|_| Error::Scan)?
+        let mut notes = history
+            .account_notes(seed, network, options.profile, account, external, internal)
+            .map_err(|_| Error::Scan)?;
+        output.confirmed_private_atoms = notes
+            .iter()
+            .try_fold(0u64, |sum, (_, value)| {
+                sum.checked_add(*value).ok_or(Error::Scan)
+            })?
             .to_string();
+        notes.sort_unstable_by_key(|(position, _)| std::cmp::Reverse(*position));
+        for (position, value) in notes.into_iter().take(RECEIPT_LIMIT) {
+            let (height, transaction) = origins.get(position as usize).ok_or(Error::Scan)?;
+            output.receipts.push(serde_json::json!({
+                "kind":"shielded","amount_atoms":value.to_string(),"transaction":hex(transaction),
+                "height":height.to_string(),"confirmations":(chain.height()-height+1).to_string()
+            }));
+        }
+        output.receipts.sort_by_cached_key(|v| {
+            std::cmp::Reverse(
+                v["height"]
+                    .as_str()
+                    .and_then(|h| h.parse::<u64>().ok())
+                    .unwrap_or_default(),
+            )
+        });
+        output.receipts.truncate(RECEIPT_LIMIT);
+        output.receipt_count = output.receipts.len();
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec(&CachedBalance {
+                external: output.transparent_external_count,
+                internal: output.transparent_internal_count,
+                private: output
+                    .confirmed_private_atoms
+                    .parse()
+                    .map_err(|_| Error::Scan)?,
+                transparent: output
+                    .confirmed_transparent_atoms
+                    .parse()
+                    .map_err(|_| Error::Scan)?,
+                immature: output
+                    .immature_coinbase_atoms
+                    .parse()
+                    .map_err(|_| Error::Scan)?,
+                receipts: output.receipts.clone(),
+            })
+            .map_err(|_| Error::Scan)?,
+        );
+        store.save_scan_cache(context, &bytes).map_err(storage)?;
         return Ok(output);
     }
     #[cfg(feature = "pq-testnet")]
@@ -190,7 +285,9 @@ pub(super) fn execute(
 }
 
 #[cfg(feature = "pq-testnet")]
-fn selected_consensus(options: &Options) -> Result<monario_node::cli::manifest::Consensus, Error> {
+pub(super) fn selected_consensus(
+    options: &Options,
+) -> Result<monario_node::cli::manifest::Consensus, Error> {
     directory(&options.directory)?;
     let root = options.directory.canonicalize().map_err(|_| Error::Scan)?;
     let manifest_path = root.join(&options.manifest);
@@ -242,6 +339,8 @@ fn pq_output(
             "transaction": hex(&outpoint.transaction),
             "output_index": outpoint.index.to_string(),
             "created_height": owned.coin.created_height.to_string(),
+            "height": owned.coin.created_height.to_string(),
+            "confirmations": (chain.height()-owned.coin.created_height+1).to_string(),
             "coinbase": owned.coin.coinbase,
         }));
         if receipts.len() == RECEIPT_LIMIT {
@@ -281,18 +380,7 @@ fn pq_output(
 }
 
 #[cfg(feature = "pq-testnet")]
-pub(super) fn prepare_pq(
-    store: &WalletStore,
-    account: u32,
-    options: &Options,
-    source: &DurableChain<monario_pq_consensus::transaction_auth::TestnetVerifier>,
-    include_next_change: bool,
-) -> Result<(monario_wallet_scan::pq::Scanner, u32, u32, bool), Error> {
-    prepare_profile(store, account, options, source, include_next_change, true)
-}
-
-#[cfg(feature = "pq-testnet")]
-fn prepare_profile(
+pub(super) fn prepare_profile(
     store: &WalletStore,
     account: u32,
     options: &Options,
@@ -375,7 +463,7 @@ pub(super) fn open_pq(
 }
 
 #[cfg(feature = "pq-testnet")]
-fn open_profile<V: monario_chain::transactions::TransactionVerifier>(
+pub(super) fn open_profile<V: monario_chain::transactions::TransactionVerifier>(
     options: &Options,
     expected: monario_node::cli::manifest::Consensus,
     verifier: V,
@@ -534,6 +622,18 @@ pub(super) fn open(options: &Options) -> Result<DurableChain<V6Verifier>, Error>
         StorageError::Busy => Error::ScanBusy,
         _ => Error::Scan,
     })
+}
+
+#[cfg(feature = "pq-shielded-testnet")]
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedBalance {
+    external: u32,
+    internal: u32,
+    private: u64,
+    transparent: u64,
+    immature: u64,
+    receipts: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize)]

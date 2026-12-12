@@ -1499,7 +1499,7 @@ impl GuiApp {
         #[cfg(feature = "pq-testnet")]
         if state::source_uses_pq_testnet(&self.state.source) == Ok(true) {
             self.clear_send_inventory();
-            self.info("PQ testnet payments select mature transparent outputs during signing.");
+            self.info("PQ testnet payments select available funds from the chosen pool during signing.");
             return;
         }
         if self.inputs_scan_inflight || self.is_busy() {
@@ -1593,6 +1593,18 @@ impl GuiApp {
                 self.state.source.account,
                 &secret,
             ),
+            Ok(true) if state::source_is_shielded(&self.state.source) => {
+                backend::wallet_pq_address(
+                    &wallet,
+                    &self.state.source.profile,
+                    self.state.source.account,
+                    &secret,
+                )
+                .map(|mut spec| {
+                    spec.args.extend(["--type".into(), "private".into()]);
+                    spec
+                })
+            }
             Ok(true) => {
                 self.error("private receive addresses are not supported by the PQ testnet wallet");
                 return;
@@ -1881,7 +1893,8 @@ impl GuiApp {
         source: &ChainSource,
         secret: &Zeroizing<String>,
     ) {
-        if self.send_mode != backend::FundingPool::Transparent {
+        let private = self.send_mode == backend::FundingPool::Shielded;
+        if private && !state::source_is_shielded(source) {
             self.error("shielded payments are not supported by the PQ testnet consensus");
             return;
         }
@@ -1939,11 +1952,15 @@ impl GuiApp {
             self.error("network fee exceeds the configured maximum fee");
             return;
         }
-        if amount
-            .checked_add(fee)
-            .is_none_or(|required| required > balance.transparent)
-        {
-            self.error("amount and fee exceed the validated transparent balance");
+        if amount.checked_add(fee).is_none_or(|required| {
+            required
+                > if private {
+                    balance.private
+                } else {
+                    balance.transparent
+                }
+        }) {
+            self.error("amount and fee exceed the validated pool balance");
             return;
         }
         let delta = match backend::parse_u64(self.send_expiry.trim(), "expiry delta") {
@@ -1974,7 +1991,13 @@ impl GuiApp {
             fee,
             expiry,
             secret,
-        );
+        )
+        .map(|mut spec| {
+            if private {
+                spec.args.push("--private-funds".into());
+            }
+            spec
+        });
         self.send_submitted = false;
         self.send_auto_submit = false;
         self.exported_hex.clear();
@@ -2881,9 +2904,12 @@ impl GuiApp {
                 };
                 let index = value
                     .get("index")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("0")
-                    .to_owned();
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_default();
                 let view = AddressView {
                     address: address.to_owned(),
                     kind: if kind == "private" {
@@ -3055,7 +3081,7 @@ impl GuiApp {
                 }
             }
             JobTag::PqSend => {
-                let Some(construct) = ConstructView::parse(&value) else {
+                let Some(mut construct) = ConstructView::parse(&value) else {
                     self.error("PQ payment receipt is incomplete; inspect the wallet reservation and local inbox before retrying.");
                     return;
                 };
@@ -3101,6 +3127,7 @@ impl GuiApp {
                     self.error("PQ payment was not confirmed in the pinned local inbox. Inspect its state and the reservation before retrying.");
                     return;
                 }
+                construct.funding = self.send_mode;
                 self.construct = Some(construct);
                 self.send_submitted = true;
                 self.send_auto_submit = false;
@@ -4654,6 +4681,35 @@ mod tests {
             !send
                 .iter()
                 .any(|label| label == "Scan for spendable outputs")
+        );
+    }
+
+    #[cfg(feature = "pq-shielded-testnet")]
+    #[test]
+    fn pq_send_keeps_shielded_funding_on_a_validated_v5_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../launch/testnet/node.json")).unwrap();
+        manifest["consensus"] = serde_json::json!("pq-testnet-shielded-v5");
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let (profile, _) = monario_node::cli::manifest::profile(&bytes).unwrap();
+        std::fs::write(directory.path().join("node.json"), bytes).unwrap();
+        let send = labels(|app, ui| {
+            configure_scan_source(app);
+            app.state.source.directory = directory.path().display().to_string();
+            app.state.source.profile = profile.iter().map(|byte| format!("{byte:02x}")).collect();
+            app.send_mode = backend::FundingPool::Shielded;
+            app.send(ui);
+            assert_eq!(app.send_mode, backend::FundingPool::Shielded);
+        });
+        assert!(
+            send.iter()
+                .any(|text| text.contains("Withdraw up to four whole notes"))
+        );
+        assert!(
+            !send
+                .iter()
+                .any(|text| text.contains("Choose inputs manually"))
         );
     }
 

@@ -73,7 +73,7 @@ pub(super) fn check_withdrawal(state: &dyn LedgerView, bytes: &[u8], profile: Ha
             index: 0,
         })
         .unwrap();
-    assert_eq!(pool.value.atoms(), 61);
+    assert_eq!(pool.value.atoms(), 40);
     assert_eq!(PoolState::decode(&pool.script).unwrap().count, 6);
     let coin = state
         .coin(&OutPoint {
@@ -93,7 +93,7 @@ pub(super) fn check_withdrawal(state: &dyn LedgerView, bytes: &[u8], profile: Ha
         .unwrap();
     let recipient = key.address().key_commitment();
     assert_eq!(coin.script, [b"MPQO".as_slice(), &recipient].concat());
-    assert_eq!(coin.value.atoms(), 20);
+    assert_eq!(coin.value.atoms(), 41);
 
     // The normal PQ verifier must accept a signed spend of the withdrawn coin.
     use monario_pq_consensus::transaction_auth::{
@@ -102,7 +102,7 @@ pub(super) fn check_withdrawal(state: &dyn LedgerView, bytes: &[u8], profile: Ha
     let effects = TransactionEffects::new(
         vec![Payment {
             key_commitment: recipient,
-            value_atoms: 19,
+            value_atoms: 40,
         }],
         1,
         10,
@@ -218,9 +218,18 @@ pub(super) fn spend(store: &Store, profile: Hash, payout: [u8; 48], height: u64)
         let destination = monario_address::pq::PqAddress::new(Network::Test, profile, payout)
             .unwrap()
             .encode();
+        assert!(
+            history
+                .withdraw_notes(
+                    &[(&key, position), (&key, position)],
+                    &destination,
+                    |_| panic!("duplicate")
+                )
+                .is_err()
+        );
         return history
-            .withdraw_note(&key, position, &destination, |request| {
-                helper("--export-exit", request).ok()
+            .withdraw_notes(&[(&key, position), (&key, 5)], &destination, |request| {
+                helper("--prove-batch", request).ok()
             })
             .unwrap();
     }
@@ -240,7 +249,14 @@ pub(super) fn spend(store: &Store, profile: Hash, payout: [u8; 48], height: u64)
 }
 
 pub(super) fn check_recovery(store: &Store, profile: Hash, expected: u64) {
-    let history = scan(store);
+    let (history, origins) = crate::pq_pool::scan_indexed(store).unwrap();
+    assert_eq!(
+        origins
+            .iter()
+            .map(|(height, _)| *height)
+            .collect::<Vec<_>>(),
+        [2, 3, 4, 4, 5, 5]
+    );
     let amount = |owner: u8| {
         history
             .account_balance(
@@ -256,7 +272,7 @@ pub(super) fn check_recovery(store: &Store, profile: Hash, expected: u64) {
     assert_eq!(amount(2), 0);
     assert_eq!(
         (amount(0), amount(1)),
-        if expected == 61 { (40, 21) } else { (40, 42) }
+        if expected == 40 { (40, 0) } else { (40, 42) }
     );
     let coin = store
         .chain()
@@ -363,4 +379,60 @@ pub(super) fn check_reorg(mut store: Store, now: u64, profile: Hash) {
             },
         )
         .expect("reorg must restore the pre-withdrawal nullifier root");
+}
+
+#[test]
+#[ignore = "requires compiled local spend-membership prover"]
+fn pq_batch_three_and_four_notes() {
+    let profile = [7; 32];
+    let keys = (0..4).map(|i| receiver(profile, i)).collect::<Vec<_>>();
+    let sender = Seed::from_bytes(&[55; 32])
+        .unwrap()
+        .pq_shielded_testnet_outgoing_key(Network::Test, profile, 0)
+        .unwrap();
+    let destination = monario_address::pq::PqAddress::new(Network::Test, profile, [42; 48])
+        .unwrap()
+        .encode();
+    let mut history = History::default();
+    // Synthetic encrypted records exercise proof sizes, not deposit admission.
+    for amount in 1..=4 {
+        let prefix = history
+            .deposit_prefix(
+                &sender,
+                &recipient(profile, amount as u32 - 1),
+                amount,
+                |_| Some(vec![1]),
+            )
+            .unwrap();
+        history
+            .apply_verified(&[b"MPD4".as_slice(), &prefix, b"MPST"].concat())
+            .unwrap();
+    }
+    assert!(
+        history
+            .withdraw_notes(&[(&keys[0], 0), (&keys[0], 1)], &destination, |_| panic!(
+                "wrong key"
+            ))
+            .is_err()
+    );
+    for count in [3, 4] {
+        let positions = (0..count).map(|i| (&keys[i], i as u32)).collect::<Vec<_>>();
+        let tx = history
+            .withdraw_notes(&positions, &destination, |request| {
+                prove("--prove-batch", request)
+            })
+            .unwrap();
+        let (offset, paths, end) = monario_wallet::pq_shielded::batch_layout(&tx).unwrap();
+        assert_eq!(end, tx.len());
+        let mut request = [
+            profile.as_slice(),
+            &root(history.leaves()),
+            &tx[4..offset],
+            &tx[offset + 4..paths],
+        ]
+        .concat();
+        assert_eq!(helper("--verify-batch", &request).unwrap(), b"verified\n");
+        request[104] ^= 1;
+        assert!(helper("--verify-batch", &request).is_err());
+    }
 }

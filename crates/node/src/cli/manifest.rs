@@ -169,7 +169,7 @@ fn build(bytes: &[u8]) -> Result<([u8; 32], Manifest), Error> {
         Consensus::PqTestnetShieldedV5 => {
             if doc.history_blocks.is_some()
                 || doc.script_bytes < 1064
-                || doc.transaction_bytes < 400_000
+                || doc.transaction_bytes < 900_000
             {
                 return Err(Error::Configuration);
             }

@@ -419,8 +419,120 @@ fn deposit(proving: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// One proof binds every hidden amount to the same root and a single public payout.
+fn batch(proving: bool) -> Result<(), Box<dyn Error>> {
+    let mut reader = std::io::stdin().lock();
+    let profile_id = read::<32>(&mut reader)?;
+    let anchor = read::<32>(&mut reader)?;
+    let parent = read::<32>(&mut reader)?;
+    let debit = u64::from_be_bytes(read(&mut reader)?);
+    let payout = read::<48>(&mut reader)?;
+    let count = read::<1>(&mut reader)?[0] as usize;
+    if !(2..=4).contains(&count) {
+        return Err("invalid batch size".into());
+    }
+    let nfs = (0..count)
+        .map(|_| read::<32>(&mut reader))
+        .collect::<Result<Vec<_>, _>>()?;
+    if nfs.windows(2).any(|w| w[0] >= w[1]) {
+        return Err("noncanonical nullifiers".into());
+    }
+    let builder = CircuitBuilder::new();
+    let profile = public_digest(&builder);
+    let root = public_digest(&builder);
+    let total = builder.add_inout();
+    let destination = public_digest(&builder);
+    let binding = hash(*b"MEB5", &[&parent, &payout, &[count as u8]]);
+    let mut sum = builder.add_constant_64(0);
+    let mut notes = Vec::new();
+    for _ in 0..count {
+        let input = add_note(&builder, profile, true, false);
+        let nf = public_digest(&builder);
+        let (computed, siblings, directions) = add_membership(&builder, input.commitment);
+        assert_digest(&builder, "membership", computed, root);
+        let mut position = builder.add_constant_64(0);
+        for (level, &direction) in directions.iter().enumerate() {
+            position = builder.bxor(position, builder.shr(direction, 63 - level as u32));
+        }
+        let mut parts = profile.to_vec();
+        parts.extend(input.secret.expect("input"));
+        parts.extend(input.commitment);
+        parts.push(position);
+        assert_digest(
+            &builder,
+            "nullifier",
+            hash_wires(&builder, nullifier::DOMAIN, &parts, 104),
+            nf,
+        );
+        let (next, carry) = builder.iadd(sum, input.amount);
+        assert_no_u64_overflow(&builder, "batch_sum", carry);
+        sum = next;
+        notes.push((input, nf, siblings, directions));
+    }
+    builder.assert_eq("exact_debit", sum, total);
+    let circuit = builder.build();
+    let verifier = ZKVerifier::<Sha256HashSuite>::setup(circuit.constraint_system().clone(), 1)?;
+    let proof = if proving {
+        let mut witness = circuit.new_witness_filler();
+        fill_digest(profile, profile_id, &mut witness);
+        fill_digest(root, anchor, &mut witness);
+        witness[total] = Word(debit);
+        fill_digest(destination, binding, &mut witness);
+        for ((input, nf, siblings, directions), value) in notes.into_iter().zip(&nfs) {
+            fill_digest(nf, *value, &mut witness);
+            let position = u32::from_be_bytes(read(&mut reader)?);
+            let amount = u64::from_be_bytes(read(&mut reader)?);
+            fill_input_note(
+                &input,
+                amount,
+                &read(&mut reader)?,
+                &read(&mut reader)?,
+                &mut witness,
+            );
+            fill_words(&siblings, &read::<1024>(&mut reader)?, &mut witness);
+            for (level, wire) in directions.into_iter().enumerate() {
+                witness[wire] = Word(u64::from((position >> level) & 1) << 63);
+            }
+        }
+        circuit.populate_wire_witness(&mut witness)?;
+        let witness = witness.into_value_vec();
+        circuit.constraint_system().verify(&witness)?;
+        let prover = ZKProver::<OptimalPackedB128, Sha256HashSuite>::setup(&verifier)?;
+        let mut transcript = ProverTranscript::new(StdChallenger::default());
+        prover.prove(&witness, rand::rng(), &mut transcript)?;
+        transcript.finalize()
+    } else {
+        let mut proof = Vec::new();
+        reader.take(850001).read_to_end(&mut proof)?;
+        proof
+    };
+    if proof.len() > 850000 {
+        return Err("batch proof too large".into());
+    }
+    let words = |d: &[u8; 32]| bytes_to_words(d).into_iter().map(|v| Word(u64::from(v)));
+    let mut public: Vec<_> = words(&profile_id)
+        .chain(words(&anchor))
+        .chain([Word(debit)])
+        .chain(words(&binding))
+        .collect();
+    for nf in &nfs {
+        public.extend(words(nf));
+    }
+    let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.clone());
+    verifier.verify(&public, &mut transcript)?;
+    transcript.finalize()?;
+    if proving {
+        std::io::stdout().write_all(&proof)?;
+    } else {
+        println!("verified");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     match std::env::args().nth(1).as_deref() {
+        Some("--prove-batch") => return batch(true),
+        Some("--verify-batch") => return batch(false),
         Some("--prove-deposit") => return deposit(true),
         Some("--verify-deposit") => return deposit(false),
         _ => {}
