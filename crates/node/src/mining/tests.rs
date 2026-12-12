@@ -337,6 +337,21 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
         wallet.reservations().unwrap()[&payment.reservation].expose_transaction(),
         Some(transaction_bytes.as_slice())
     );
+    let private = include_bytes!("../../../v6/tests/fixtures/private-v6.bin");
+    let mut altered = transaction_bytes.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    for invalid in [
+        private.to_vec(),
+        [transaction_bytes.as_slice(), private.as_slice()].concat(),
+        altered,
+    ] {
+        assert!(matches!(
+            node.submit_transaction(invalid, clock(1)),
+            Err(crate::Error::Transaction)
+        ));
+        assert!(node.mempool().is_empty());
+        assert_eq!(node.source().chain().unwrap().tip(), id);
+    }
     let transaction_id = node
         .submit_transaction(transaction_bytes.clone(), clock(1))
         .unwrap();
@@ -411,6 +426,12 @@ fn pq_testnet_verifier_mines_and_commits_a_pq_spend() {
         balance.spendable.atoms(),
         900 + second_coinbase.outputs[0].value.atoms()
     );
+    assert!(matches!(
+        node.submit_transaction(transaction_bytes, clock(2)),
+        Err(crate::Error::Transaction)
+    ));
+    assert!(node.mempool().is_empty());
+    assert_eq!(node.source().chain().unwrap().tip(), id);
 }
 #[cfg(feature = "pq-testnet")]
 #[test]

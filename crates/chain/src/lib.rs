@@ -1090,7 +1090,10 @@ impl<V: TransactionVerifier> Chain<V> {
                 },
             )
             .map_err(Error::Transaction)?;
-        if tx.has_shielded_bundle {
+        // Only the historical V6 consensus ID admits Ironwood ledger effects.
+        if tx.has_shielded_bundle
+            || (tx.ironwood.is_some() && self.verifier.consensus_id() != [0; 32])
+        {
             return Err(Error::UnsupportedShielded);
         }
         let coinbase = tx.coinbase_height.is_some();

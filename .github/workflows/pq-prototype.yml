@@ -92,6 +92,10 @@ jobs:
         run: cargo +"$RUSTUP_TOOLCHAIN" check --locked -p monario-node --features pq-testnet
         shell: bash
 
+      - name: Check Ironwood isolation and V6 balance conservation
+        run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-chain --lib -- non_v6_consensus_rejects_ironwood transparent_shielded_transfers_conserve_supply
+        shell: bash
+
       - name: Run focused PQ node tests
         run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-node --features pq-testnet pq_ -- --test-threads=1
         shell: bash

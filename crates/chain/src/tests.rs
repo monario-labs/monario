@@ -14,6 +14,7 @@ pub(super) struct FixtureTx {
 }
 #[derive(Default)]
 pub(super) struct FixtureVerifier {
+    consensus: Hash,
     pub(super) transactions: RefCell<BTreeMap<u64, FixtureTx>>,
     pub(super) calls: std::cell::Cell<usize>,
 }
@@ -29,6 +30,9 @@ fn fixture_commit(parent: Hash, height: u64, ids: &[(Hash, Hash)]) -> Hash {
     hash_domain(b"fixture-commit", &[&parent, &height.to_le_bytes(), &data])
 }
 impl TransactionVerifier for FixtureVerifier {
+    fn consensus_id(&self) -> Hash {
+        self.consensus
+    }
     fn transaction_length(&self, bytes: &[u8]) -> Result<usize, TransactionError> {
         if bytes.len() >= 8 {
             Ok(8)
@@ -1017,6 +1021,55 @@ fn shielded_pool_nullifiers_anchors_and_tree_undo() {
     assert!(!reverted.has_anchor(&new_root));
     reverted.apply(&delta, false).unwrap();
     assert_eq!(reverted.shielded().root(), new_root);
+}
+
+#[test]
+fn non_v6_consensus_rejects_ironwood_before_staging_effects() {
+    let verifier = FixtureVerifier {
+        consensus: [1; 32],
+        ..Default::default()
+    };
+    let mut c = Chain::new(config(), root(), verifier).unwrap();
+    cb(&c, 1, 1, 100);
+    let one = add(&mut c, root().id, 1045, &[1]).id;
+    cb(&c, 2, 2, 0);
+    let two = add(&mut c, one, 1090, &[2]).id;
+    cb(&c, 3, 3, 0);
+    spend(&c, 30, &[1], &[]);
+    let anchor = c.ledger().shielded().root();
+    let shield = transactions::VerifiedIronwood {
+        value_balance: -100,
+        anchor,
+        nullifiers: vec![[1; 32]],
+        commitments: vec![[1; 32]],
+    };
+    c.verifier
+        .transactions
+        .borrow_mut()
+        .get_mut(&30)
+        .unwrap()
+        .ironwood = Some(shield);
+    assert!(matches!(
+        c.check_pending_transaction(&30_u64.to_le_bytes()),
+        Err(Error::UnsupportedShielded)
+    ));
+    assert_eq!(
+        c.submit_checked(
+            block(&c, two, 1135, &[3, 30]),
+            1135,
+            &mut FixturePow::default()
+        ),
+        Err(Error::UnsupportedShielded)
+    );
+    assert_eq!(c.tip(), two);
+    assert_eq!(c.ledger().supply().atoms(), 100);
+    assert_eq!(c.ledger().shielded().root(), anchor);
+    assert!(!c.ledger().has_nullifier(&[1; 32]));
+    let original = OutPoint {
+        transaction: tx_id(1),
+        index: 0,
+    };
+    assert_eq!(c.ledger().coin(&original).unwrap().value.atoms(), 100);
 }
 
 #[test]
