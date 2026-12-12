@@ -1,5 +1,7 @@
 //! Testnet-only ML-KEM receiver derivation and encrypted note recovery.
 
+mod nullifier;
+
 use hpke::{
     Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
     kdf::KdfShake128, kem::MlKem768,
@@ -302,6 +304,44 @@ pub struct PqShieldedEncryptedOutput {
 }
 
 impl PqShieldedEncryptedOutput {
+    const ENCAP: usize = 1088;
+    const TAG: usize = 16;
+    const SIZE: usize = 1 + 32 + 2 * (Self::ENCAP + Self::TAG) + NOTE_BYTES + OUTGOING_NOTE_BYTES;
+
+    /// Encode the experimental v1 output used by the proof transcript.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(Self::SIZE);
+        bytes.push(1);
+        bytes.extend_from_slice(&self.commitment);
+        bytes.extend_from_slice(&self.recipient_encapsulated_key);
+        bytes.extend_from_slice(&self.recipient_ciphertext);
+        bytes.extend_from_slice(&self.outgoing_encapsulated_key);
+        bytes.extend_from_slice(&self.outgoing_ciphertext);
+        bytes
+    }
+
+    /// Decode framing only. Opening each ciphertext authenticates its contents.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::SIZE || bytes[0] != 1 {
+            return Err(Error::Crypto);
+        }
+        let (commitment, rest) = bytes[1..].split_at(32);
+        let (recipient_key, rest) = rest.split_at(Self::ENCAP);
+        let (recipient, rest) = rest.split_at(NOTE_BYTES + Self::TAG);
+        let (outgoing_key, outgoing) = rest.split_at(Self::ENCAP);
+        for key in [recipient_key, outgoing_key] {
+            <<MlKem768 as KemTrait>::EncappedKey as Deserializable>::from_bytes(key)
+                .map_err(|_| Error::Crypto)?;
+        }
+        Ok(Self {
+            commitment: commitment.try_into().map_err(|_| Error::Crypto)?,
+            recipient_encapsulated_key: recipient_key.to_vec(),
+            recipient_ciphertext: recipient.to_vec(),
+            outgoing_encapsulated_key: outgoing_key.to_vec(),
+            outgoing_ciphertext: outgoing.to_vec(),
+        })
+    }
+
     /// Return the public note commitment.
     pub fn commitment(&self) -> [u8; 32] {
         self.commitment
@@ -354,6 +394,20 @@ impl PqShieldedTestnetKey {
     /// Borrow the local spend preimage for a shielded transaction witness.
     pub fn spend_secret(&self) -> &[u8; 32] {
         &self.spend_secret
+    }
+
+    /// Derive the experimental spend identifier at the authenticated leaf position.
+    pub fn nullifier(&self, note: &PqShieldedNote, position: u32) -> Result<[u8; 32], Error> {
+        if note.profile != self.profile || note.spend_key_commitment != self.spend_key_commitment()
+        {
+            return Err(Error::Crypto);
+        }
+        Ok(nullifier::derive(
+            &self.profile,
+            &self.spend_secret,
+            &note.commitment(),
+            position,
+        ))
     }
 
     /// Decrypt one note bound to this profile, output index, and commitment.
@@ -711,6 +765,14 @@ mod tests {
         let encrypted = outgoing.encrypt_output(9, &recipient, amount).unwrap();
         let second_encrypted = outgoing.encrypt_output(9, &recipient, amount).unwrap();
         assert_ne!(encrypted.commitment(), second_encrypted.commitment());
+        let bytes = encrypted.encode();
+        assert_eq!(bytes.len(), 2353);
+        assert!(PqShieldedEncryptedOutput::decode(&bytes[..2352]).is_err());
+        let mut malformed = bytes.clone();
+        malformed[0] = 2;
+        assert!(PqShieldedEncryptedOutput::decode(&malformed).is_err());
+        let encrypted = PqShieldedEncryptedOutput::decode(&bytes).unwrap();
+        assert_eq!(encrypted.encode(), bytes);
         let commitment = encrypted.commitment();
         let (recipient_encapsulated_key, recipient_ciphertext) = encrypted.recipient_ciphertext();
         let (outgoing_encapsulated_key, outgoing_ciphertext) = encrypted.outgoing_ciphertext();
@@ -731,6 +793,13 @@ mod tests {
                 outgoing_ciphertext,
             )
             .unwrap();
+        let nf = receiver.nullifier(&received, 1).unwrap();
+        assert_eq!(nf, receiver.nullifier(&received, 1).unwrap());
+        assert_ne!(nf, receiver.nullifier(&received, 0x80000001).unwrap());
+        let other = seed
+            .pq_shielded_testnet_key(Network::Test, profile, 3, Scope::External, 8)
+            .unwrap();
+        assert!(other.nullifier(&received, 1).is_err());
         assert_eq!(received.amount(), amount);
         assert_eq!(sent.amount(), amount);
         assert_eq!(received.rho(), sent.rho());

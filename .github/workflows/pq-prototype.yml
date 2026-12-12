@@ -105,7 +105,7 @@ jobs:
         shell: bash
 
       - name: Run PQ shielded wallet receiver tests
-        run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet --features pq-shielded-testnet pq_shielded::tests --lib
+        run: cargo +"$RUSTUP_TOOLCHAIN" test --locked -p monario-wallet --features pq-shielded-testnet pq_shielded --lib --test pq_shielded_interop
         shell: bash
 
       - name: Run PQ wallet address persistence tests
@@ -219,7 +219,7 @@ jobs:
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-public-profile
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-output-ciphertext
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-output-commitment
-          for case in --wrong-secret --invalid-membership --invalid-balance; do
+          for case in --zero-output --wide-secret --wrong-position --wrong-secret --invalid-membership --invalid-balance; do
             if cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- "$case"; then
               echo "invalid witness unexpectedly accepted: $case" >&2
               exit 1

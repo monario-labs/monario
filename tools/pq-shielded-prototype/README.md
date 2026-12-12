@@ -31,7 +31,7 @@ before using these results.
 
 ## Unified transaction relation experiment
 
-The `spend-membership` binary proves a single one-input/two-output transaction
+The `spend-membership` binary exercises a one-input/two-output transaction
 relation: the input note opens to a hidden amount and spend-secret preimage; the
 nullifier is derived from that preimage and chain profile; the input commitment
 belongs to a depth-32 SHA-256 Merkle tree; two output commitments bind hidden
@@ -60,6 +60,21 @@ cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.tom
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-output-ciphertext
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-output-commitment
 ```
+
+The fixture starts with one synthetic note, reconstructs the public statement
+from the chain context and encoded outputs, and verifies two chained spends.
+The second spends the note decrypted by the other recipient at leaf 2. Each
+step rejects replay, restores an in-memory snapshot and reapplies the verified
+spend. This does not exercise persistent node storage or a network.
+
+The wallet and fixture share the experimental nullifier encoding
+`SHA256(MNF2 || profile || spend_secret || input_commitment || position_be32)`.
+The circuit takes position bits from the membership path, leaf level first.
+The previous MNF1 used the public spend-key commitment and sender-known rho,
+allowing the sender to predict the identifier. MNF2 requires the private
+preimage and separates identical commitments at different positions.
+`--wrong-position`, `--wide-secret` and `--zero-output` must fail witness checks.
+The wallet interoperability test exchanges encrypted records in both directions.
 
 The public-claim mutation cases generate a valid proof, change one public
 nullifier or chain-profile word before verification, and require the verifier
