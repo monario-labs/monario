@@ -6,10 +6,48 @@ SHA-256 relation for note commitments, spend-key preimages, nullifiers, Merkle
 membership, and balanced amounts. See the sections below for the exact limits
 of each experiment.
 
-This is **not a valid Monario transaction or a consensus implementation**.
-These formats and relations are test-only. They are not integrated with
-Monario consensus, wallet scanning, transaction validation, or double-spend
-state. They must not be used to hold or move funds.
+**Test fixtures only.** The shipped node rejects these transactions. The
+separate node process test below uses its own validation profile, temporary
+databases and disposable keys. Never fund these outputs.
+
+## Two-node persistence test
+
+Run from the repository root with the default Cargo target directories.
+
+```powershell
+cargo +1.99.1 build --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership
+cargo +1.96.1 test --locked -p monario-node --features pq-testnet --lib -- --exact mining::tests::pq_shielded_two_nodes_persist_deposit_private_spend_and_withdrawal --ignored --nocapture
+```
+
+Two independent test processes run the node, pinned PQ transport, mempool,
+RandomX mining and SQLite chain store. The test verifier implements a bounded
+pool as a rolling UTXO. Each replacement spends the preceding output, preserves
+the pool ID, appends two commitments and records one spent nullifier. The proof
+helper receives the validator's chain profile, reconstructed anchor, pool ID and
+transaction record. Both nodes verify locally. No proof acceptance flag travels
+over the network.
+
+| Block | Test operation | Pool atoms |
+| --- | --- | ---: |
+| 1 | Mine transparent reward | 0 |
+| 2 | Sign a deposit of 42 with ML-DSA under a distinct deposit domain, plus change and a separate 10-atom funding fee | 42 |
+| 3 | Spend the deposited note into encrypted notes of 20 and 21, paying 1 fee | 41 |
+| 4 | Spend the recovered 21 into two notes of 5, a transparent payout of 10 and 1 fee | 30 |
+
+The public circuit debit includes the withdrawal and the one-atom fee. The
+transcript binds the payout key, pool ID and encoded ciphertexts. The test
+reopens both stores, compares tips, checks replay rejection and verifies an
+ML-DSA spend of the payout without broadcasting that extra transaction.
+
+This deliberately small profile **cannot launch**. Each deposit starts a
+separate publicly traceable pool. The deposit discloses the key commitment
+and rho. The two spends are generated together with temporary keys, and the
+fixture rejects further spends, leaving the remaining 30 atoms inaccessible.
+A shared persistent tree, wallet recovery and scanning, authenticated expiry,
+bounded in-process verification, reorg and crash recovery tests, and
+independent proof-system review remain open. The proof helper runs as a local
+test subprocess and its fixed proof length depends on the pinned circuit.
+The CLI, GUI and existing testnet profiles do not enable this verifier.
 
 Run the balanced proof and verifier:
 
@@ -106,8 +144,7 @@ reorg behavior, match Monario's deployed private-pool format, or provide
 security against malicious circuits. The sender can still create ciphertext
 that fails receiver-side commitment checking because that relation is not
 proved. The spend preimage scheme, SHA-256 tree, and Binius64 setup parameters
-require independent cryptographic review. No Monario consensus or wallet code
-uses this circuit.
+require independent cryptographic review. Only the isolated node test uses this circuit for validation.
 
 ## Isolated encrypted-note recovery experiment
 

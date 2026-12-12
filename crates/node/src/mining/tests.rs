@@ -747,6 +747,9 @@ fn pq_testnet_nodes_sync_mined_block_over_pq_only_transport() {
 }
 
 #[cfg(feature = "pq-testnet")]
+mod bridge;
+
+#[cfg(feature = "pq-testnet")]
 #[test]
 fn pq_testnet_node_process_worker() {
     use crate::transport::{PqIdentity, PqPeerTarget, PqTcpConfig, PqTcpDriver, pq_tls};
@@ -760,6 +763,9 @@ fn pq_testnet_node_process_worker() {
     let Ok(role) = std::env::var("MONAR_PQ_NODE_PROCESS_ROLE") else {
         return;
     };
+    let bridge_mode = std::env::var("MONAR_PQ_BRIDGE_TEST").as_deref() == Ok("yes");
+    let mut records = Vec::new();
+    let mut last_spend = 0;
     let dir = PathBuf::from(std::env::var_os("MONAR_PQ_NODE_PROCESS_DIR").unwrap());
     let profile_path = PathBuf::from(std::env::var_os("MONAR_PQ_NODE_PROCESS_PROFILE").unwrap());
     let profile: [u8; 32] = fs::read(profile_path).unwrap().try_into().unwrap();
@@ -805,7 +811,11 @@ fn pq_testnet_node_process_worker() {
     config.initial_bits = 0x207f_ffff;
     config.pow_limit_bits = 0x207f_ffff;
     config.coinbase_maturity = 1;
-    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+    if bridge_mode {
+        config.limits.block_bytes = 450_000;
+        config.limits.transaction_bytes = 400_000;
+    }
+    let verifier = bridge::Verifier::new(profile, bridge_mode);
     let store = DurableChain::open(
         &dir.join("chain.sqlite"),
         config,
@@ -904,7 +914,9 @@ fn pq_testnet_node_process_worker() {
                         .map_err(|_| crate::Error::Mining)?;
                     mined = true;
                 }
-                if height == 1 && !mined_payment && !node.mempool().is_empty() {
+                if ((height == 1 && !mined_payment) || (bridge_mode && (2..4).contains(&height)))
+                    && !node.mempool().is_empty()
+                {
                     let work = node
                         .prepare_work_with_coinbase(clock.unix_seconds, clock, 0, |plan| {
                             monario_pq_consensus::transaction_auth::encode_coinbase(
@@ -929,6 +941,7 @@ fn pq_testnet_node_process_worker() {
                     };
                     node.submit_work(&work, nonce, clock)
                         .map_err(|_| crate::Error::Mining)?;
+                    if bridge_mode { eprintln!("Mined block {}", height + 1); }
                     mined_payment = true;
                 }
             } else if height >= 1 && !submitted_payment {
@@ -965,16 +978,22 @@ fn pq_testnet_node_process_worker() {
                         0,
                     )
                     .map_err(|_| crate::Error::Mining)?;
+                let (destination, amount) = if bridge_mode {
+                    records = bridge::generate(profile, verified.id, recipient);
+                    (bridge::lock(&records[..64]), 42)
+                } else {
+                    (recipient, 100)
+                };
                 let effects = monario_pq_consensus::transaction_auth::TransactionEffects::new(
                     vec![
                         monario_pq_consensus::transaction_auth::Output {
-                            key_commitment: recipient,
-                            value_atoms: 100,
+                            key_commitment: destination,
+                            value_atoms: amount,
                         },
                         monario_pq_consensus::transaction_auth::Output {
                             key_commitment: payout,
                             value_atoms: previous_value
-                                .checked_sub(110)
+                                .checked_sub(amount + 10)
                                 .ok_or(crate::Error::Mining)?,
                         },
                     ],
@@ -984,7 +1003,7 @@ fn pq_testnet_node_process_worker() {
                 .map_err(|_| crate::Error::Mining)?;
                 let authorization = monario_pq_consensus::transaction_auth::Authorization::sign(
                     key.signing_key(),
-                    profile,
+                    if bridge_mode { bridge::deposit_profile(profile) } else { profile },
                     verified.id,
                     0,
                     &effects,
@@ -1000,6 +1019,14 @@ fn pq_testnet_node_process_worker() {
                 )
                 .and_then(|transaction| transaction.encode())
                 .map_err(|_| crate::Error::Mining)?;
+                let transaction = if bridge_mode {
+                    assert!(node.submit_transaction(transaction.clone(), clock).is_err());
+                    let deposit = bridge::deposit(&records, &transaction);
+                    let mut altered = deposit.clone();
+                    altered[4] ^= 1;
+                    assert!(node.submit_transaction(altered, clock).is_err());
+                    deposit
+                } else { transaction };
                 node.submit_transaction(transaction, clock)
                     .map_err(|error| {
                         eprintln!("{role} worker rejected its test payment: {error:?}");
@@ -1007,35 +1034,61 @@ fn pq_testnet_node_process_worker() {
                     })?;
                 submitted_payment = true;
             }
-            if role == "right" && height >= 2 {
+            if role == "right" && bridge_mode && (2..4).contains(&height) && last_spend != height {
+                let chain = node.source().chain().unwrap();
+                let block = node.source().stored_block(chain.tip()).unwrap();
+                let spend = bridge::spend(&records, &block.transactions[1], height);
+                let mut altered = spend.clone();
+                altered[if height == 2 { 36 + 7 } else { 36 + 8 }] ^= 1;
+                assert!(node.submit_transaction(altered, clock).is_err());
+                if height == 3 {
+                    // Both the original and modified amounts fit the available pool.
+                    // Only the original debit and payout are bound to this proof.
+                    let mut wrong_amount = spend.clone();
+                    wrong_amount[43] ^= 1;
+                    assert!(node.submit_transaction(wrong_amount, clock).is_err());
+                }
+                assert!(monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile)
+                    .unwrap().transaction_length(&spend).is_err());
+                node.submit_transaction(spend.clone(), clock).expect("valid pool spend");
+                assert!(node.submit_transaction(spend, clock).is_err());
+                eprintln!("Submitted pool spend after block {height}");
+                last_spend = height;
+            }
+            if role == "right" && height >= if bridge_mode { 4 } else { 2 } {
                 let chain = node.source().chain().map_err(|_| crate::Error::Storage)?;
                 let block = node
                     .source()
                     .stored_block(chain.tip())
                     .map_err(|_| crate::Error::Storage)?;
-                let received_payment = block.transactions.iter().any(|raw| {
-                    if !raw.starts_with(b"MPST") {
-                        return false;
-                    }
-                    let Ok(transaction) =
-                        monario_pq_consensus::transaction_auth::SpendTransaction::decode(raw)
-                    else {
-                        return false;
-                    };
-                    let Ok(transaction_id) = transaction.id() else {
-                        return false;
-                    };
-                    chain
-                        .ledger()
-                        .coin(&monario_chain::ledger::OutPoint {
-                            transaction: transaction_id,
-                            index: 0,
-                        })
-                        .is_some_and(|coin| {
-                            coin.script == [b"MPQO".as_slice(), &recipient].concat()
-                                && coin.value.atoms() == 100
-                        })
-                });
+                let received_payment = if bridge_mode {
+                    bridge::check_withdrawal(chain.ledger(), &block.transactions[1], profile);
+                    true
+                } else {
+                    block.transactions.iter().any(|raw| {
+                        if !raw.starts_with(b"MPST") {
+                            return false;
+                        }
+                        let Ok(transaction) =
+                            monario_pq_consensus::transaction_auth::SpendTransaction::decode(raw)
+                        else {
+                            return false;
+                        };
+                        let Ok(transaction_id) = transaction.id() else {
+                            return false;
+                        };
+                        chain
+                            .ledger()
+                            .coin(&monario_chain::ledger::OutPoint {
+                                transaction: transaction_id,
+                                index: 0,
+                            })
+                            .is_some_and(|coin| {
+                                coin.script == [b"MPQO".as_slice(), &recipient].concat()
+                                    && coin.value.atoms() == 100
+                            })
+                    })
+                };
                 fs::write(
                     &result_path,
                     serde_json::to_vec(&serde_json::json!({
@@ -1056,6 +1109,18 @@ fn pq_testnet_node_process_worker() {
 #[cfg(feature = "pq-testnet")]
 #[test]
 fn pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport() {
+    run_payment_nodes(false);
+}
+
+#[cfg(feature = "pq-testnet")]
+#[test]
+#[ignore = "requires the isolated spend-membership executable"]
+fn pq_shielded_two_nodes_persist_deposit_private_spend_and_withdrawal() {
+    run_payment_nodes(true);
+}
+
+#[cfg(feature = "pq-testnet")]
+fn run_payment_nodes(bridge_mode: bool) {
     use std::{
         fs,
         net::{SocketAddr, TcpListener},
@@ -1085,7 +1150,11 @@ fn pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport() {
     config.initial_bits = 0x207f_ffff;
     config.pow_limit_bits = 0x207f_ffff;
     config.coinbase_maturity = 1;
-    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new([9; 32]).unwrap();
+    if bridge_mode {
+        config.limits.block_bytes = 450_000;
+        config.limits.transaction_bytes = 400_000;
+    }
+    let verifier = bridge::Verifier::new([9; 32], bridge_mode);
     let initialized = DurableChain::open(
         &left_dir.path().join("chain.sqlite"),
         config.clone(),
@@ -1109,6 +1178,7 @@ fn pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport() {
         Command::new(&exe)
             .args(["--exact", WORKER, "--nocapture"])
             .env("MONAR_PQ_NODE_PROCESS_ROLE", role)
+            .env("MONAR_PQ_BRIDGE_TEST", if bridge_mode { "yes" } else { "no" })
             .env("MONAR_PQ_NODE_PROCESS_DIR", dir)
             .env("MONAR_PQ_NODE_PROCESS_PROFILE", &profile_path)
             .env("MONAR_PQ_NODE_PROCESS_ADDRESS", address.to_string())
@@ -1117,7 +1187,7 @@ fn pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport() {
             .env("MONAR_PQ_NODE_PROCESS_RESULT", &result_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(if bridge_mode { Stdio::inherit() } else { Stdio::piped() })
             .spawn()
             .unwrap()
     };
@@ -1131,7 +1201,7 @@ fn pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport() {
         thread::sleep(Duration::from_millis(25));
     }
     let mut right = worker("right", right_dir.path());
-    let right_status = wait(&mut right, Duration::from_secs(180));
+    let right_status = wait(&mut right, Duration::from_secs(if bridge_mode { 360 } else { 180 }));
     if right_status.is_none_or(|status| !status.success()) {
         let _ = right.kill();
         let right_output = right.wait_with_output().ok();
@@ -1155,23 +1225,35 @@ fn pq_testnet_two_node_processes_relay_a_payment_over_pinned_transport() {
     }
     let result: serde_json::Value =
         serde_json::from_slice(&fs::read(&result_path).unwrap()).unwrap();
-    assert_eq!(result["height"], 2);
+    assert_eq!(result["height"], if bridge_mode { 4 } else { 2 });
     assert!(result["received_payment"].as_bool().unwrap_or(false));
     let profile_verifier =
-        monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+        bridge::Verifier::new(profile, bridge_mode);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let right_chain = DurableChain::open(
         &right_dir.path().join("chain.sqlite"),
-        config,
+        config.clone(),
         root(),
         profile_verifier,
         now,
     );
     let right_chain = right_chain.expect("synced node chain did not reopen");
-    assert_eq!(right_chain.chain().unwrap().height(), 2);
+    assert_eq!(right_chain.chain().unwrap().height(), if bridge_mode { 4 } else { 2 });
+    if bridge_mode {
+        let left_chain = DurableChain::open(
+            &left_dir.path().join("chain.sqlite"), config, root(),
+            bridge::Verifier::new(profile, true), now,
+        ).unwrap();
+        for store in [&left_chain, &right_chain] {
+            let chain = store.chain().unwrap();
+            assert_eq!(serde_json::json!(chain.tip()), result["tip"]);
+            let block = store.stored_block(chain.tip()).unwrap();
+            bridge::check_withdrawal(chain.ledger(), &block.transactions[1], profile);
+        }
+    }
 }
 
 #[test]

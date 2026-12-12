@@ -427,6 +427,9 @@ impl<'a> PqTlsStream<'a> {
     }
 
     fn drive_auth(&mut self) -> io::Result<bool> {
+        if matches!(self.state, AuthState::Ready) {
+            return Ok(true);
+        }
         if self.started.elapsed() >= HANDSHAKE_TIMEOUT {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -634,6 +637,11 @@ impl Write for PqTlsStream<'_> {
         }
         let written = self.connection.writer().write(input)?;
         self.poll_tls()?;
+        // A full TLS send buffer cannot accept plaintext yet. Connection::poll
+        // treats a zero-length write as EOF, so retain the frame for retry.
+        if written == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         Ok(written)
     }
 
@@ -899,6 +907,17 @@ mod tests {
                 thread::yield_now();
             }
             assert_eq!(&request, b"ping");
+            // A slow proof check can outlast the handshake deadline.
+            stream.started = Instant::now() - HANDSHAKE_TIMEOUT;
+            let mut record = vec![0; 400_000];
+            process_read_exact(&mut stream, &mut record);
+            assert!(record.iter().all(|byte| *byte == 7));
+            stream.connection.set_buffer_limit(Some(0));
+            assert_eq!(
+                stream.write(b"pong").unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            stream.connection.set_buffer_limit(Some(65536));
             let mut sent = 0;
             while sent < 4 {
                 match stream.write(&b"pong"[sent..]) {
@@ -934,6 +953,7 @@ mod tests {
             assert!(Instant::now() < deadline, "PQ client authentication timed out");
             thread::yield_now();
         }
+        process_write_all(&mut client, &vec![7; 400_000]);
         let mut response = [0; 4];
         loop {
             match client.read(&mut response) {

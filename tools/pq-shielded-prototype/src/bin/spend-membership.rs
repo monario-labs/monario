@@ -1,4 +1,8 @@
-use std::{error::Error, time::Instant};
+use std::{
+    error::Error,
+    io::{Read, Write},
+    time::Instant,
+};
 
 use binius_circuits::sha256::sha256_fixed;
 use binius_core::word::Word;
@@ -274,40 +278,108 @@ struct VerifiedSpend {
     outputs: [[u8; 32]; 2],
 }
 
-const PROFILE: [u8; 32] = [0x54; 32];
+// Test-only binary protocol. A public debit is fee + transparent withdrawal.
+struct Bridge {
+    profile: [u8; 32],
+    pool_id: [u8; 32],
+    payout: [u8; 48],
+}
+
+fn bridge_digest(pool_id: &[u8; 32], payout: &[u8; 48], bundle: &[u8; 32]) -> [u8; 32] {
+    hash(*b"MBR3", &[pool_id, payout, bundle])
+}
+
+fn verify_bridge(verifier: &ZKVerifier<Sha256HashSuite>) -> Result<(), Box<dyn Error>> {
+    let mut data = Vec::new();
+    std::io::stdin().take(400_001).read_to_end(&mut data)?;
+    if data.len() != 96 + 88 + 2 * 2353 + 385776 {
+        return Err("invalid bridge framing".into());
+    }
+    let outputs = [
+        note_encryption::EncryptedOutput::decode(&data[184..2537])?,
+        note_encryption::EncryptedOutput::decode(&data[2537..4890])?,
+    ];
+    let digest = bridge_digest(
+        data[64..96].try_into()?,
+        data[104..152].try_into()?,
+        &encrypted_bundle_digest(&outputs),
+    );
+    let words = |bytes: &[u8]| {
+        bytes_to_words(bytes)
+            .into_iter()
+            .map(|v| Word(u64::from(v)))
+    };
+    let mut public: Vec<_> = words(&data[..32]).collect();
+    for output in &outputs {
+        public.extend(words(&output.commitment));
+    }
+    public.push(Word(u64::from_be_bytes(data[96..104].try_into()?)));
+    public.extend(words(&data[152..184]));
+    public.extend(words(&data[32..64]));
+    public.extend(words(&digest));
+    let mut transcript = VerifierTranscript::new(StdChallenger::default(), data[4890..].to_vec());
+    verifier.verify(&public, &mut transcript)?;
+    transcript.finalize()?;
+    println!("verified");
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let mut bridge = Bridge {
+        profile: [0x54; 32],
+        pool_id: [0; 32],
+        payout: [0; 48],
+    };
+    let exporting = std::env::args().any(|arg| arg == "--export-bridge");
+    if exporting {
+        let mut stdin = std::io::stdin().lock();
+        stdin.read_exact(&mut bridge.profile)?;
+        stdin.read_exact(&mut bridge.pool_id)?;
+        stdin.read_exact(&mut bridge.payout)?;
+    }
     let receivers = [
         note_encryption::ReceiverKey::generate()?,
         note_encryption::ReceiverKey::generate()?,
     ];
     let initial = note_encryption::NoteOpening {
         amount: 42,
-        rho: [29; 32],
+        rho: {
+            let mut rho = [0; 32];
+            getrandom::fill(&mut rho)?;
+            rho
+        },
     };
+    if exporting {
+        std::io::stdout().write_all(&receivers[0].spend_key_commitment())?;
+        std::io::stdout().write_all(&initial.rho)?;
+    }
     let mut pool = Pool {
         leaves: vec![note_encryption::note_commitment(
-            &PROFILE,
+            &bridge.profile,
             &receivers[0].spend_key_commitment(),
             &initial,
         )],
         spent: Default::default(),
     };
-    let Some(received) = spend(&mut pool, &receivers, 0, 0, initial)? else {
+    let Some(received) = spend(&bridge, &mut pool, &receivers, 0, 0, initial)? else {
         assert_eq!(pool.leaves.len(), 1);
         assert!(pool.spent.is_empty());
         return Ok(());
     };
     assert_eq!(received.amount, 21);
     // The second receiver spends the decrypted output at position 2.
-    assert!(spend(&mut pool, &receivers, 1, 2, received)?.is_some());
+    assert!(spend(&bridge, &mut pool, &receivers, 1, 2, received)?.is_some());
     assert_eq!(pool.spent.len(), 2);
     assert_eq!(pool.leaves.len(), 5);
+    if exporting {
+        return Ok(());
+    }
     println!("Chained recipient spend, replay rejection and snapshot rollback passed");
     Ok(())
 }
 
 fn spend(
+    bridge: &Bridge,
     pool: &mut Pool,
     receivers: &[note_encryption::ReceiverKey; 2],
     owner: usize,
@@ -315,6 +387,55 @@ fn spend(
     opening: note_encryption::NoteOpening,
 ) -> Result<Option<note_encryption::NoteOpening>, Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
+    let builder = CircuitBuilder::new();
+    let profile = public_digest(&builder);
+    let input = add_note(&builder, profile, true, false);
+    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, profile, false, true));
+    let fee = builder.add_inout();
+    let (outputs_sum, output_carry) = builder.iadd(outputs[0].amount, outputs[1].amount);
+    assert_no_u64_overflow(&builder, "outputs_sum_no_overflow", output_carry);
+    let (outputs_and_fee, fee_carry) = builder.iadd(outputs_sum, fee);
+    assert_no_u64_overflow(&builder, "outputs_fee_sum_no_overflow", fee_carry);
+    builder.assert_eq(
+        "input_equals_outputs_and_fee",
+        input.amount,
+        outputs_and_fee,
+    );
+
+    let nullifier = public_digest(&builder);
+    let (computed_root, sibling_wires, directions) = add_membership(&builder, input.commitment);
+    // The low bit is the leaf-level branch. No separate position witness.
+    let mut position = builder.add_constant_64(0);
+    for (level, &direction) in directions.iter().enumerate() {
+        position = builder.bxor(position, builder.shr(direction, 63 - level as u32));
+    }
+    let mut nullifier_parts = Vec::with_capacity(25);
+    nullifier_parts.extend(profile);
+    nullifier_parts.extend(input.secret.expect("input spend secret"));
+    nullifier_parts.extend(input.commitment);
+    nullifier_parts.push(position);
+    assert_digest(
+        &builder,
+        "nullifier",
+        hash_wires(&builder, nullifier::DOMAIN, &nullifier_parts, 104),
+        nullifier,
+    );
+
+    let root = public_digest(&builder);
+    assert_digest(&builder, "membership_root", computed_root, root);
+    let encrypted_bundle = public_digest(&builder);
+
+    let circuit = builder.build();
+    if args.iter().any(|arg| arg == "--verify-bridge") {
+        let verifier =
+            ZKVerifier::<Sha256HashSuite>::setup(circuit.constraint_system().clone(), 1)?;
+        verify_bridge(&verifier)?;
+        return Ok(None);
+    }
+    let exporting = args.iter().any(|arg| arg == "--export-bridge");
+    let withdrawing = exporting && leaf == 2;
+    let debit = if withdrawing { 11u64 } else { 1 };
+    let payout = if withdrawing { bridge.payout } else { [0; 48] };
     let invalid_membership = args.iter().any(|arg| arg == "--invalid-membership");
     let wrong_secret = args.iter().any(|arg| arg == "--wrong-secret");
     let invalid_balance = args.iter().any(|arg| arg == "--invalid-balance");
@@ -322,19 +443,22 @@ fn spend(
     let mutate_public_profile = args.iter().any(|arg| arg == "--mutate-public-profile");
     let mutate_output_ciphertext = args.iter().any(|arg| arg == "--mutate-output-ciphertext");
     let mutate_output_commitment = args.iter().any(|arg| arg == "--mutate-output-commitment");
-    let profile_id = PROFILE;
+    let profile_id = bridge.profile;
     let (root_value, siblings) = pool.tree(leaf as usize);
     let part = if args.iter().any(|arg| arg == "--zero-output") {
         0
     } else {
-        (opening.amount - 1) / 2
+        (opening.amount - debit) / 2
     };
     let outgoing_view_key = note_encryption::OutgoingViewKey::generate();
     let mut path = SpendWitness {
         amount: opening.amount,
         secret: *receivers[owner].spend_secret_for_prototype_witness(),
         rho: opening.rho,
-        output_amounts: [part, opening.amount - part - 1 - u64::from(invalid_balance)],
+        output_amounts: [
+            part,
+            opening.amount - part - debit - u64::from(invalid_balance),
+        ],
         output_spend_key_commitments: std::array::from_fn(|index| {
             receivers[index].spend_key_commitment()
         }),
@@ -377,46 +501,14 @@ fn spend(
         note_encryption::EncryptedOutput::decode(&generated_outputs[0].encode())?,
         note_encryption::EncryptedOutput::decode(&generated_outputs[1].encode())?,
     ];
-    let bundle_digest_value = encrypted_bundle_digest(&encrypted_outputs);
-    let builder = CircuitBuilder::new();
-    let profile = public_digest(&builder);
-    let input = add_note(&builder, profile, true, false);
-    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, profile, false, true));
-    let fee = builder.add_inout();
-    let (outputs_sum, output_carry) = builder.iadd(outputs[0].amount, outputs[1].amount);
-    assert_no_u64_overflow(&builder, "outputs_sum_no_overflow", output_carry);
-    let (outputs_and_fee, fee_carry) = builder.iadd(outputs_sum, fee);
-    assert_no_u64_overflow(&builder, "outputs_fee_sum_no_overflow", fee_carry);
-    builder.assert_eq(
-        "input_equals_outputs_and_fee",
-        input.amount,
-        outputs_and_fee,
-    );
-
-    let nullifier = public_digest(&builder);
-    let (computed_root, siblings, directions) = add_membership(&builder, input.commitment);
-    // The low bit is the leaf-level branch. No separate position witness.
-    let mut position = builder.add_constant_64(0);
-    for (level, &direction) in directions.iter().enumerate() {
-        position = builder.bxor(position, builder.shr(direction, 63 - level as u32));
-    }
-    let mut nullifier_parts = Vec::with_capacity(25);
-    nullifier_parts.extend(profile);
-    nullifier_parts.extend(input.secret.expect("input spend secret"));
-    nullifier_parts.extend(input.commitment);
-    nullifier_parts.push(position);
-    assert_digest(
-        &builder,
-        "nullifier",
-        hash_wires(&builder, nullifier::DOMAIN, &nullifier_parts, 104),
-        nullifier,
-    );
-
-    let root = public_digest(&builder);
-    assert_digest(&builder, "membership_root", computed_root, root);
-    let encrypted_bundle = public_digest(&builder);
-
-    let circuit = builder.build();
+    let bind = |digest: [u8; 32]| {
+        if exporting {
+            bridge_digest(&bridge.pool_id, &payout, &digest)
+        } else {
+            digest
+        }
+    };
+    let bundle_digest_value = bind(encrypted_bundle_digest(&encrypted_outputs));
     let nk = hash(KEY_DOMAIN, &[&path.secret]);
     let commitment_value = note_commitment(&profile_id, path.amount, &nk, &path.rho);
     let claimed_position = leaf ^ u32::from(args.iter().any(|arg| arg == "--wrong-position"));
@@ -457,11 +549,11 @@ fn spend(
     if args.iter().any(|arg| arg == "--wide-secret") {
         witness[input.secret.unwrap()[0]].0 |= 1 << 32;
     }
-    witness[fee] = Word(1);
+    witness[fee] = Word(debit);
     fill_digest(encrypted_bundle, bundle_digest_value, &mut witness);
     fill_digest(nullifier, nullifier_value, &mut witness);
     fill_digest(root, root_value, &mut witness);
-    fill_words(&siblings, &siblings_witness.concat(), &mut witness);
+    fill_words(&sibling_wires, &siblings_witness.concat(), &mut witness);
     for (wire, direction) in directions.into_iter().zip(path.directions) {
         witness[wire] = Word(u64::from(direction) << 63);
     }
@@ -503,10 +595,10 @@ fn spend(
     for output in &transaction_outputs {
         public.extend(words(&output.commitment));
     }
-    public.push(Word(1));
+    public.push(Word(debit));
     public.extend(words(&nullifier_value));
     public.extend(words(&root_value));
-    public.extend(words(&encrypted_bundle_digest(&transaction_outputs)));
+    public.extend(words(&bind(encrypted_bundle_digest(&transaction_outputs))));
     if mutate_public_nullifier {
         public[25].0 ^= 1;
     }
@@ -617,6 +709,17 @@ fn spend(
         );
     }
 
+    if exporting {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&debit.to_be_bytes())?;
+        stdout.write_all(&payout)?;
+        stdout.write_all(&nullifier_value)?;
+        for output in &transaction_outputs {
+            stdout.write_all(&output.encode())?;
+        }
+        stdout.write_all(&proof)?;
+        return Ok(recovered);
+    }
     println!("Binius64 pinned revision: 487127b4af96f5d0c0bf2c960fcd0c706ef13b11");
     println!(
         "Proof accepted: spend-secret, nullifier, and depth-{TREE_DEPTH} membership are linked"

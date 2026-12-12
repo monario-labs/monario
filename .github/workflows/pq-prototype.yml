@@ -188,7 +188,7 @@ jobs:
   shielded-circuit:
     name: shielded circuit adversarial checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     env:
       RUSTUP_TOOLCHAIN: '1.99.1'
       CARGO_INCREMENTAL: '0'
@@ -226,3 +226,10 @@ jobs:
             fi
           done
         shell: bash
+
+      - name: Test isolated shielded transfers on two persistent PQ nodes
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.1 --profile minimal
+          cargo +1.96.1 test --locked -p monario-node --features pq-testnet --lib -- --exact mining::tests::pq_shielded_two_nodes_persist_deposit_private_spend_and_withdrawal --ignored --nocapture
