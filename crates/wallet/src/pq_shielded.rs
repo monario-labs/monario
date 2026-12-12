@@ -410,6 +410,29 @@ impl PqShieldedTestnetKey {
         ))
     }
 
+    /// Recover this receiver's unspent notes from authenticated canonical records.
+    /// Supply every output in tree order (including other recipients), paired with
+    /// its transaction-local index, and nullifiers from the same chain snapshot.
+    pub fn recover_unspent<'a>(
+        &self,
+        outputs: impl IntoIterator<Item = (u32, &'a PqShieldedEncryptedOutput)>,
+        spent: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> Result<Vec<(u32, PqShieldedNote)>, Error> {
+        let mut recovered = Vec::new();
+        for (position, (index, record)) in outputs.into_iter().enumerate() {
+            let position = u32::try_from(position).map_err(|_| Error::Derivation)?;
+            let (key, ciphertext) = record.recipient_ciphertext();
+            // Trial decryption normally fails for outputs to other keys.
+            let Ok(note) = self.open_note(index, &record.commitment(), key, ciphertext) else {
+                continue;
+            };
+            if !spent.contains(&self.nullifier(&note, position)?) {
+                recovered.push((position, note));
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Decrypt one note bound to this profile, output index, and commitment.
     /// The returned note's secret fields are zeroized when it is dropped.
     pub fn open_note(
@@ -722,6 +745,46 @@ mod tests {
             key.open_note(9, &mismatched_commitment, &encapsulated_key, &ciphertext),
             Err(Error::Crypto)
         ));
+    }
+
+    #[test]
+    fn recovery_uses_global_positions_and_only_canonical_spends() {
+        let profile = [0x51; 32];
+        let derive = |index| {
+            Seed::from_bytes(&[0x42; 32])
+                .unwrap()
+                .pq_shielded_testnet_key(Network::Test, profile, 3, Scope::External, index)
+                .unwrap()
+        };
+        let sender = Seed::from_bytes(&[0x21; 32])
+            .unwrap()
+            .pq_shielded_testnet_outgoing_key(Network::Test, profile, 0)
+            .unwrap();
+        let encrypt = |index| {
+            let address = derive(index).shielded_address().unwrap();
+            let recipient = PqShieldedRecipient::decode(&address, Network::Test, profile).unwrap();
+            sender.encrypt_output(0, &recipient, 42).unwrap()
+        };
+        let unrelated = encrypt(1);
+        let mine = encrypt(0);
+        let records = [(0, &unrelated), (0, &mine)];
+        let restored = derive(0);
+        let notes = restored
+            .recover_unspent(records, &Default::default())
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, 1);
+        let nf = restored.nullifier(&notes[0].1, 1).unwrap();
+        assert!(
+            derive(0)
+                .recover_unspent(records, &[nf].into())
+                .unwrap()
+                .is_empty()
+        );
+        let rollback = derive(0)
+            .recover_unspent(records, &Default::default())
+            .unwrap();
+        assert_eq!(rollback[0].1.commitment(), mine.commitment());
     }
 
     #[test]

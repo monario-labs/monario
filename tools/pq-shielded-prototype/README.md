@@ -20,34 +20,40 @@ cargo +1.96.1 test --locked -p monario-node --features pq-testnet --lib -- --exa
 ```
 
 Two independent test processes run the node, pinned PQ transport, mempool,
-RandomX mining and SQLite chain store. The test verifier implements a bounded
-pool as a rolling UTXO. Each replacement spends the preceding output, preserves
-the pool ID, appends two commitments and records one spent nullifier. The proof
-helper receives the validator's chain profile, reconstructed anchor, pool ID and
-transaction record. Both nodes verify locally. No proof acceptance flag travels
-over the network.
+RandomX mining and SQLite chain store. The MPD4/MPS4 test profile uses one rolling UTXO
+initialized by the first reward. Each transition consumes the current pool
+output. Its 1,064-byte script holds a depth-32 commitment frontier, a leaf
+count and a sparse SHA-256 nullifier root. A spend supplies a 256-level
+non-membership path. Both nodes verify locally.
 
 | Block | Test operation | Pool atoms |
 | --- | --- | ---: |
 | 1 | Mine transparent reward | 0 |
-| 2 | Sign a deposit of 42 with ML-DSA under a distinct deposit domain, plus change and a separate 10-atom funding fee | 42 |
-| 3 | Spend the deposited note into encrypted notes of 20 and 21, paying 1 fee | 41 |
-| 4 | Spend the recovered 21 into two notes of 5, a transparent payout of 10 and 1 fee | 30 |
+| 2 | Deposit 42 to wallet A | 42 |
+| 3 | Deposit 42 to wallet B in the same pool | 84 |
+| 4 | A spends 42 into 20 and 21, paying 1 fee | 83 |
+| 5 | B spends 42 into 20 and 21, paying 1 fee | 82 |
+| 6 | B spends 21 into 5 and 5, withdrawing 10 and paying 1 fee | 71 |
 
-The public circuit debit includes the withdrawal and the one-atom fee. The
-transcript binds the payout key, pool ID and encoded ciphertexts. The test
-reopens both stores, compares tips, checks replay rejection and verifies an
-ML-DSA spend of the payout without broadcasting that extra transaction.
+Deposits pay a separate 10-atom funding fee. A domain-separated ML-DSA
+signature binds the parent, encrypted record and proof. The proof checks
+the public amount against the note commitment without publishing the
+opening. Spends bind the current parent, payout and encrypted records.
+The fixture derives keys from disposable seeds and scans canonical blocks
+before spending. Both stores reopen at height 6 with balances 45 and 26.
+On one store a heavier fork from height 5 removes the payout and restores
+balances 40 and 42. The detached spend verifies again and the replacement
+chain is reopened from disk.
 
-This deliberately small profile **cannot launch**. Each deposit starts a
-separate publicly traceable pool. The deposit discloses the key commitment
-and rho. The two spends are generated together with temporary keys, and the
-fixture rejects further spends, leaving the remaining 30 atoms inaccessible.
-A shared persistent tree, wallet recovery and scanning, authenticated expiry,
-bounded in-process verification, reorg and crash recovery tests, and
-independent proof-system review remain open. The proof helper runs as a local
-test subprocess and its fixed proof length depends on the pinned circuit.
-The CLI, GUI and existing testnet profiles do not enable this verifier.
+**Do not activate this profile.** Pool updates serialize and proofs become
+stale when the parent changes. The test uses one transparent funder.
+Public amounts, timing and a tiny anonymity set can still link transfers.
+Each spend needs two positive outputs, so a complete exit is unsupported.
+Scanning requires the full canonical history and the correct receiver key.
+The local proof subprocess handles test secrets and lacks production resource
+and secret-lifetime controls. Crash recovery, authenticated expiry, independent
+proof and privacy review, and production node and wallet integration remain
+open. The CLI, GUI and existing testnet do not enable this verifier.
 
 Run the balanced proof and verifier:
 

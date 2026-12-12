@@ -279,6 +279,7 @@ struct VerifiedSpend {
 }
 
 // Test-only binary protocol. A public debit is fee + transparent withdrawal.
+#[derive(Clone, Copy)]
 struct Bridge {
     profile: [u8; 32],
     pool_id: [u8; 32],
@@ -324,19 +325,84 @@ fn verify_bridge(verifier: &ZKVerifier<Sha256HashSuite>) -> Result<(), Box<dyn E
     Ok(())
 }
 
+fn read<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
+    let mut field = [0; N];
+    input.read_exact(&mut field)?;
+    Ok(field)
+}
+
+// Bind the transparent value to a hidden receiver and rho. The ML-DSA
+// authorization covers the encrypted record and the exact proof bytes.
+fn deposit(proving: bool) -> Result<(), Box<dyn Error>> {
+    let mut stdin = std::io::stdin().lock();
+    let profile_id = read::<32>(&mut stdin)?;
+    let amount = u64::from_be_bytes(read(&mut stdin)?);
+    let commitment = read::<32>(&mut stdin)?;
+    let builder = CircuitBuilder::new();
+    let profile = public_digest(&builder);
+    let output = add_note(&builder, profile, false, true);
+    let value = builder.add_inout();
+    builder.assert_eq("deposit_amount", output.amount, value);
+    let circuit = builder.build();
+    let verifier = ZKVerifier::<Sha256HashSuite>::setup(circuit.constraint_system().clone(), 1)?;
+    let words = |digest: &[u8]| {
+        bytes_to_words(digest)
+            .into_iter()
+            .map(|v| Word(u64::from(v)))
+    };
+    let public: Vec<_> = words(&profile_id)
+        .chain(words(&commitment))
+        .chain([Word(amount)])
+        .collect();
+    let proof = if proving {
+        let mut witness = circuit.new_witness_filler();
+        fill_digest(profile, profile_id, &mut witness);
+        fill_output_note(
+            &output,
+            &profile_id,
+            amount,
+            read(&mut stdin)?,
+            &read::<32>(&mut stdin)?,
+            &mut witness,
+        );
+        witness[value] = Word(amount);
+        circuit.populate_wire_witness(&mut witness)?;
+        let witness = witness.into_value_vec();
+        circuit.constraint_system().verify(&witness)?;
+        let prover = ZKProver::<OptimalPackedB128, Sha256HashSuite>::setup(&verifier)?;
+        let mut transcript = ProverTranscript::new(StdChallenger::default());
+        prover.prove(&witness, rand::rng(), &mut transcript)?;
+        transcript.finalize()
+    } else {
+        let mut proof = Vec::new();
+        stdin.take(380_001).read_to_end(&mut proof)?;
+        if proof.len() > 380_000 {
+            return Err("oversized deposit proof".into());
+        }
+        proof
+    };
+    let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.clone());
+    verifier.verify(&public, &mut transcript)?;
+    transcript.finalize()?;
+    if proving {
+        std::io::stdout().write_all(&proof)?;
+    } else {
+        println!("verified");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut bridge = Bridge {
+    match std::env::args().nth(1).as_deref() {
+        Some("--prove-deposit") => return deposit(true),
+        Some("--verify-deposit") => return deposit(false),
+        _ => {}
+    }
+    let bridge = Bridge {
         profile: [0x54; 32],
         pool_id: [0; 32],
         payout: [0; 48],
     };
-    let exporting = std::env::args().any(|arg| arg == "--export-bridge");
-    if exporting {
-        let mut stdin = std::io::stdin().lock();
-        stdin.read_exact(&mut bridge.profile)?;
-        stdin.read_exact(&mut bridge.pool_id)?;
-        stdin.read_exact(&mut bridge.payout)?;
-    }
     let receivers = [
         note_encryption::ReceiverKey::generate()?,
         note_encryption::ReceiverKey::generate()?,
@@ -349,10 +415,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             rho
         },
     };
-    if exporting {
-        std::io::stdout().write_all(&receivers[0].spend_key_commitment())?;
-        std::io::stdout().write_all(&initial.rho)?;
-    }
     let mut pool = Pool {
         leaves: vec![note_encryption::note_commitment(
             &bridge.profile,
@@ -371,9 +433,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(spend(&bridge, &mut pool, &receivers, 1, 2, received)?.is_some());
     assert_eq!(pool.spent.len(), 2);
     assert_eq!(pool.leaves.len(), 5);
-    if exporting {
-        return Ok(());
-    }
     println!("Chained recipient spend, replay rejection and snapshot rollback passed");
     Ok(())
 }
@@ -433,9 +492,27 @@ fn spend(
         return Ok(None);
     }
     let exporting = args.iter().any(|arg| arg == "--export-bridge");
-    let withdrawing = exporting && leaf == 2;
-    let debit = if withdrawing { 11u64 } else { 1 };
-    let payout = if withdrawing { bridge.payout } else { [0; 48] };
+    let mut stdin = std::io::stdin().lock();
+    let context = if exporting {
+        Bridge {
+            profile: read(&mut stdin)?,
+            pool_id: read(&mut stdin)?,
+            payout: read(&mut stdin)?,
+        }
+    } else {
+        *bridge
+    };
+    let debit = if exporting {
+        u64::from_be_bytes(read(&mut stdin)?)
+    } else {
+        1
+    };
+    let payout = context.payout;
+    let leaf = if exporting {
+        u32::from_be_bytes(read(&mut stdin)?)
+    } else {
+        leaf
+    };
     let invalid_membership = args.iter().any(|arg| arg == "--invalid-membership");
     let wrong_secret = args.iter().any(|arg| arg == "--wrong-secret");
     let invalid_balance = args.iter().any(|arg| arg == "--invalid-balance");
@@ -443,22 +520,19 @@ fn spend(
     let mutate_public_profile = args.iter().any(|arg| arg == "--mutate-public-profile");
     let mutate_output_ciphertext = args.iter().any(|arg| arg == "--mutate-output-ciphertext");
     let mutate_output_commitment = args.iter().any(|arg| arg == "--mutate-output-commitment");
-    let profile_id = bridge.profile;
-    let (root_value, siblings) = pool.tree(leaf as usize);
+    let profile_id = context.profile;
+    let (mut root_value, siblings) = pool.tree(if exporting { 0 } else { leaf as usize });
     let part = if args.iter().any(|arg| arg == "--zero-output") {
         0
     } else {
-        (opening.amount - debit) / 2
+        (opening.amount - 1) / 2
     };
     let outgoing_view_key = note_encryption::OutgoingViewKey::generate();
     let mut path = SpendWitness {
         amount: opening.amount,
         secret: *receivers[owner].spend_secret_for_prototype_witness(),
         rho: opening.rho,
-        output_amounts: [
-            part,
-            opening.amount - part - debit - u64::from(invalid_balance),
-        ],
+        output_amounts: [part, opening.amount - part - 1 - u64::from(invalid_balance)],
         output_spend_key_commitments: std::array::from_fn(|index| {
             receivers[index].spend_key_commitment()
         }),
@@ -468,6 +542,24 @@ fn spend(
     };
     for rho in &mut path.output_rhos {
         getrandom::fill(rho)?;
+    }
+    let mut supplied = Vec::new();
+    if exporting {
+        path.amount = u64::from_be_bytes(read(&mut stdin)?);
+        path.secret = read(&mut stdin)?;
+        path.rho = read(&mut stdin)?;
+        root_value = read(&mut stdin)?;
+        for sibling in &mut path.siblings {
+            *sibling = read(&mut stdin)?;
+        }
+        for index in 0..2 {
+            path.output_amounts[index] = u64::from_be_bytes(read(&mut stdin)?);
+            path.output_spend_key_commitments[index] = read(&mut stdin)?;
+            path.output_rhos[index] = read(&mut stdin)?;
+            supplied.push(note_encryption::EncryptedOutput::decode(&read::<2353>(
+                &mut stdin,
+            )?)?);
+        }
     }
     let output_notes = [
         note_encryption::NoteOpening {
@@ -479,31 +571,35 @@ fn spend(
             rho: path.output_rhos[1],
         },
     ];
-    let generated_outputs = [
-        note_encryption::encrypt_output(
-            &receivers[0].public_bytes(),
-            &outgoing_view_key.public_bytes(),
-            &profile_id,
-            0,
-            &path.output_spend_key_commitments[0],
-            &output_notes[0],
-        )?,
-        note_encryption::encrypt_output(
-            &receivers[1].public_bytes(),
-            &outgoing_view_key.public_bytes(),
-            &profile_id,
-            1,
-            &path.output_spend_key_commitments[1],
-            &output_notes[1],
-        )?,
-    ];
-    let encrypted_outputs = [
-        note_encryption::EncryptedOutput::decode(&generated_outputs[0].encode())?,
-        note_encryption::EncryptedOutput::decode(&generated_outputs[1].encode())?,
-    ];
+    let encrypted_outputs = if exporting {
+        [supplied.remove(0), supplied.remove(0)]
+    } else {
+        let generated_outputs = [
+            note_encryption::encrypt_output(
+                &receivers[0].public_bytes(),
+                &outgoing_view_key.public_bytes(),
+                &profile_id,
+                0,
+                &path.output_spend_key_commitments[0],
+                &output_notes[0],
+            )?,
+            note_encryption::encrypt_output(
+                &receivers[1].public_bytes(),
+                &outgoing_view_key.public_bytes(),
+                &profile_id,
+                1,
+                &path.output_spend_key_commitments[1],
+                &output_notes[1],
+            )?,
+        ];
+        [
+            note_encryption::EncryptedOutput::decode(&generated_outputs[0].encode())?,
+            note_encryption::EncryptedOutput::decode(&generated_outputs[1].encode())?,
+        ]
+    };
     let bind = |digest: [u8; 32]| {
         if exporting {
-            bridge_digest(&bridge.pool_id, &payout, &digest)
+            bridge_digest(&context.pool_id, &payout, &digest)
         } else {
             digest
         }
@@ -622,6 +718,17 @@ fn spend(
     verifier_transcript.finalize()?;
     let verify_time = verify_started.elapsed();
 
+    if exporting {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&debit.to_be_bytes())?;
+        stdout.write_all(&payout)?;
+        stdout.write_all(&nullifier_value)?;
+        for output in &transaction_outputs {
+            stdout.write_all(&output.encode())?;
+        }
+        stdout.write_all(&proof)?;
+        return Ok(None);
+    }
     let verified = VerifiedSpend {
         anchor: root_value,
         nullifier: nullifier_value,
@@ -709,17 +816,6 @@ fn spend(
         );
     }
 
-    if exporting {
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(&debit.to_be_bytes())?;
-        stdout.write_all(&payout)?;
-        stdout.write_all(&nullifier_value)?;
-        for output in &transaction_outputs {
-            stdout.write_all(&output.encode())?;
-        }
-        stdout.write_all(&proof)?;
-        return Ok(recovered);
-    }
     println!("Binius64 pinned revision: 487127b4af96f5d0c0bf2c960fcd0c706ef13b11");
     println!(
         "Proof accepted: spend-secret, nullifier, and depth-{TREE_DEPTH} membership are linked"

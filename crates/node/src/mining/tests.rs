@@ -814,6 +814,7 @@ fn pq_testnet_node_process_worker() {
     if bridge_mode {
         config.limits.block_bytes = 450_000;
         config.limits.transaction_bytes = 400_000;
+        config.limits.script_bytes = 1200;
     }
     let verifier = bridge::Verifier::new(profile, bridge_mode);
     let store = DurableChain::open(
@@ -914,7 +915,7 @@ fn pq_testnet_node_process_worker() {
                         .map_err(|_| crate::Error::Mining)?;
                     mined = true;
                 }
-                if ((height == 1 && !mined_payment) || (bridge_mode && (2..4).contains(&height)))
+                if ((height == 1 && !mined_payment) || (bridge_mode && (2..6).contains(&height)))
                     && !node.mempool().is_empty()
                 {
                     let work = node
@@ -944,7 +945,7 @@ fn pq_testnet_node_process_worker() {
                     if bridge_mode { eprintln!("Mined block {}", height + 1); }
                     mined_payment = true;
                 }
-            } else if height >= 1 && !submitted_payment {
+            } else if height >= 1 && !submitted_payment && (!bridge_mode || height <= 2) && last_spend != height {
                 use monario_chain::transactions::{TransactionContext, TransactionVerifier};
                 let chain = node.source().chain().map_err(|_| crate::Error::Storage)?;
                 let block = node
@@ -957,7 +958,7 @@ fn pq_testnet_node_process_worker() {
                     .verify(
                         coinbase,
                         TransactionContext {
-                            height: 1,
+                            height,
                             median_time_past: chain.median_time_past(),
                             state: chain.ledger(),
                         },
@@ -979,8 +980,9 @@ fn pq_testnet_node_process_worker() {
                     )
                     .map_err(|_| crate::Error::Mining)?;
                 let (destination, amount) = if bridge_mode {
-                    records = bridge::generate(profile, verified.id, recipient);
-                    (bridge::lock(&records[..64]), 42)
+                    let parent = if height == 1 { [0;32] } else { bridge::id(&block.transactions[1]) };
+                    records = bridge::generate(profile, parent, height as u32 - 1);
+                    (bridge::lock(&records), 42)
                 } else {
                     (recipient, 100)
                 };
@@ -1023,7 +1025,7 @@ fn pq_testnet_node_process_worker() {
                     assert!(node.submit_transaction(transaction.clone(), clock).is_err());
                     let deposit = bridge::deposit(&records, &transaction);
                     let mut altered = deposit.clone();
-                    altered[4] ^= 1;
+                    altered[38] ^= 1;
                     assert!(node.submit_transaction(altered, clock).is_err());
                     deposit
                 } else { transaction };
@@ -1032,16 +1034,15 @@ fn pq_testnet_node_process_worker() {
                         eprintln!("{role} worker rejected its test payment: {error:?}");
                         crate::Error::Mining
                     })?;
-                submitted_payment = true;
+                submitted_payment = !bridge_mode || height == 2;
+                last_spend = height;
             }
-            if role == "right" && bridge_mode && (2..4).contains(&height) && last_spend != height {
-                let chain = node.source().chain().unwrap();
-                let block = node.source().stored_block(chain.tip()).unwrap();
-                let spend = bridge::spend(&records, &block.transactions[1], height);
+            if role == "right" && bridge_mode && (3..6).contains(&height) && last_spend != height {
+                let spend = bridge::spend(node.source(), profile, recipient, height);
                 let mut altered = spend.clone();
-                altered[if height == 2 { 36 + 7 } else { 36 + 8 }] ^= 1;
+                altered[if height != 5 { 36 + 7 } else { 36 + 8 }] ^= 1;
                 assert!(node.submit_transaction(altered, clock).is_err());
-                if height == 3 {
+                if height == 5 {
                     // Both the original and modified amounts fit the available pool.
                     // Only the original debit and payout are bound to this proof.
                     let mut wrong_amount = spend.clone();
@@ -1055,7 +1056,7 @@ fn pq_testnet_node_process_worker() {
                 eprintln!("Submitted pool spend after block {height}");
                 last_spend = height;
             }
-            if role == "right" && height >= if bridge_mode { 4 } else { 2 } {
+            if role == "right" && height >= if bridge_mode { 6 } else { 2 } {
                 let chain = node.source().chain().map_err(|_| crate::Error::Storage)?;
                 let block = node
                     .source()
@@ -1063,6 +1064,7 @@ fn pq_testnet_node_process_worker() {
                     .map_err(|_| crate::Error::Storage)?;
                 let received_payment = if bridge_mode {
                     bridge::check_withdrawal(chain.ledger(), &block.transactions[1], profile);
+                    bridge::check_recovery(node.source(), profile, 71);
                     true
                 } else {
                     block.transactions.iter().any(|raw| {
@@ -1153,6 +1155,7 @@ fn run_payment_nodes(bridge_mode: bool) {
     if bridge_mode {
         config.limits.block_bytes = 450_000;
         config.limits.transaction_bytes = 400_000;
+        config.limits.script_bytes = 1200;
     }
     let verifier = bridge::Verifier::new([9; 32], bridge_mode);
     let initialized = DurableChain::open(
@@ -1225,7 +1228,7 @@ fn run_payment_nodes(bridge_mode: bool) {
     }
     let result: serde_json::Value =
         serde_json::from_slice(&fs::read(&result_path).unwrap()).unwrap();
-    assert_eq!(result["height"], if bridge_mode { 4 } else { 2 });
+    assert_eq!(result["height"], if bridge_mode { 6 } else { 2 });
     assert!(result["received_payment"].as_bool().unwrap_or(false));
     let profile_verifier =
         bridge::Verifier::new(profile, bridge_mode);
@@ -1241,10 +1244,10 @@ fn run_payment_nodes(bridge_mode: bool) {
         now,
     );
     let right_chain = right_chain.expect("synced node chain did not reopen");
-    assert_eq!(right_chain.chain().unwrap().height(), if bridge_mode { 4 } else { 2 });
+    assert_eq!(right_chain.chain().unwrap().height(), if bridge_mode { 6 } else { 2 });
     if bridge_mode {
         let left_chain = DurableChain::open(
-            &left_dir.path().join("chain.sqlite"), config, root(),
+            &left_dir.path().join("chain.sqlite"), config.clone(), root(),
             bridge::Verifier::new(profile, true), now,
         ).unwrap();
         for store in [&left_chain, &right_chain] {
@@ -1252,7 +1255,15 @@ fn run_payment_nodes(bridge_mode: bool) {
             assert_eq!(serde_json::json!(chain.tip()), result["tip"]);
             let block = store.stored_block(chain.tip()).unwrap();
             bridge::check_withdrawal(chain.ledger(), &block.transactions[1], profile);
+            bridge::check_recovery(store, profile, 71);
         }
+        bridge::check_reorg(left_chain, now, profile);
+        let reopened = DurableChain::open(
+            &left_dir.path().join("chain.sqlite"), config, root(),
+            bridge::Verifier::new(profile, true), now,
+        ).unwrap();
+        assert_eq!(reopened.chain().unwrap().height(), 7);
+        bridge::check_recovery(&reopened, profile, 82);
     }
 }
 
