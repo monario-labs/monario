@@ -462,7 +462,27 @@ fn separate_pq_node_processes_connect_and_mining_stays_active() {
 #[cfg(feature = "pq-testnet")]
 #[test]
 fn executable_pq_consensus_processes_sync_a_mined_block_over_pq_transport() {
-    let manifest_bytes = pq_runtime_manifest();
+    sync_pq_executables(pq_runtime_manifest());
+}
+
+#[cfg(feature = "pq-shielded-testnet")]
+#[test]
+#[ignore = "requires a pinned proof verifier beside monario-node"]
+fn executable_pq_shielded_v5_sync() {
+    let template = pq_runtime_manifest();
+    let v5 = String::from_utf8(template.clone())
+        .unwrap()
+        .replace("pq-testnet-transparent-v2", "pq-testnet-shielded-v5")
+        .into_bytes();
+    assert_ne!(
+        monario_node::cli::manifest::profile(&template).unwrap().0,
+        monario_node::cli::manifest::profile(&v5).unwrap().0
+    );
+    sync_pq_executables(v5);
+}
+
+#[cfg(feature = "pq-testnet")]
+fn sync_pq_executables(manifest_bytes: Vec<u8>) {
     let left_dir = private_tempdir();
     let right_dir = private_tempdir();
     let (left_checkpoint, left_peer, left_fingerprint) =

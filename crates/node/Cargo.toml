@@ -7,9 +7,11 @@ publish = false
 
 [features]
 default = []
+pq-shielded-testnet = ["pq-testnet", "dep:monario-wallet"]
 pq-testnet = ["dep:ml-dsa", "dep:monario-pq-consensus", "dep:rcgen", "dep:rustls", "monario-wallet-scan/pq-testnet"]
 
 [dependencies]
+monario-wallet = { path = "../wallet", optional = true, features = ["pq-shielded-testnet"] }
 monario-chain = { path = "../chain" }
 monario-v6 = { path = "../v6" }
 getrandom = "=0.4.3"

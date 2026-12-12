@@ -6,7 +6,7 @@ SHA-256 relation for note commitments, spend-key preimages, nullifiers, Merkle
 membership, and balanced amounts. See the sections below for the exact limits
 of each experiment.
 
-**Test fixtures only.** The shipped node rejects these transactions. The
+**Isolated testing only.** Default builds and the transparent v2 profile reject these transactions. The
 separate node process test below uses its own validation profile, temporary
 databases and disposable keys. Never fund these outputs.
 
@@ -20,7 +20,7 @@ cargo +1.96.1 test --locked -p monario-node --features pq-testnet --lib -- --exa
 ```
 
 Two independent test processes run the node, pinned PQ transport, mempool,
-RandomX mining and SQLite chain store. The MPD4/MPS4 test profile uses one rolling UTXO
+RandomX mining and SQLite chain store. The MPD4/MPS4/MPE5 test profile uses one rolling UTXO
 initialized by the first reward. Each transition consumes the current pool
 output. Its 1,064-byte script holds a depth-32 commitment frontier, a leaf
 count and a sparse SHA-256 nullifier root. A spend supplies a 256-level
@@ -33,27 +33,59 @@ non-membership path. Both nodes verify locally.
 | 3 | Deposit 42 to wallet B in the same pool | 84 |
 | 4 | A spends 42 into 20 and 21, paying 1 fee | 83 |
 | 5 | B spends 42 into 20 and 21, paying 1 fee | 82 |
-| 6 | B spends 21 into 5 and 5, withdrawing 10 and paying 1 fee | 71 |
+| 6 | B withdraws an entire 21-atom note into 20 transparent atoms and pays 1 fee | 61 |
 
 Deposits pay a separate 10-atom funding fee. A domain-separated ML-DSA
 signature binds the parent, encrypted record and proof. The proof checks
 the public amount against the note commitment without publishing the
 opening. Spends bind the current parent, payout and encrypted records.
 The fixture derives keys from disposable seeds and scans canonical blocks
-before spending. Both stores reopen at height 6 with balances 45 and 26.
+before spending. The receiving process exits without closing its SQLite handle after commit.
+Both stores reopen at height 6 with balances 40 and 21.
 On one store a heavier fork from height 5 removes the payout and restores
 balances 40 and 42. The detached spend verifies again and the replacement
 chain is reopened from disk.
 
-**Do not activate this profile.** Pool updates serialize and proofs become
-stale when the parent changes. The test uses one transparent funder.
-Public amounts, timing and a tiny anonymity set can still link transfers.
-Each spend needs two positive outputs, so a complete exit is unsupported.
-Scanning requires the full canonical history and the correct receiver key.
-The local proof subprocess handles test secrets and lacks production resource
-and secret-lifetime controls. Crash recovery, authenticated expiry, independent
-proof and privacy review, and production node and wallet integration remain
-open. The CLI, GUI and existing testnet do not enable this verifier.
+## Opt-in v5 executable test
+
+Build the helper above first. A separately compiled node with the
+`pq-shielded-testnet` feature accepts a `pq-testnet-shielded-v5` manifest.
+Use a disposable chain and a separate store with full block history, at least
+400,000 transaction bytes and at least 1,064 script bytes. The v5 binary
+checks the adjacent helper against a build-time SHA-256 pin at startup and
+on each verification. The following PowerShell commands pin the local test
+build only. They do not authenticate a release.
+
+```powershell
+$proof = 'tools/pq-shielded-prototype/target/debug/spend-membership.exe'
+$env:MONARIO_PQ_VERIFIER_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $proof).Hash.ToLowerInvariant()
+New-Item -ItemType Directory -Force target/debug | Out-Null
+Copy-Item -LiteralPath $proof -Destination target/debug/spend-membership.exe
+cargo +1.96.1 test --locked -p monario-node --features pq-shielded-testnet --test cli -- --exact executable_pq_shielded_v5_sync --ignored --nocapture
+```
+
+This executable test covers mining and peer synchronization. The six-block
+test above uses two separate node workers with the same verifier and
+disposable keys. It exercises the wallet library with both `pq-testnet` and
+`pq-shielded-testnet` enabled. Rebuild `PoolHistory` from authenticated
+canonical transactions after a fork. Deposit signing requires a distinct
+change key. The caller must derive fresh internal change keys and supply a
+trusted local prover. Never send private witnesses to a remote service.
+
+**Do not launch.** Pool updates serialize and proofs become stale when
+the parent changes. Public funding, payout, amount, timing and a small
+anonymity set can link transfers. MPE5 publicly distinguishes an entire
+note withdrawal. It spends one note above the one-atom fee, without
+creating dummy change. It does not combine notes or recover fee-sized dust.
+The first reward still bootstraps the pool. Replay requires full history.
+A wallet CLI built with `pq-shielded-testnet` reads v5 balances with the
+same pinned helper beside the executable. Supply the full external and
+internal private receiver ranges. This path replays history and does not
+yet cache private balances. The GUI and CLI payment flow are not connected
+to the new wallet library APIs.
+The external proof process still needs resource isolation, secret lifetime
+controls and a reviewed distribution mechanism. Independent proof, privacy
+and consensus review remain outstanding.
 
 Run the balanced proof and verifier:
 

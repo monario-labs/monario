@@ -149,6 +149,36 @@ pub(super) fn execute(
     account: u32,
     options: Options,
 ) -> Result<BalanceOutput, Error> {
+    #[cfg(feature = "pq-shielded-testnet")]
+    if selected_consensus(&options)? == monario_node::cli::manifest::Consensus::PqTestnetShieldedV5
+    {
+        if options.with_inputs {
+            return Err(Error::Configuration);
+        }
+        let verifier =
+            monario_node::pq_pool::Verifier::shielded(options.profile).map_err(|_| Error::Scan)?;
+        let source = open_profile(
+            &options,
+            monario_node::cli::manifest::Consensus::PqTestnetShieldedV5,
+            verifier,
+        )?;
+        let mut output = pq_output(store, account, &options, &source, false)?;
+        let history = monario_node::pq_pool::scan(&source).map_err(|_| Error::Scan)?;
+        let seed = store.expose_seed().map_err(storage)?;
+        let network = store.checkpoint().map_err(storage)?.network;
+        output.confirmed_private_atoms = history
+            .account_balance(
+                seed,
+                network,
+                options.profile,
+                account,
+                options.external,
+                options.internal,
+            )
+            .map_err(|_| Error::Scan)?
+            .to_string();
+        return Ok(output);
+    }
     #[cfg(feature = "pq-testnet")]
     if selected_consensus(&options)?
         == monario_node::cli::manifest::Consensus::PqTestnetTransparentV2
@@ -186,12 +216,23 @@ fn execute_pq(
         return Err(Error::Configuration);
     }
     let source = open_pq(options)?;
+    pq_output(store, account, options, &source, true)
+}
+
+#[cfg(feature = "pq-testnet")]
+fn pq_output(
+    store: &WalletStore,
+    account: u32,
+    options: &Options,
+    source: &DurableChain<impl monario_chain::transactions::TransactionVerifier>,
+    cache: bool,
+) -> Result<BalanceOutput, Error> {
     let (scanner, external, internal, full_chain_replay) =
-        prepare_pq(store, account, options, &source, false)?;
-    let balance = scanner.balance(&source, account).map_err(scan_error)?;
+        prepare_profile(store, account, options, source, false, cache)?;
+    let balance = scanner.balance(source, account).map_err(scan_error)?;
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let mut receipts = Vec::new();
-    for (outpoint, owned) in scanner.unspent_coins(&source).map_err(scan_error)? {
+    for (outpoint, owned) in scanner.unspent_coins(source).map_err(scan_error)? {
         if owned.account != account || owned.coin.value.atoms() == 0 {
             continue;
         }
@@ -247,6 +288,18 @@ pub(super) fn prepare_pq(
     source: &DurableChain<monario_pq_consensus::transaction_auth::TestnetVerifier>,
     include_next_change: bool,
 ) -> Result<(monario_wallet_scan::pq::Scanner, u32, u32, bool), Error> {
+    prepare_profile(store, account, options, source, include_next_change, true)
+}
+
+#[cfg(feature = "pq-testnet")]
+fn prepare_profile(
+    store: &WalletStore,
+    account: u32,
+    options: &Options,
+    source: &DurableChain<impl monario_chain::transactions::TransactionVerifier>,
+    include_next_change: bool,
+    cache: bool,
+) -> Result<(monario_wallet_scan::pq::Scanner, u32, u32, bool), Error> {
     let checkpoint = store.checkpoint().map_err(storage)?;
     if checkpoint.network == Network::Main {
         return Err(Error::Scan);
@@ -291,12 +344,15 @@ pub(super) fn prepare_pq(
         },
     )
     .map_err(|_| Error::Scan)?;
-    let cache_restored = !options.rescan && scanner.restore_cache(store, source).unwrap_or(false);
+    let cache_restored =
+        cache && !options.rescan && scanner.restore_cache(store, source).unwrap_or(false);
     let progress = scanner.sync(source, options.blocks).map_err(scan_error)?;
     if !progress.complete {
         return Err(Error::Scan);
     }
-    scanner.save_cache(store, source).map_err(scan_error)?;
+    if cache {
+        scanner.save_cache(store, source).map_err(scan_error)?;
+    }
     Ok((
         scanner,
         external,
@@ -309,7 +365,21 @@ pub(super) fn prepare_pq(
 pub(super) fn open_pq(
     options: &Options,
 ) -> Result<DurableChain<monario_pq_consensus::transaction_auth::TestnetVerifier>, Error> {
-    use monario_pq_consensus::transaction_auth::TestnetVerifier;
+    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(options.profile)
+        .map_err(|_| Error::Scan)?;
+    open_profile(
+        options,
+        monario_node::cli::manifest::Consensus::PqTestnetTransparentV2,
+        verifier,
+    )
+}
+
+#[cfg(feature = "pq-testnet")]
+fn open_profile<V: monario_chain::transactions::TransactionVerifier>(
+    options: &Options,
+    expected: monario_node::cli::manifest::Consensus,
+    verifier: V,
+) -> Result<DurableChain<V>, Error> {
     directory(&options.directory)?;
     let root = options.directory.canonicalize().map_err(|_| Error::Scan)?;
     let manifest_path = root.join(&options.manifest);
@@ -322,7 +392,7 @@ pub(super) fn open_pq(
         .map_err(|_| Error::Scan)?;
     let manifest =
         monario_node::cli::manifest::parse(&bytes, options.profile).map_err(|_| Error::Scan)?;
-    if manifest.consensus != monario_node::cli::manifest::Consensus::PqTestnetTransparentV2 {
+    if manifest.consensus != expected {
         return Err(Error::Scan);
     }
     let path = root.join(manifest.file);
@@ -369,7 +439,7 @@ pub(super) fn open_pq(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Scan)?
         .as_secs();
-    let verifier = TestnetVerifier::new(options.profile).map_err(|_| Error::Scan)?;
+
     let opened = if let Some(commitment) = options.checkpoint {
         DurableChain::open_read_only_with_checkpoint(
             &path,

@@ -21,6 +21,433 @@ const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
 const NOTE_BYTES: usize = 40;
 const OUTGOING_NOTE_BYTES: usize = NOTE_BYTES + 32;
 
+type Hash = [u8; 32];
+
+fn pool_id(data: &[u8]) -> Hash {
+    Sha256::new()
+        .chain_update(b"Monario/bridge-test/id")
+        .chain_update(data)
+        .finalize()
+        .into()
+}
+
+fn exclusion(spent: &[Hash], mut key: Hash) -> Vec<u8> {
+    use std::collections::BTreeMap;
+    let pair = |a: Hash, b: Hash| -> Hash {
+        Sha256::new()
+            .chain_update(b"MNS4")
+            .chain_update(a)
+            .chain_update(b)
+            .finalize()
+            .into()
+    };
+    let mut nodes: BTreeMap<_, _> = spent.iter().map(|nf| (*nf, pool_id(nf))).collect();
+    let mut empty = [0; 32];
+    let mut path = Vec::with_capacity(8192);
+    for level in 0..256 {
+        let sibling = |mut k: Hash| {
+            k[level / 8] ^= 1 << (level % 8);
+            k
+        };
+        path.extend(nodes.get(&sibling(key)).unwrap_or(&empty));
+        let parent = |mut k: Hash| {
+            k[level / 8] &= !(1 << (level % 8));
+            k
+        };
+        let get = |k| nodes.get(&k).copied().unwrap_or(empty);
+        nodes = nodes
+            .keys()
+            .map(|k| {
+                let p = parent(*k);
+                (p, pair(get(p), get(sibling(p))))
+            })
+            .collect();
+        key = parent(key);
+        empty = pair(empty, empty);
+    }
+    path
+}
+
+fn membership(mut leaves: Vec<Hash>, mut position: usize) -> (Hash, Vec<u8>) {
+    let mut path = Vec::new();
+    let mut empty = [0; 32];
+    let pair = |a: Hash, b: Hash| -> Hash {
+        Sha256::new()
+            .chain_update(b"MNT1")
+            .chain_update(a)
+            .chain_update(b)
+            .finalize()
+            .into()
+    };
+    for _ in 0..32 {
+        path.extend(leaves.get(position ^ 1).unwrap_or(&empty));
+        position >>= 1;
+        leaves = leaves
+            .chunks(2)
+            .map(|c| pair(c[0], c.get(1).copied().unwrap_or(empty)))
+            .collect();
+        empty = pair(empty, empty);
+    }
+    (leaves[0], path)
+}
+
+/// One validated transparent input and a separately derived change key.
+#[cfg(feature = "pq-testnet")]
+pub struct DepositFunding<'a> {
+    /// Spending key for the selected output.
+    pub key: &'a super::PqTransparentKey,
+    /// Fresh internal key for change.
+    pub change: &'a super::PqTransparentKey,
+    /// Transaction identifier from the active chain.
+    pub transaction: Hash,
+    /// Index of the selected output.
+    pub index: u32,
+    /// Validated value of the selected output in atoms.
+    pub value: u64,
+    /// Fee in atoms.
+    pub fee: u64,
+    /// First height at which the authorization expires.
+    pub expiry: u64,
+}
+
+/// Rebuild from consensus-verified transactions in canonical block order.
+/// On a fork discard this snapshot and replay the replacement history.
+#[derive(Default)]
+pub struct PoolHistory {
+    tip: [u8; 32],
+    outputs: Vec<(u32, PqShieldedEncryptedOutput)>,
+    spent: Vec<[u8; 32]>,
+}
+
+impl PoolHistory {
+    /// Apply only a transaction from the authenticated v5 chain.
+    pub fn apply_verified(&mut self, tx: &[u8]) -> Result<(), Error> {
+        let size = |offset: usize| -> Result<usize, Error> {
+            Ok(u32::from_be_bytes(
+                tx.get(offset..offset + 4)
+                    .ok_or(Error::Derivation)?
+                    .try_into()
+                    .map_err(|_| Error::Derivation)?,
+            ) as usize)
+        };
+        let deposit = tx.starts_with(b"MPD4");
+        if tx.len() > 400_000 {
+            return Err(Error::Derivation);
+        }
+        let records = if deposit {
+            let len = size(2389)?;
+            if !(1..=380_000).contains(&len) || tx.get(2393 + len..2397 + len) != Some(b"MPST") {
+                return Err(Error::Derivation);
+            }
+            tx.get(36..2389)
+        } else if tx.starts_with(b"MPS4") {
+            if tx.len() != 398798 {
+                return Err(Error::Derivation);
+            }
+            tx.get(124..4830)
+        } else if tx.starts_with(b"MPE5") {
+            let len = size(124)?;
+            if !(1..=390_000).contains(&len) || tx.len() != 128 + len + 8192 {
+                return Err(Error::Derivation);
+            }
+            tx.get(124..124)
+        } else {
+            return Ok(());
+        }
+        .ok_or(Error::Derivation)?;
+        if tx[4..36] != self.tip {
+            return Err(Error::Derivation);
+        }
+        let decoded = records
+            .chunks_exact(2353)
+            .enumerate()
+            .map(|(index, bytes)| Ok((index as u32, PqShieldedEncryptedOutput::decode(bytes)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        if !deposit {
+            self.spent
+                .push(tx[92..124].try_into().map_err(|_| Error::Derivation)?);
+        }
+        self.outputs.extend(decoded);
+        self.tip = pool_id(tx);
+        Ok(())
+    }
+
+    /// Withdraw one entire note minus the fixed one-atom fee. The trusted local
+    /// prover receives the private witness and must never log or transmit it.
+    /// Submit only through a node that independently verifies the returned proof.
+    pub fn withdraw_note(
+        &self,
+        key: &PqShieldedTestnetKey,
+        position: u32,
+        address: &str,
+        prove: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let destination =
+            monario_address::pq::PqAddress::decode(address, key.network(), key.profile())
+                .map_err(|_| Error::Derivation)?
+                .key_commitment();
+        self.build_spend(key, position, destination, None, prove)
+    }
+
+    /// Send one note into two private outputs. Amounts must total the note less
+    /// the fixed fee. The trusted local prover receives the private witness.
+    pub fn send_private(
+        &self,
+        key: &PqShieldedTestnetKey,
+        position: u32,
+        sender: &PqShieldedOutgoingViewKey,
+        payments: [(&PqShieldedRecipient, u64); 2],
+        prove: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        self.build_spend(key, position, [0; 48], Some((sender, payments)), prove)
+    }
+
+    fn build_spend(
+        &self,
+        key: &PqShieldedTestnetKey,
+        position: u32,
+        destination: [u8; 48],
+        outputs: Option<(&PqShieldedOutgoingViewKey, [(&PqShieldedRecipient, u64); 2])>,
+        prove: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let (_, note) = self
+            .recover(key)?
+            .into_iter()
+            .find(|(p, _)| *p == position)
+            .ok_or(Error::Derivation)?;
+        if note.amount() <= 1 {
+            return Err(Error::Derivation);
+        }
+        let nf = key.nullifier(&note, position)?;
+        let (root, path) = membership(self.leaves(), position as usize);
+        let debit = if outputs.is_none() { note.amount() } else { 1 };
+        let amount = debit.to_be_bytes();
+        let mut request = Zeroizing::new(Vec::with_capacity(6400));
+        for field in [
+            key.profile().as_slice(),
+            &self.tip,
+            &destination,
+            &amount,
+            &position.to_be_bytes(),
+            &note.amount().to_be_bytes(),
+            key.spend_secret(),
+            note.rho(),
+            &root,
+            &path,
+        ] {
+            request.extend_from_slice(field);
+        }
+        let mut expected = Vec::new();
+        if let Some((sender, payments)) = outputs {
+            if sender.profile() != key.profile()
+                || sender.network() != key.network()
+                || payments[0].1.checked_add(payments[1].1) != Some(note.amount() - 1)
+            {
+                return Err(Error::Derivation);
+            }
+            for (i, (recipient, value)) in payments.into_iter().enumerate() {
+                let output = sender.encrypt_output(i as u32, recipient, value)?;
+                let (enc, ct) = output.outgoing_ciphertext();
+                let opening = sender.open_outgoing_note(i as u32, &output.commitment(), enc, ct)?;
+                request.extend(value.to_be_bytes());
+                request.extend(opening.spend_key_commitment());
+                request.extend(opening.rho());
+                let encoded = output.encode();
+                request.extend(&encoded);
+                expected.extend(encoded);
+            }
+        }
+        let record = prove(&request).ok_or(Error::Derivation)?;
+        if record.len() < 88
+            || record[..8] != amount
+            || record[8..56] != destination
+            || record[56..88] != nf
+        {
+            return Err(Error::Derivation);
+        }
+        let tag = if outputs.is_some() {
+            if record.len() != 88 + 4706 + 385776 || record[88..4794] != expected {
+                return Err(Error::Derivation);
+            }
+            b"MPS4"
+        } else {
+            let len = u32::from_be_bytes(
+                record
+                    .get(88..92)
+                    .ok_or(Error::Derivation)?
+                    .try_into()
+                    .map_err(|_| Error::Derivation)?,
+            ) as usize;
+            if !(1..=390_000).contains(&len) || record.len() != 92 + len {
+                return Err(Error::Derivation);
+            }
+            b"MPE5"
+        };
+        Ok([
+            tag.as_slice(),
+            &self.tip,
+            &record,
+            &exclusion(&self.spent, nf),
+        ]
+        .concat())
+    }
+
+    /// Construct and authorize a v5 deposit using a trusted local prover.
+    /// Never return public change to the input address. The node independently
+    /// checks the selected outpoint, amount, signature, fee and proof.
+    #[cfg(feature = "pq-testnet")]
+    pub fn deposit(
+        &self,
+        funding: DepositFunding<'_>,
+        sender: &PqShieldedOutgoingViewKey,
+        recipient: &PqShieldedRecipient,
+        amount: u64,
+        prove: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        use monario_pq_consensus::transaction_auth::{
+            Authorization, Output, SpendInput, SpendTransaction, TransactionEffects,
+        };
+        let change = funding
+            .value
+            .checked_sub(amount)
+            .and_then(|v| v.checked_sub(funding.fee))
+            .filter(|v| *v > 0)
+            .ok_or(Error::Derivation)?;
+        for key in [funding.key, funding.change] {
+            if key.profile != sender.profile() || key.address().network() != sender.network() {
+                return Err(Error::Derivation);
+            }
+        }
+        if funding.key.address() == funding.change.address() {
+            return Err(Error::Derivation);
+        }
+        let prefix = self.deposit_prefix(sender, recipient, amount, prove)?;
+        let lock = sha2::Sha384::new()
+            .chain_update(b"Monario/bridge-test/deposit")
+            .chain_update(&prefix)
+            .finalize()
+            .into();
+        let effects = TransactionEffects::new(
+            vec![
+                Output {
+                    key_commitment: lock,
+                    value_atoms: amount,
+                },
+                Output {
+                    key_commitment: funding.change.address().key_commitment(),
+                    value_atoms: change,
+                },
+            ],
+            funding.fee,
+            funding.expiry,
+        )
+        .map_err(|_| Error::Derivation)?;
+        let domain = pool_id(&[b"deposit".as_slice(), &sender.profile()].concat());
+        let authorization = Authorization::sign(
+            funding.key.signing_key(),
+            domain,
+            funding.transaction,
+            funding.index,
+            &effects,
+        )
+        .map_err(|_| Error::Derivation)?;
+        let signed = SpendTransaction::new(
+            vec![SpendInput {
+                previous_transaction: funding.transaction,
+                previous_index: funding.index,
+                authorization,
+            }],
+            effects,
+        )
+        .and_then(|tx| tx.encode())
+        .map_err(|_| Error::Derivation)?;
+        Ok([b"MPD4".as_slice(), &prefix, &signed].concat())
+    }
+
+    /// Prepare the signed payload prefix for a transparent deposit. The
+    /// transparent authorization must commit to this exact prefix and amount.
+    pub fn deposit_prefix(
+        &self,
+        sender: &PqShieldedOutgoingViewKey,
+        recipient: &PqShieldedRecipient,
+        amount: u64,
+        prove: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let output = sender.encrypt_output(0, recipient, amount)?;
+        let (enc, ct) = output.outgoing_ciphertext();
+        let opening = sender.open_outgoing_note(0, &output.commitment(), enc, ct)?;
+        let request = Zeroizing::new(
+            [
+                sender.profile().as_slice(),
+                &amount.to_be_bytes(),
+                &output.commitment(),
+                opening.spend_key_commitment().as_slice(),
+                opening.rho(),
+            ]
+            .concat(),
+        );
+        let proof = prove(&request).ok_or(Error::Derivation)?;
+        if !(1..=380_000).contains(&proof.len()) {
+            return Err(Error::Derivation);
+        }
+        Ok([
+            self.tip.as_slice(),
+            &output.encode(),
+            &(proof.len() as u32).to_be_bytes(),
+            &proof,
+        ]
+        .concat())
+    }
+
+    /// Sum unspent private notes in the requested account and bounded receiver ranges.
+    pub fn account_balance(
+        &self,
+        seed: &Seed,
+        network: Network,
+        profile: Hash,
+        account: u32,
+        external: u32,
+        internal: u32,
+    ) -> Result<u64, Error> {
+        if external > 10_000 || internal > 10_000 || external + internal == 0 {
+            return Err(Error::Index);
+        }
+        let mut total = 0u64;
+        for (scope, count) in [(Scope::External, external), (Scope::Internal, internal)] {
+            for index in 0..count {
+                let key = seed.pq_shielded_testnet_key(network, profile, account, scope, index)?;
+                for (_, note) in self.recover(&key)? {
+                    total = total.checked_add(note.amount()).ok_or(Error::Derivation)?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Latest shared output transaction identifier.
+    pub fn tip(&self) -> [u8; 32] {
+        self.tip
+    }
+
+    /// Canonical note commitments in tree order.
+    pub fn leaves(&self) -> Vec<[u8; 32]> {
+        self.outputs.iter().map(|(_, o)| o.commitment()).collect()
+    }
+
+    /// Canonical nullifiers for constructing non-membership proofs.
+    pub fn nullifiers(&self) -> &[[u8; 32]] {
+        &self.spent
+    }
+
+    /// Trial-decrypt and exclude notes spent on this branch.
+    pub fn recover(&self, key: &PqShieldedTestnetKey) -> Result<Vec<(u32, PqShieldedNote)>, Error> {
+        key.recover_unspent(
+            self.outputs.iter().map(|(i, r)| (*i, r)),
+            &self.spent.iter().copied().collect(),
+        )
+    }
+}
+
 /// Deterministically derive a testnet ML-KEM-768 receiver key.
 ///
 /// The feature is opt-in. Mainnet derivation is rejected until the address,
@@ -745,6 +1172,53 @@ mod tests {
             key.open_note(9, &mismatched_commitment, &encapsulated_key, &ciphertext),
             Err(Error::Crypto)
         ));
+    }
+
+    #[cfg(feature = "pq-testnet")]
+    #[test]
+    fn deposit_rejects_reused_public_change_before_proving() {
+        let profile = [9; 32];
+        let seed = Seed::from_bytes(&[1; 32]).unwrap();
+        let key = seed
+            .pq_testnet_key(Network::Test, profile, 0, Scope::External, 0)
+            .unwrap();
+        let sender = seed
+            .pq_shielded_testnet_outgoing_key(Network::Test, profile, 0)
+            .unwrap();
+        let address = seed
+            .pq_shielded_testnet_key(Network::Test, profile, 0, Scope::External, 0)
+            .unwrap()
+            .shielded_address()
+            .unwrap();
+        let recipient = PqShieldedRecipient::decode(&address, Network::Test, profile).unwrap();
+        let funding = DepositFunding {
+            key: &key,
+            change: &key,
+            transaction: [1; 32],
+            index: 0,
+            value: 100,
+            fee: 1,
+            expiry: 10,
+        };
+        assert!(
+            PoolHistory::default()
+                .deposit(funding, &sender, &recipient, 42, |_| panic!(
+                    "must not prove"
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pool_rejects_incomplete_records_without_changing_tip() {
+        let mut history = PoolHistory::default();
+        for tag in [b"MPD4", b"MPS4", b"MPE5"] {
+            let mut truncated = [0; 124];
+            truncated[..4].copy_from_slice(tag);
+            assert!(history.apply_verified(&truncated).is_err());
+        }
+        assert_eq!(history.tip(), [0; 32]);
+        assert!(history.nullifiers().is_empty());
     }
 
     #[test]

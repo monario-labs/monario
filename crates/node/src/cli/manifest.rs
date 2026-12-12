@@ -8,12 +8,16 @@ pub enum Consensus {
     #[default]
     V6,
     PqTestnetTransparentV2,
+    #[cfg(feature = "pq-shielded-testnet")]
+    PqTestnetShieldedV5,
 }
 
 impl Consensus {
     pub fn name(self) -> &'static str {
         match self {
             Self::V6 => "v6",
+            #[cfg(feature = "pq-shielded-testnet")]
+            Self::PqTestnetShieldedV5 => "pq-testnet-shielded-v5",
             Self::PqTestnetTransparentV2 => "pq-testnet-transparent-v2",
         }
     }
@@ -161,6 +165,22 @@ fn build(bytes: &[u8]) -> Result<([u8; 32], Manifest), Error> {
         Consensus::V6 => Chain::new(config.clone(), root, V6Verifier)
             .map_err(|_| Error::Configuration)?
             .validation_profile(),
+        #[cfg(feature = "pq-shielded-testnet")]
+        Consensus::PqTestnetShieldedV5 => {
+            if doc.history_blocks.is_some()
+                || doc.script_bytes < 1064
+                || doc.transaction_bytes < 400_000
+            {
+                return Err(Error::Configuration);
+            }
+            Chain::new(
+                config.clone(),
+                root,
+                crate::pq_pool::Verifier::new([9; 32], true),
+            )
+            .map_err(|_| Error::Configuration)?
+            .validation_profile()
+        }
         Consensus::PqTestnetTransparentV2 => {
             #[cfg(feature = "pq-testnet")]
             {
@@ -194,6 +214,22 @@ fn build(bytes: &[u8]) -> Result<([u8; 32], Manifest), Error> {
 pub fn initialize(path: &Path, manifest: &Manifest, now: u64) -> Result<[u8; 32], Error> {
     match manifest.consensus {
         Consensus::V6 => initialize_with_verifier(path, manifest, now, V6Verifier),
+        #[cfg(feature = "pq-shielded-testnet")]
+        Consensus::PqTestnetShieldedV5 => {
+            let profile = Chain::new(
+                manifest.config.clone(),
+                manifest.root,
+                crate::pq_pool::Verifier::new([9; 32], true),
+            )
+            .map_err(|_| Error::Configuration)?
+            .validation_profile();
+            initialize_with_verifier(
+                path,
+                manifest,
+                now,
+                crate::pq_pool::Verifier::new(profile, true),
+            )
+        }
         Consensus::PqTestnetTransparentV2 => {
             #[cfg(feature = "pq-testnet")]
             {

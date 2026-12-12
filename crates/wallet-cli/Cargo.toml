@@ -39,6 +39,7 @@ zcash_script = "=0.6.0"
 
 [features]
 default = []
+pq-shielded-testnet = ["pq-testnet", "monario-node/pq-shielded-testnet", "monario-wallet/pq-shielded-testnet"]
 pq-testnet = [
     "monario-wallet/pq-testnet",
     "monario-wallet-scan/pq-testnet",

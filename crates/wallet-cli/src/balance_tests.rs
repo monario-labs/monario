@@ -409,10 +409,33 @@ fn manifest_file(path: &Path, cfg: &Config) -> [u8; 32] {
 #[cfg(feature = "pq-testnet")]
 #[test]
 fn balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward() {
+    check_pq_balance(
+        "pq-testnet-transparent-v2",
+        |profile| monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap(),
+        false,
+    );
+}
+
+#[cfg(feature = "pq-shielded-testnet")]
+#[test]
+fn balance_uses_shielded_v5_profile_for_mined_reward() {
+    check_pq_balance(
+        "pq-testnet-shielded-v5",
+        |profile| monario_node::pq_pool::Verifier::shielded(profile).unwrap(),
+        true,
+    );
+}
+
+#[cfg(feature = "pq-testnet")]
+fn check_pq_balance<V: monario_chain::transactions::TransactionVerifier>(
+    name: &str,
+    make: impl FnOnce([u8; 32]) -> V,
+    replay: bool,
+) {
     let dir = private_dir();
     let mut document: serde_json::Value =
         serde_json::from_str(&monario_node::cli::manifest::template().unwrap()).unwrap();
-    document["consensus"] = "pq-testnet-transparent-v2".into();
+    document["consensus"] = name.into();
     document["chain_id"] = serde_json::json!("11".repeat(32));
     document["root_id"] = serde_json::json!("22".repeat(32));
     document["root_commitment"] = serde_json::json!("33".repeat(32));
@@ -462,7 +485,7 @@ fn balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward() {
         profile,
     )
     .unwrap();
-    let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(profile).unwrap();
+    let verifier = make(profile);
     let chain = DurableChain::open(
         &chain_path,
         manifest.config,
@@ -532,12 +555,12 @@ fn balance_uses_manifest_selected_pq_verifier_and_scans_mined_reward() {
     assert_eq!(output["confirmed_transparent_atoms"], "0");
     assert_eq!(output["immature_coinbase_atoms"], reward.get().to_string());
     assert_eq!(output["receipt_count"], 1);
-    assert_eq!(output["full_chain_replay"], false);
+    assert_eq!(output["full_chain_replay"], replay);
     let resumed =
         serde_json::to_value(crate::balance::execute(&store, 0, options).unwrap()).unwrap();
     assert_eq!(resumed["height"], "1");
     assert_eq!(resumed["immature_coinbase_atoms"], reward.get().to_string());
-    assert_eq!(resumed["full_chain_replay"], false);
+    assert_eq!(resumed["full_chain_replay"], replay);
 }
 
 #[test]

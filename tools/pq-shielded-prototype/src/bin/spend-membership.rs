@@ -63,7 +63,7 @@ fn hash(domain: [u8; 4], parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn encrypted_bundle_digest(outputs: &[note_encryption::EncryptedOutput; 2]) -> [u8; 32] {
+fn encrypted_bundle_digest(outputs: &[note_encryption::EncryptedOutput]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"Monario/testnet/pq-encrypted-output-bundle/v1\0");
     for (index, output) in outputs.iter().enumerate() {
@@ -290,6 +290,33 @@ fn bridge_digest(pool_id: &[u8; 32], payout: &[u8; 48], bundle: &[u8; 32]) -> [u
     hash(*b"MBR3", &[pool_id, payout, bundle])
 }
 
+fn exit_digest(parent: &[u8; 32], destination: &[u8; 48]) -> [u8; 32] {
+    hash(*b"MEX5", &[parent, destination])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_exit(
+    verifier: &ZKVerifier<Sha256HashSuite>,
+    profile: &[u8; 32],
+    amount: u64,
+    nf: &[u8; 32],
+    anchor: &[u8; 32],
+    parent: &[u8; 32],
+    destination: &[u8; 48],
+    proof: Vec<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let words = |d: &[u8; 32]| bytes_to_words(d).into_iter().map(|v| Word(u64::from(v)));
+    let mut public: Vec<_> = words(profile).collect();
+    public.push(Word(amount));
+    public.extend(words(nf));
+    public.extend(words(anchor));
+    public.extend(words(&exit_digest(parent, destination)));
+    let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
+    verifier.verify(&public, &mut transcript)?;
+    transcript.finalize()?;
+    Ok(())
+}
+
 fn verify_bridge(verifier: &ZKVerifier<Sha256HashSuite>) -> Result<(), Box<dyn Error>> {
     let mut data = Vec::new();
     std::io::stdin().take(400_001).read_to_end(&mut data)?;
@@ -449,18 +476,26 @@ fn spend(
     let builder = CircuitBuilder::new();
     let profile = public_digest(&builder);
     let input = add_note(&builder, profile, true, false);
-    let outputs: [NoteWires; 2] = std::array::from_fn(|_| add_note(&builder, profile, false, true));
+    let exit = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--export-exit" | "--verify-exit"));
+    let outputs: Vec<_> = (0..if exit { 0 } else { 2 })
+        .map(|_| add_note(&builder, profile, false, true))
+        .collect();
     let fee = builder.add_inout();
-    let (outputs_sum, output_carry) = builder.iadd(outputs[0].amount, outputs[1].amount);
-    assert_no_u64_overflow(&builder, "outputs_sum_no_overflow", output_carry);
-    let (outputs_and_fee, fee_carry) = builder.iadd(outputs_sum, fee);
-    assert_no_u64_overflow(&builder, "outputs_fee_sum_no_overflow", fee_carry);
-    builder.assert_eq(
-        "input_equals_outputs_and_fee",
-        input.amount,
-        outputs_and_fee,
-    );
-
+    if exit {
+        builder.assert_eq("withdraw_entire_note", input.amount, fee);
+    } else {
+        let (outputs_sum, output_carry) = builder.iadd(outputs[0].amount, outputs[1].amount);
+        assert_no_u64_overflow(&builder, "outputs_sum_no_overflow", output_carry);
+        let (outputs_and_fee, fee_carry) = builder.iadd(outputs_sum, fee);
+        assert_no_u64_overflow(&builder, "outputs_fee_sum_no_overflow", fee_carry);
+        builder.assert_eq(
+            "input_equals_outputs_and_fee",
+            input.amount,
+            outputs_and_fee,
+        );
+    }
     let nullifier = public_digest(&builder);
     let (computed_root, sibling_wires, directions) = add_membership(&builder, input.commitment);
     // The low bit is the leaf-level branch. No separate position witness.
@@ -485,13 +520,41 @@ fn spend(
     let encrypted_bundle = public_digest(&builder);
 
     let circuit = builder.build();
+    if args.iter().any(|arg| arg == "--verify-exit") {
+        let mut stdin = std::io::stdin().lock();
+        let profile = read::<32>(&mut stdin)?;
+        let anchor = read::<32>(&mut stdin)?;
+        let parent = read::<32>(&mut stdin)?;
+        let amount = u64::from_be_bytes(read(&mut stdin)?);
+        let destination = read::<48>(&mut stdin)?;
+        let nf = read::<32>(&mut stdin)?;
+        let mut proof = Vec::new();
+        stdin.take(390_001).read_to_end(&mut proof)?;
+        if proof.len() > 390_000 {
+            return Err("oversized exit proof".into());
+        }
+        let verifier =
+            ZKVerifier::<Sha256HashSuite>::setup(circuit.constraint_system().clone(), 1)?;
+        verify_exit(
+            &verifier,
+            &profile,
+            amount,
+            &nf,
+            &anchor,
+            &parent,
+            &destination,
+            proof,
+        )?;
+        println!("verified");
+        return Ok(None);
+    }
     if args.iter().any(|arg| arg == "--verify-bridge") {
         let verifier =
             ZKVerifier::<Sha256HashSuite>::setup(circuit.constraint_system().clone(), 1)?;
         verify_bridge(&verifier)?;
         return Ok(None);
     }
-    let exporting = args.iter().any(|arg| arg == "--export-bridge");
+    let exporting = exit || args.iter().any(|arg| arg == "--export-bridge");
     let mut stdin = std::io::stdin().lock();
     let context = if exporting {
         Bridge {
@@ -552,7 +615,7 @@ fn spend(
         for sibling in &mut path.siblings {
             *sibling = read(&mut stdin)?;
         }
-        for index in 0..2 {
+        for index in 0..outputs.len() {
             path.output_amounts[index] = u64::from_be_bytes(read(&mut stdin)?);
             path.output_spend_key_commitments[index] = read(&mut stdin)?;
             path.output_rhos[index] = read(&mut stdin)?;
@@ -572,7 +635,7 @@ fn spend(
         },
     ];
     let encrypted_outputs = if exporting {
-        [supplied.remove(0), supplied.remove(0)]
+        supplied
     } else {
         let generated_outputs = [
             note_encryption::encrypt_output(
@@ -592,7 +655,7 @@ fn spend(
                 &output_notes[1],
             )?,
         ];
-        [
+        vec![
             note_encryption::EncryptedOutput::decode(&generated_outputs[0].encode())?,
             note_encryption::EncryptedOutput::decode(&generated_outputs[1].encode())?,
         ]
@@ -604,7 +667,11 @@ fn spend(
             digest
         }
     };
-    let bundle_digest_value = bind(encrypted_bundle_digest(&encrypted_outputs));
+    let bundle_digest_value = if exit {
+        exit_digest(&context.pool_id, &payout)
+    } else {
+        bind(encrypted_bundle_digest(&encrypted_outputs))
+    };
     let nk = hash(KEY_DOMAIN, &[&path.secret]);
     let commitment_value = note_commitment(&profile_id, path.amount, &nk, &path.rho);
     let claimed_position = leaf ^ u32::from(args.iter().any(|arg| arg == "--wrong-position"));
@@ -667,6 +734,25 @@ fn spend(
     let mut prover_transcript = ProverTranscript::new(StdChallenger::default());
     prover.prove(&witness, rand::rng(), &mut prover_transcript)?;
     let proof = prover_transcript.finalize();
+    if exit {
+        verify_exit(
+            &verifier,
+            &profile_id,
+            debit,
+            &nullifier_value,
+            &root_value,
+            &context.pool_id,
+            &payout,
+            proof.clone(),
+        )?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&debit.to_be_bytes())?;
+        stdout.write_all(&payout)?;
+        stdout.write_all(&nullifier_value)?;
+        stdout.write_all(&(proof.len() as u32).to_be_bytes())?;
+        stdout.write_all(&proof)?;
+        return Ok(None);
+    }
     let prove_time = prove_started.elapsed();
     let verify_started = Instant::now();
     let mut verifier_transcript = VerifierTranscript::new(StdChallenger::default(), proof.clone());

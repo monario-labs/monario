@@ -1338,8 +1338,7 @@ pub fn execute(
     stop: &Arc<AtomicBool>,
 ) -> Result<(), Error> {
     let consensus = selected_consensus(&command)?;
-    if consensus == manifest::Consensus::PqTestnetTransparentV2
-        && matches!(command.action, Action::Run | Action::Mine)
+    if consensus != manifest::Consensus::V6 && matches!(command.action, Action::Run | Action::Mine)
     {
         return execute_pq_runtime(command, input, output, stop);
     }
@@ -1705,7 +1704,7 @@ fn execute_pq_runtime(
         .map_err(|_| Error::Configuration)?;
     let file = command.manifest.as_deref().ok_or(Error::Configuration)?;
     let manifest = manifest::parse(&bounded(&root, file, 16_384)?, command.profile)?;
-    if manifest.consensus != manifest::Consensus::PqTestnetTransparentV2
+    if manifest.consensus == manifest::Consensus::V6
         || command.action == Action::Mine
             && command
                 .mining
@@ -1778,6 +1777,16 @@ fn execute_pq_runtime(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Runtime)?
         .as_secs();
+    #[cfg(feature = "pq-shielded-testnet")]
+    let verifier = {
+        let enabled = manifest.consensus == manifest::Consensus::PqTestnetShieldedV5;
+        #[cfg(not(test))]
+        if enabled {
+            crate::pq_pool::pinned_helper().map_err(|_| Error::Configuration)?;
+        }
+        crate::pq_pool::Verifier::new(command.profile, enabled)
+    };
+    #[cfg(not(feature = "pq-shielded-testnet"))]
     let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(command.profile)
         .map_err(|_| Error::Configuration)?;
     let mut chain = if let Some(commitment) = command.state_checkpoint {

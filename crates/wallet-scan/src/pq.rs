@@ -154,7 +154,7 @@ pub struct Scanner {
 impl Scanner {
     /// Bind the scanner to one validated chain profile and bounded watch set.
     pub fn new(
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
         network: Network,
         accounts: Vec<WatchAccount>,
         limits: Limits,
@@ -227,7 +227,7 @@ impl Scanner {
     pub fn restore_cache(
         &mut self,
         wallet: &WalletStore,
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
     ) -> Result<bool, Error> {
         if source.profile_id()? != self.profile || source.chain()?.root_id() != self.root {
             return Err(Error::WrongChain);
@@ -324,7 +324,7 @@ impl Scanner {
     pub fn save_cache(
         &self,
         wallet: &WalletStore,
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
     ) -> Result<(), Error> {
         self.current(source)?;
         let mut encoded = Vec::new();
@@ -363,7 +363,7 @@ impl Scanner {
     /// is discarded so no partial or stale balance can be mistaken for current.
     pub fn sync(
         &mut self,
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
         blocks: usize,
     ) -> Result<Progress, Error> {
         if blocks == 0 || source.profile_id()? != self.profile {
@@ -411,7 +411,7 @@ impl Scanner {
     /// Return confirmed mature and immature funds only when fully caught up.
     pub fn balance(
         &self,
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
         account: u32,
     ) -> Result<Balance, Error> {
         self.current(source)?;
@@ -447,7 +447,7 @@ impl Scanner {
     /// Current owned outputs for explicit spending selection.
     pub fn unspent_coins(
         &self,
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
     ) -> Result<&BTreeMap<OutPoint, OwnedCoin>, Error> {
         self.current(source)?;
         Ok(&self.state.owned)
@@ -687,7 +687,7 @@ impl Scanner {
         })
     }
 
-    fn current(&self, source: &DurableChain<TestnetVerifier>) -> Result<(), Error> {
+    fn current(&self, source: &DurableChain<impl TransactionVerifier>) -> Result<(), Error> {
         if source.profile_id()? != self.profile || source.chain()?.root_id() != self.root {
             return Err(Error::WrongChain);
         }
@@ -699,7 +699,7 @@ impl Scanner {
 
     fn scan_block(
         &mut self,
-        source: &DurableChain<TestnetVerifier>,
+        source: &DurableChain<impl TransactionVerifier>,
         id: Hash,
     ) -> Result<(), Error> {
         let chain = source.chain()?;
@@ -744,7 +744,9 @@ impl Scanner {
                 if self.state.coins.len() >= self.limits.unspent_coins {
                     return Err(Error::Capacity);
                 }
-                if output.script.len() != 52 || &output.script[..4] != b"MPQO" {
+                let pool =
+                    output.script.len() == 1064 && output.script.starts_with(b"MPF4") && index == 0;
+                if !pool && (output.script.len() != 52 || &output.script[..4] != b"MPQO") {
                     return Err(Error::InvalidBody);
                 }
                 let outpoint = OutPoint {
@@ -759,6 +761,9 @@ impl Scanner {
                 };
                 if self.state.coins.insert(outpoint, coin.clone()).is_some() {
                     return Err(Error::InvalidBody);
+                }
+                if pool {
+                    continue;
                 }
                 let commitment: [u8; 48] = coin.script[4..]
                     .try_into()

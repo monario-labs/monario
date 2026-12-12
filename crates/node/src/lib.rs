@@ -1,5 +1,7 @@
 //! Explicitly driven node runtime. Construction opens no sockets and generates no root.
 pub mod cli;
+#[cfg(any(feature = "pq-shielded-testnet", all(test, feature = "pq-testnet")))]
+pub mod pq_pool;
 pub mod lookup;
 pub mod mining;
 mod orphans;
