@@ -115,8 +115,12 @@ on the active chain. A queued transaction might never be mined.
   and regular file growth. Linux also caps address space at 3 GiB, disables
   dumpability and sets no-new-privileges. The Linux helper prestarts Rayon
   and applies a synchronized syscall allowlist before reading the witness.
-  macOS requests a deny-by-default sandbox. Windows job limits alone leave
-  filesystem reads and networking possible. The helper sees secret witnesses and must
+  macOS requests a deny-by-default sandbox. For Windows proof and verification
+  modes the launcher starts a fresh AppContainer without capabilities, passes
+  only standard handles and ties worker lifetime to the launcher job. The
+  container can still use its own profile and resources with applicable ACLs.
+  A hard termination can leave a disposable profile behind. The launcher and
+  OS remain trusted. The helper sees secret witnesses and must
   be trusted. Independent proof and privacy reviews remain outstanding.
 
 ### Local GUI payment test

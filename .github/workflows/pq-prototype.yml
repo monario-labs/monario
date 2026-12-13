@@ -66,6 +66,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Install X11 keyboard and display libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 libxcb-xkb1 xvfb xauth
       - name: Build matching wallet and node, then confirm native GUI payments
         shell: bash
         run: |
@@ -75,7 +78,10 @@ jobs:
           cargo +1.99.1 test --locked --manifest-path "$manifest" --bin spend-membership worker_limits_initialize_in_child
           cargo +1.99.1 build --locked --manifest-path "$manifest" --bin spend-membership
           helper=spend-membership
-          if [[ "$RUNNER_OS" == Windows ]]; then helper+=.exe; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            helper+=.exe
+            cargo +1.99.1 test --locked --manifest-path "$manifest" --test windows_isolation
+          fi
           mkdir -p target/debug
           cp "tools/pq-shielded-prototype/target/debug/$helper" target/debug/
           if [[ "$RUNNER_OS" == macOS ]]; then

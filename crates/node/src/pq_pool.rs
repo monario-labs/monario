@@ -209,6 +209,10 @@ fn run_worker(
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
+        // CreateProcessW needs the local app data path to resolve an AppContainer.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            command.env("LOCALAPPDATA", local);
+        }
         if let Some(root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", root);
         }

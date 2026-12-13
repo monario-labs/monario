@@ -346,6 +346,10 @@ impl eframe::App for Native {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(200));
         let app = &mut self.app;
+        if app.node.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         let tip = height(app);
         app.drain_jobs();
         app.render_ui(ctx);

@@ -735,12 +735,47 @@ fn worker_limit_child() {
     }
 }
 
+#[cfg(windows)]
+#[path = "../windows_worker.rs"]
+mod windows_worker;
+
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    if let Some(mode) = std::env::args().nth(1)
+        && matches!(
+            mode.as_str(),
+            "--export-exit"
+                | "--verify-exit"
+                | "--export-bridge"
+                | "--verify-bridge"
+                | "--prove-deposit"
+                | "--verify-deposit"
+                | "--prove-batch"
+                | "--verify-batch"
+                | "--isolation-probe"
+        )
+        && !windows_worker::contained()?
+    {
+        return windows_worker::launch(&mode).map_err(Into::into);
+    }
     #[cfg(target_os = "linux")]
     rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build_global()?;
     restrict_worker()?;
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--isolation-probe") {
+        let mut path = String::new();
+        std::io::stdin().read_line(&mut path)?;
+        std::fs::File::open(path.trim()).expect_err("worker read a host file");
+        let mut port = String::new();
+        std::io::stdin().read_line(&mut port)?;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port.trim().parse::<u16>()?));
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2))
+            .expect_err("worker reached a loopback listener");
+        println!("restricted");
+        return Ok(());
+    }
     match std::env::args().nth(1).as_deref() {
         Some("--prove-batch") => return batch(true),
         Some("--verify-batch") => return batch(false),
