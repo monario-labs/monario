@@ -149,6 +149,18 @@ fn pq_send_requires_explicit_payment_fields_and_validated_scan_configuration() {
     assert!(command.action == Action::PqSend);
     assert!(command.needs_password());
 
+    let mut piped = values.clone();
+    piped.push("--payment-stdin".into());
+    assert!(Command::parse(piped.clone().into_iter().map(OsString::from)).is_err());
+    let start = piped.iter().position(|v| v == "--recipient").unwrap();
+    piped.drain(start..start + 4);
+    let mut payment = parse(piped).pq_payment.unwrap();
+    for invalid in [vec![1; 8], vec![0; 9], vec![1; 4105], vec![255; 12]] {
+        assert!(payment.read_payload(&mut invalid.as_slice()).is_err());
+    }
+    let data = [100u64.to_le_bytes().as_slice(), b"tpqs1ab-_cd"].concat();
+    payment.read_payload(&mut data.as_slice()).unwrap();
+
     for missing in [
         "--recipient",
         "--amount-atoms",

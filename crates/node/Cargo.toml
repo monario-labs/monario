@@ -39,6 +39,7 @@ monario-randomx = { path = "../randomx" }
 monario-wallet-scan = { path = "../wallet-scan" }
 
 [dev-dependencies]
+monario-wallet-scan = { path = "../wallet-scan", features = ["pq-shielded-testnet"] }
 monario-wallet = { path = "../wallet", features = ["pq-shielded-testnet"] }
 zcash_primitives = { version = "=0.31.0", default-features = false, features = ["std"] }
 zcash_protocol = "=0.11.0"

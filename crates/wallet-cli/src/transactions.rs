@@ -38,18 +38,49 @@ pub(super) struct PqPaymentOptions {
 #[cfg(feature = "pq-testnet")]
 impl PqPaymentOptions {
     pub(super) fn parse(options: &mut BTreeMap<String, OsString>) -> Result<Self, Error> {
-        let recipient = text(options.remove("--recipient"))?;
-        if recipient.is_empty() || recipient.len() > 4096 {
-            return Err(Error::Arguments);
-        }
+        let (recipient, amount_atoms) = if options.remove("--payment-stdin").is_some() {
+            // An empty receiver is never valid and requires a payload before execution.
+            (String::new(), 0)
+        } else {
+            let recipient = text(options.remove("--recipient"))?;
+            if recipient.is_empty() || recipient.len() > 4096 {
+                return Err(Error::Arguments);
+            }
+            (recipient, number(&text(options.remove("--amount-atoms"))?)?)
+        };
         Ok(Self {
             private_funds: options.remove("--private-funds").is_some(),
             recipient,
-            amount_atoms: number(&text(options.remove("--amount-atoms"))?)?,
+            amount_atoms,
             fee_atoms: number(&text(options.remove("--fee-atoms"))?)?,
             expiry_height: number(&text(options.remove("--expiry-height"))?)?,
             destination: submission::Destination::parse(options)?,
         })
+    }
+
+    pub(super) fn read_payload(&mut self, input: &mut impl Read) -> Result<(), Error> {
+        if !self.recipient.is_empty() {
+            return Ok(());
+        }
+        let mut amount = [0; 8];
+        input
+            .read_exact(&mut amount)
+            .map_err(|_| Error::Arguments)?;
+        let mut recipient = String::new();
+        input
+            .take(4097)
+            .read_to_string(&mut recipient)
+            .map_err(|_| Error::Arguments)?;
+        let amount = u64::from_le_bytes(amount);
+        if amount == 0
+            || !(1..=4096).contains(&recipient.len())
+            || !recipient.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(Error::Arguments);
+        }
+        self.recipient = recipient;
+        self.amount_atoms = amount;
+        Ok(())
     }
 }
 

@@ -93,20 +93,47 @@ on the active chain. A queued transaction might never be mined.
   checks all singles and searches at most 128 notes and 8,256 partial sums
   per account. It can miss a combination. Nullifiers are sorted. The proof
   checks the aggregate without publishing each input value.
-* Public deposits, payouts, timing, transaction type, input count and a
+* The GUI pipes the PQ recipient and amount to the wallet over stdin.
+  A private transfer randomizes the position of its payment and change
+  before encryption. Neither measure hides the public shape of a transaction.
+  Public deposits, payouts, timing, transaction type, input count and a
   small anonymity set still allow correlation. Pool updates serialize.
   Private spends are tied to the pool parent and have no height expiry.
   Stale or interrupted payments can leave reservations requiring review.
 * Receive lists unspent outputs with their canonical height and confirmations.
-  The encrypted balance cache is reused for the same tip, profile, account,
-  wallet revision and receiver ranges. New tips, forks or `--rescan` require
-  full history. This does not cache proofs or skip chain validation.
-  Supply sufficient external and internal ranges after seed recovery.
+  The encrypted cache stores the scanned tip, UTXO set, global note position
+  and owned unspent note metadata keyed by nullifier. The scanner follows
+  validated descendants from that tip. A disconnected tip, changed receiver
+  range, cache miss or explicit rescan requires replay from the root. Large
+  snapshots above 4 MiB are skipped. Chain opening and transaction construction
+  can still replay history and reverify proofs. Supply sufficient external and
+  internal ranges after seed recovery.
 * Each proof process has a fresh working directory, restricted environment,
-  two Rayon threads, bounded pipe data and a 60-second deadline. The helper
-  sees secret witnesses and runs with the user's privileges. This is not
-  an OS sandbox. Hard memory limits, trusted installation, independent
-  proof and privacy review, and end-to-end UI testing remain outstanding.
+  two Rayon threads, bounded pipe data and a 60-second deadline. Windows
+  restricts the job to one process and 2 GiB of committed process memory.
+  Linux and macOS cap CPU time and file descriptors and disable core dumps
+  and regular file growth. Linux also caps address space at 3 GiB, disables
+  dumpability and sets no-new-privileges. These controls leave filesystem
+  reads and networking possible. The helper sees secret witnesses and must
+  be trusted. Independent proof and privacy reviews remain outstanding.
+
+### Local GUI payment test
+
+Build the pinned helper first, copy it beside the node and wallet in
+`target/debug`, and set `MONARIO_PQ_VERIFIER_SHA256` to its verified SHA-256
+before compiling both commands. Use the same target directory for both.
+
+```sh
+cargo +1.96.1 build --locked -p monario-wallet-cli -p monario-node --features pq-shielded-testnet --bins
+cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --lib -- pq_gui_payments --ignored --nocapture
+```
+
+The ignored test drives the GUI action handlers in a separate test process.
+It uses a disposable wallet, real CLI executables and one local mining node
+without peers. It waits for normal reward maturity and checks mined receipts
+and private balances for shielding, transparent transfer, private transfer
+and a two-note withdrawal. It does not drive desktop clicks or test relay.
+The separate two-node test exercises synchronization and a withdrawal reorg.
 
 Run the balanced proof and verifier:
 

@@ -300,15 +300,17 @@ fn pq_send_uses_validated_testnet_selection_and_pinned_inbox() {
     )
     .unwrap();
     assert_eq!(spec.args[0], "pq-send");
+    assert!(!spec.args.contains(&pq_recipient));
+    assert!(!spec.args.iter().any(|arg| arg == "2000"));
+    let input = spec.stdin().unwrap();
+    assert_eq!(&input[14..22], &2000u64.to_le_bytes());
+    assert_eq!(&input[22..], pq_recipient.as_bytes());
     for expected in [
         "--directory",
         "C:/Monario/wallet",
         "--network",
         "test",
-        "--recipient",
-        pq_recipient.as_str(),
-        "--amount-atoms",
-        "2000",
+        "--payment-stdin",
         "--fee-atoms",
         "1",
         "--expiry-height",

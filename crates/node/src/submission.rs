@@ -101,14 +101,27 @@ pub fn digest(raw: &[u8]) -> Hash {
     h.update(raw);
     h.finalize().into()
 }
-fn frame(raw: &[u8]) -> Result<(), Error> {
-    if raw.is_empty()
-        || raw.len() > 2_000_000
-        || V6Verifier
-            .transaction_length(raw)
-            .map_err(|_| Error::Invalid)?
-            != raw.len()
-    {
+fn frame(raw: &[u8], _profile: Hash) -> Result<(), Error> {
+    if raw.is_empty() || raw.len() > 2_000_000 || raw.starts_with(b"MPQC") {
+        return Err(Error::Invalid);
+    }
+    // This checks framing only. Admission still uses the node's consensus verifier.
+    let length = if raw.starts_with(b"MP") {
+        #[cfg(feature = "pq-shielded-testnet")]
+        let verifier = crate::pq_pool::Verifier::shielded(_profile).map_err(|_| Error::Invalid)?;
+        #[cfg(all(feature = "pq-testnet", not(feature = "pq-shielded-testnet")))]
+        let verifier = monario_pq_consensus::transaction_auth::TestnetVerifier::new(_profile)
+            .map_err(|_| Error::Invalid)?;
+        #[cfg(feature = "pq-testnet")]
+        {
+            verifier.transaction_length(raw)
+        }
+        #[cfg(not(feature = "pq-testnet"))]
+        return Err(Error::Invalid);
+    } else {
+        V6Verifier.transaction_length(raw)
+    };
+    if length.map_err(|_| Error::Invalid)? != raw.len() {
         return Err(Error::Invalid);
     }
     Ok(())
@@ -276,7 +289,7 @@ impl Inbox {
         self.enqueue_inner(raw, |_| {})
     }
     fn enqueue_inner(&mut self, raw: &[u8], mut hook: impl FnMut(bool)) -> Result<Hash, Error> {
-        frame(raw)?;
+        frame(raw, self.profile)?;
         let token = digest(raw);
         self.db.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| {
@@ -367,7 +380,7 @@ impl Inbox {
             for (seq, token) in jobs {
                 if !seen.contains(&(seq, token)) {
                     let raw:Vec<u8>=self.db.query_row("SELECT CASE WHEN length(raw)<=2000000 THEN raw ELSE NULL END FROM requests WHERE seq=?1 AND token=?2",params![seq,token.as_slice()],|r|r.get(0))?;
-                    frame(&raw)?;
+                    frame(&raw, self.profile)?;
                     if digest(&raw) != token {
                         return Err(Error::Invalid);
                     }

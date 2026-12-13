@@ -1963,12 +1963,9 @@ impl GuiApp {
             self.error("amount and fee exceed the validated pool balance");
             return;
         }
-        let delta = match backend::parse_u64(self.send_expiry.trim(), "expiry delta") {
-            Ok(value) if value > 0 && value <= 10_000 => value,
-            _ => {
-                self.error("expiry delta must be between 1 and 10,000 blocks");
-                return;
-            }
+        let Ok(delta @ 2..=101) = backend::parse_u64(self.send_expiry.trim(), "expiry delta") else {
+            self.error("PQ expiry must be between 2 and 101 blocks from the current tip");
+            return;
         };
         let height = node_height.max(balance.height);
         let Some(expiry) = height.checked_add(delta) else {
@@ -5453,3 +5450,7 @@ mod tests {
         app.state.source.profile = "ab".repeat(32);
     }
 }
+
+#[cfg(all(test, feature = "pq-shielded-testnet"))]
+#[path = "payments_test.rs"]
+mod payments_test;

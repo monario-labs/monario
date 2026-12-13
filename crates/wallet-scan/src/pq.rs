@@ -127,6 +127,9 @@ struct State {
     /// Full transparent UTXO view needed to independently recheck historical PQ spends.
     coins: BTreeMap<OutPoint, Coin>,
     owned: BTreeMap<OutPoint, OwnedCoin>,
+    next_note: u32,
+    // nullifier -> amount, creation height and transaction
+    private: BTreeMap<Hash, (u64, u64, Hash)>,
 }
 
 impl State {
@@ -136,6 +139,8 @@ impl State {
             height: 0,
             coins: BTreeMap::new(),
             owned: BTreeMap::new(),
+            next_note: 0,
+            private: BTreeMap::new(),
         }
     }
 }
@@ -149,6 +154,8 @@ pub struct Scanner {
     watched: BTreeMap<[u8; 48], (u32, Scope, u32)>,
     limits: Limits,
     state: State,
+    #[cfg(feature = "pq-shielded-testnet")]
+    receivers: Vec<monario_wallet::pq_shielded::PqShieldedTestnetKey>,
 }
 
 impl Scanner {
@@ -194,11 +201,53 @@ impl Scanner {
             watched,
             limits,
             state: State::empty(root),
+            #[cfg(feature = "pq-shielded-testnet")]
+            receivers: Vec::new(),
         })
     }
 
+    /// Bind one account's private receiver range before restoring its snapshot.
+    #[cfg(feature = "pq-shielded-testnet")]
+    pub fn watch_private(
+        &mut self,
+        seed: &Seed,
+        account: u32,
+        external: u32,
+        internal: u32,
+    ) -> Result<(), Error> {
+        if self.state.height != 0
+            || !self.receivers.is_empty()
+            || external == 0
+            || external > 10000
+            || internal > 10000
+            || self.watched.values().any(|(owner, _, _)| *owner != account)
+        {
+            return Err(Error::Configuration);
+        }
+        let mut keys = Vec::new();
+        for (scope, count) in [(Scope::External, external), (Scope::Internal, internal)] {
+            for index in 0..count {
+                keys.push(
+                    seed.pq_shielded_testnet_key(self.network, self.profile, account, scope, index)
+                        .map_err(|_| Error::Configuration)?,
+                );
+            }
+        }
+        self.receivers = keys;
+        Ok(())
+    }
+
+    /// Unspent private amounts with authenticated creation height and transaction.
+    pub fn private_receipts(
+        &self,
+        source: &DurableChain<impl TransactionVerifier>,
+    ) -> Result<impl Iterator<Item = &(u64, u64, Hash)>, Error> {
+        self.current(source)?;
+        Ok(self.state.private.values())
+    }
+
     fn cache_context(&self) -> Hash {
-        let mut bytes = b"Monario/pq-wallet-scan/v2\0".to_vec();
+        let mut bytes = b"Monario/pq-wallet-scan/v3\0".to_vec();
         bytes.extend(self.profile);
         bytes.extend(self.root);
         bytes.push(match self.network {
@@ -218,7 +267,16 @@ impl Scanner {
             });
             bytes.extend(index.to_le_bytes());
         }
+        #[cfg(feature = "pq-shielded-testnet")]
+        for key in &self.receivers {
+            bytes.extend(key.spend_key_commitment());
+        }
         Sha256::digest(bytes).into()
+    }
+
+    /// Last processed block. Only a completed sync makes balances current.
+    pub fn scanned_tip(&self) -> Hash {
+        self.state.tip
     }
 
     /// Restore the encrypted scan projection if its chain tip remains on this chain.
@@ -263,6 +321,8 @@ impl Scanner {
             height,
             coins: BTreeMap::new(),
             owned: BTreeMap::new(),
+            next_note: 0,
+            private: BTreeMap::new(),
         };
         for _ in 0..count {
             let outpoint = OutPoint {
@@ -278,14 +338,15 @@ impl Scanner {
                 _ => return Err(Error::InvalidBody),
             };
             let script_len = u16::from_le_bytes(read_bytes::<2>(&mut reader)?) as usize;
-            if script_len != 52 || created_height > height {
+            if !matches!(script_len, 52 | 1064) || created_height > height {
                 return Err(Error::InvalidBody);
             }
             let mut script = vec![0; script_len];
             reader
                 .read_exact(&mut script)
                 .map_err(|_| Error::InvalidBody)?;
-            if &script[..4] != b"MPQO" {
+            let pool = script_len == 1064 && script.starts_with(b"MPF4") && outpoint.index == 0;
+            if !pool && (script_len != 52 || &script[..4] != b"MPQO") {
                 return Err(Error::InvalidBody);
             }
             let coin = Coin {
@@ -296,6 +357,9 @@ impl Scanner {
             };
             if state.coins.insert(outpoint, coin.clone()).is_some() {
                 return Err(Error::InvalidBody);
+            }
+            if pool {
+                continue;
             }
             let commitment: [u8; 48] = coin.script[4..]
                 .try_into()
@@ -313,6 +377,24 @@ impl Scanner {
                 );
             }
         }
+        state.next_note = u32::from_le_bytes(read_bytes(&mut reader)?);
+        let count = u32::from_le_bytes(read_bytes(&mut reader)?);
+        if count > state.next_note || count as usize > self.limits.unspent_notes {
+            return Err(Error::Capacity);
+        }
+        for _ in 0..count {
+            let nf = read_bytes(&mut reader)?;
+            let amount = u64::from_le_bytes(read_bytes(&mut reader)?);
+            let created = u64::from_le_bytes(read_bytes(&mut reader)?);
+            let tx = read_bytes(&mut reader)?;
+            if created == 0
+                || created > height
+                || amount == 0
+                || state.private.insert(nf, (amount, created, tx)).is_some()
+            {
+                return Err(Error::InvalidBody);
+            }
+        }
         if reader.position() as usize != encoded.len() {
             return Err(Error::InvalidBody);
         }
@@ -327,14 +409,14 @@ impl Scanner {
         source: &DurableChain<impl TransactionVerifier>,
     ) -> Result<(), Error> {
         self.current(source)?;
-        let mut encoded = Vec::new();
+        let mut encoded = zeroize::Zeroizing::new(Vec::new());
         encoded.extend(b"MONPQSC1");
         encoded.extend(self.state.tip);
         encoded.extend(self.state.height.to_le_bytes());
         let count = u32::try_from(self.state.coins.len()).map_err(|_| Error::Capacity)?;
         encoded.extend(count.to_le_bytes());
         for (outpoint, coin) in &self.state.coins {
-            if coin.script.len() != 52 {
+            if !matches!(coin.script.len(), 52 | 1064) {
                 return Err(Error::InvalidBody);
             }
             encoded.extend(outpoint.transaction);
@@ -353,6 +435,20 @@ impl Scanner {
                 // validated balance from being returned.
                 return Ok(());
             }
+        }
+        encoded.extend(self.state.next_note.to_le_bytes());
+        encoded.extend((self.state.private.len() as u32).to_le_bytes());
+        for (nf, (value, height, tx)) in &self.state.private {
+            encoded.extend(nf);
+            encoded.extend(value.to_le_bytes());
+            encoded.extend(height.to_le_bytes());
+            encoded.extend(tx);
+            if encoded.len() > 4 * 1024 * 1024 {
+                return Ok(());
+            }
+        }
+        if encoded.len() > 4 * 1024 * 1024 {
+            return Ok(());
         }
         wallet
             .save_scan_cache(self.cache_context(), &encoded)
@@ -734,6 +830,35 @@ impl Scanner {
                 .map_err(|_| Error::InvalidBody)?;
             if verified.has_shielded_bundle || verified.ironwood.is_some() {
                 return Err(Error::InvalidBody);
+            }
+            #[cfg(feature = "pq-shielded-testnet")]
+            if !self.receivers.is_empty() {
+                let (spent, records) =
+                    monario_wallet::pq_shielded::PoolHistory::verified_delta(raw)
+                        .map_err(|_| Error::InvalidBody)?;
+                for nf in spent {
+                    self.state.private.remove(&nf);
+                }
+                for (index, record) in records {
+                    let pos = self.state.next_note;
+                    self.state.next_note = pos.checked_add(1).ok_or(Error::Capacity)?;
+                    let (enc, ct) = record.recipient_ciphertext();
+                    for key in &self.receivers {
+                        if let Ok(note) = key.open_note(index, &record.commitment(), enc, ct) {
+                            let nf = key.nullifier(&note, pos).map_err(|_| Error::InvalidBody)?;
+                            if self.state.private.len() >= self.limits.unspent_notes
+                                || self
+                                    .state
+                                    .private
+                                    .insert(nf, (note.amount(), info.height, verified.id))
+                                    .is_some()
+                            {
+                                return Err(Error::Capacity);
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             ids.push((verified.id, verified.authorization_digest));
             for input in &verified.inputs {

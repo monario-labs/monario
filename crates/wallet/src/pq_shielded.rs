@@ -148,6 +148,23 @@ pub fn batch_layout(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
 }
 
 impl PoolHistory {
+    /// Extract only this transaction's nullifiers and ciphertexts after consensus verification.
+    /// The caller tracks the global note positions across blocks.
+    pub fn verified_delta(
+        tx: &[u8],
+    ) -> Result<(Vec<Hash>, Vec<(u32, PqShieldedEncryptedOutput)>), Error> {
+        let mut delta = Self::default();
+        if matches!(tx.get(..4), Some(b"MPD4" | b"MPS4" | b"MPE5" | b"MPB5")) {
+            delta.tip = tx
+                .get(4..36)
+                .ok_or(Error::Derivation)?
+                .try_into()
+                .map_err(|_| Error::Derivation)?;
+            delta.apply_verified(tx)?;
+        }
+        Ok((delta.spent, delta.outputs))
+    }
+
     /// Apply only a transaction from the authenticated v5 chain.
     pub fn apply_verified(&mut self, tx: &[u8]) -> Result<(), Error> {
         let size = |offset: usize| -> Result<usize, Error> {
@@ -352,12 +369,16 @@ impl PoolHistory {
             request.extend_from_slice(field);
         }
         let mut expected = Vec::new();
-        if let Some((sender, payments)) = outputs {
+        if let Some((sender, mut payments)) = outputs {
             if sender.profile() != key.profile()
                 || sender.network() != key.network()
                 || payments[0].1.checked_add(payments[1].1) != Some(note.amount() - 1)
             {
                 return Err(Error::Derivation);
+            }
+            // Choose the change slot before encryption binds the output index.
+            if getrandom::u32().map_err(|_| Error::Crypto)? & 1 != 0 {
+                payments.swap(0, 1);
             }
             for (i, (recipient, value)) in payments.into_iter().enumerate() {
                 let output = sender.encrypt_output(i as u32, recipient, value)?;

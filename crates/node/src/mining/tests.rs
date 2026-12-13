@@ -1283,7 +1283,20 @@ fn run_payment_nodes(bridge_mode: bool) {
             bridge::check_withdrawal(chain.ledger(), &block.transactions[1], profile);
             bridge::check_recovery(store, profile, 40);
         }
-        bridge::check_transparent_scan(&right_chain, profile, 41);
+        use monario_wallet::{
+            Network, Seed,
+            storage::{Password, WalletDirectory, WalletStore},
+        };
+        let cache_dir = crate::tests::private_tempdir();
+        let wallet = WalletStore::create(
+            &WalletDirectory::open(cache_dir.path()).unwrap(),
+            "cache",
+            Seed::from_bytes(&[0x61; 32]).unwrap(),
+            Network::Test,
+            &Password::from_bytes(b"disposable cache test password").unwrap(),
+        )
+        .unwrap();
+        bridge::check_wallet_scan(&right_chain, profile, 41, &wallet);
         bridge::check_reorg(left_chain, now, profile);
         let reopened = DurableChain::open(
             &left_dir.path().join("chain.sqlite"), config, root(),
@@ -1291,7 +1304,7 @@ fn run_payment_nodes(bridge_mode: bool) {
         ).unwrap();
         assert_eq!(reopened.chain().unwrap().height(), 7);
         bridge::check_recovery(&reopened, profile, 82);
-        bridge::check_transparent_scan(&reopened, profile, 0);
+        bridge::check_wallet_scan(&reopened, profile, 0, &wallet);
     }
 }
 

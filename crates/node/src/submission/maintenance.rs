@@ -88,7 +88,7 @@ impl Inbox {
                     let raw: Vec<u8> = row.get(1)?;
                     let state: u8 = row.get(2)?;
                     let tip: Option<Hash> = row.get(3)?;
-                    frame(&raw)?;
+                    frame(&raw, self.profile)?;
                     if digest(&raw) != token || state > 2 || (state == 0) != tip.is_none() {
                         return Err(Error::Invalid);
                     }
@@ -250,7 +250,7 @@ impl Inbox {
                 }
                 let token: Hash = row.get(0)?;
                 let raw: Vec<u8> = row.get(1)?;
-                frame(&raw)?;
+                frame(&raw, self.profile)?;
                 if digest(&raw) != token {
                     return Err(Error::Invalid);
                 }

@@ -210,11 +210,14 @@ pub(super) fn spend(store: &Store, profile: Hash, payout: [u8; 48], height: u64)
     let (owner, position) = match height {
         3 => (0, 0),
         4 => (1, 1),
-        5 => (1, 3),
+        5 => (1, 0),
         _ => unreachable!(),
     };
     let key = receiver(profile, owner);
     if height == 5 {
+        let notes = history.recover(&key).unwrap();
+        assert_eq!(notes.len(), 2);
+        let position = notes[0].0;
         let destination = monario_address::pq::PqAddress::new(Network::Test, profile, payout)
             .unwrap()
             .encode();
@@ -228,9 +231,11 @@ pub(super) fn spend(store: &Store, profile: Hash, payout: [u8; 48], height: u64)
                 .is_err()
         );
         return history
-            .withdraw_notes(&[(&key, position), (&key, 5)], &destination, |request| {
-                helper("--prove-batch", request).ok()
-            })
+            .withdraw_notes(
+                &[(&key, position), (&key, notes[1].0)],
+                &destination,
+                |request| helper("--prove-batch", request).ok(),
+            )
             .unwrap();
     }
     let sender = Seed::from_bytes(&[0x60 + owner as u8; 32])
@@ -290,7 +295,12 @@ pub(super) fn check_recovery(store: &Store, profile: Hash, expected: u64) {
     );
 }
 
-pub(super) fn check_transparent_scan(store: &Store, profile: Hash, expected: u64) {
+pub(super) fn check_wallet_scan(
+    store: &Store,
+    profile: Hash,
+    expected: u64,
+    wallet: &monario_wallet::storage::WalletStore,
+) {
     use monario_wallet_scan::{
         Limits,
         pq::{Scanner, WatchAccount},
@@ -305,11 +315,30 @@ pub(super) fn check_transparent_scan(store: &Store, profile: Hash, expected: u64
             accounts: 1,
             transparent_addresses: 1,
             unspent_coins: 100,
-            unspent_notes: 1,
+            unspent_notes: 10,
         },
     )
     .unwrap();
-    assert!(scanner.sync(store, 10).unwrap().complete);
+    let private_seed = Seed::from_bytes(&[0x61; 32]).unwrap();
+    scanner.watch_private(&private_seed, 0, 1, 0).unwrap();
+    if expected == 41 {
+        assert_eq!(scanner.sync(store, 5).unwrap().height, 5);
+        assert!(scanner.private_receipts(store).is_err());
+        let progress = scanner.sync(store, 1).unwrap();
+        assert!(progress.complete && !progress.restarted);
+        scanner.save_cache(wallet, store).unwrap();
+    } else {
+        assert!(scanner.restore_cache(wallet, store).unwrap());
+        assert!(scanner.private_receipts(store).is_err());
+        let progress = scanner.sync(store, 7).unwrap();
+        assert!(progress.complete && progress.restarted);
+    }
+    let private = scanner
+        .private_receipts(store)
+        .unwrap()
+        .map(|r| r.0)
+        .sum::<u64>();
+    assert_eq!(private, if expected == 41 { 0 } else { 42 });
     assert_eq!(
         scanner.balance(store, 0).unwrap().spendable.atoms(),
         expected

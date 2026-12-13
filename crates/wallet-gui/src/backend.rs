@@ -1473,17 +1473,18 @@ pub fn wallet_pq_send(
     let mut args = wallet_base("pq-send", wallet)?;
     args.extend(source.scan_args());
     args.extend([
-        "--recipient".into(),
-        recipient.trim().to_owned(),
-        "--amount-atoms".into(),
-        amount_atoms.to_string(),
+        "--payment-stdin".into(),
         "--fee-atoms".into(),
         fee_atoms.to_string(),
         "--expiry-height".into(),
         expiry_height.to_string(),
     ]);
     args.extend(target.args());
-    Ok(CommandSpec::new(Program::Wallet, args).with_secrets(one(password)))
+    let mut payload = Zeroizing::new(amount_atoms.to_le_bytes().to_vec());
+    payload.extend_from_slice(recipient.as_bytes());
+    Ok(CommandSpec::new(Program::Wallet, args)
+        .with_secrets(one(password))
+        .with_payload(payload))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

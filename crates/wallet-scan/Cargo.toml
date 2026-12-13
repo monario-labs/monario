@@ -26,6 +26,7 @@ getrandom = "=0.4.3"
 monario-pq-consensus = { path = "../pq-consensus", optional = true }
 
 [features]
+pq-shielded-testnet = ["pq-testnet", "monario-wallet/pq-shielded-testnet"]
 default = []
 pq-testnet = ["monario-wallet/pq-testnet", "dep:monario-pq-consensus"]
 

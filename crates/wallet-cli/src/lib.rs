@@ -244,6 +244,7 @@ impl Command {
                     | "--stop-file"
                     | "--health-file"
                     | "--address-index"
+                    | "--payment-stdin"
                     | "--recipient"
                     | "--amount-atoms"
                     | "--fee-atoms"
@@ -256,7 +257,12 @@ impl Command {
             }
             let value = if matches!(
                 flag,
-                "--password-stdin" | "--rescan" | "--worker" | "--with-inputs" | "--private-funds"
+                "--password-stdin"
+                    | "--rescan"
+                    | "--worker"
+                    | "--with-inputs"
+                    | "--private-funds"
+                    | "--payment-stdin"
             ) {
                 OsString::new()
             } else {
@@ -734,7 +740,7 @@ pub fn execute(
         #[cfg(feature = "pq-testnet")]
         output
             .write_all(
-                b"PQ testnet builds: pq-address --profile HEX reserves an experimental ML-DSA-65 receiver. pq-send uses the same chain, profile and scan flags as balance, plus --recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N --node-directory DIR --submission-inbox NAME --node-public-key HEX. It automatically selects mature, unreserved transparent inputs, durably reserves and signs, then queues the exact bytes in the pinned local node inbox. Inbox admission is not network broadcast or chain confirmation. The optional pq-shielded-testnet build supports pq-address --type private and pq-send --private-funds on v5. Private spends require a one-atom fee and the current pool parent, with no height expiry. Mainnet spending is unsupported.\n",
+                b"PQ testnet builds: pq-address --profile HEX reserves an experimental ML-DSA-65 receiver. pq-send uses the same chain, profile and scan flags as balance, plus --recipient ADDRESS --amount-atoms N --fee-atoms N --expiry-height N --node-directory DIR --submission-inbox NAME --node-public-key HEX. Replace --recipient and --amount-atoms with --payment-stdin to append an eight-byte little-endian amount and ASCII receiver through EOF after the password. It automatically selects mature, unreserved transparent inputs, durably reserves and signs, then queues the exact bytes in the pinned local node inbox. Inbox admission is not network broadcast or chain confirmation. The optional pq-shielded-testnet build supports pq-address --type private and pq-send --private-funds on v5. Private spends require a one-atom fee and the current pool parent, with no height expiry. Mainnet spending is unsupported.\n",
             )
             .map_err(|_| Error::Output)?;
         return Ok(());
@@ -759,6 +765,12 @@ pub fn execute(
     let backup_dir = command.backup_directory.as_deref().map(directory).transpose()?;
     let backup_location = backup_dir.as_ref().unwrap_or(&dir);
     let current = secret(input)?;
+    #[cfg(feature = "pq-testnet")]
+    let mut command = command;
+    #[cfg(feature = "pq-testnet")]
+    if let Some(payment) = &mut command.pq_payment {
+        payment.read_payload(input)?;
+    }
     let signed = if command.action == Action::SignMessage {
         Some(message::read_message(input)?)
     } else {
@@ -785,7 +797,7 @@ pub fn execute(
         }
     }
     // The Send-page worker keeps stdin open for its bounded command frames; all
-    // one-shot commands still require exact EOF after the password frame.
+    // one-shot commands still require exact EOF after their request frames.
     if !command.worker {
         let mut extra = [0; 1];
         if input.read(&mut extra).map_err(|_| Error::Credentials)? != 0 {

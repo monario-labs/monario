@@ -8,6 +8,16 @@ fn key() -> Hash {
 fn raw() -> Vec<u8> {
     include_bytes!("../../../v6/tests/fixtures/spend-deposit-v6.bin").to_vec()
 }
+#[cfg(feature = "pq-testnet")]
+#[test]
+fn local_payments_reject_coinbase_and_truncated_pq_frames() {
+    let reward = monario_pq_consensus::transaction_auth::encode_coinbase(1, 1, [7; 48]).unwrap();
+    assert!(frame(&reward, [2; 32]).is_err());
+    for magic in [b"MPST", b"MPD4", b"MPS4", b"MPE5", b"MPB5"] {
+        assert!(frame(magic, [2; 32]).is_err());
+    }
+}
+
 #[test]
 fn explicit_creation_pins_schema_identity_and_idempotent_payloads() {
     let dir = private_tempdir();

@@ -430,7 +430,7 @@ fn balance_uses_shielded_v5_profile_for_mined_reward() {
 fn check_pq_balance<V: monario_chain::transactions::TransactionVerifier>(
     name: &str,
     make: impl FnOnce([u8; 32]) -> V,
-    replay: bool,
+    shielded: bool,
 ) {
     let dir = private_dir();
     let mut document: serde_json::Value =
@@ -557,13 +557,16 @@ fn check_pq_balance<V: monario_chain::transactions::TransactionVerifier>(
     assert_eq!(output["receipt_count"], 1);
     assert_eq!(output["receipts"][0]["height"], "1");
     assert_eq!(output["receipts"][0]["confirmations"], "1");
-    assert_eq!(output["full_chain_replay"], replay);
+    assert_eq!(output["full_chain_replay"], false);
+    let wallet_file = dir.path().join("wallet.monw");
+    let saved = fs::read(&wallet_file).unwrap();
     let resumed =
         serde_json::to_value(crate::balance::execute(&store, 0, options.clone()).unwrap()).unwrap();
     assert_eq!(resumed["height"], "1");
     assert_eq!(resumed["immature_coinbase_atoms"], reward.get().to_string());
     assert_eq!(resumed["full_chain_replay"], false);
-    if replay {
+    assert!(fs::read(wallet_file).unwrap() == saved);
+    if shielded {
         let mut changed = options;
         changed.external += 1;
         let result =

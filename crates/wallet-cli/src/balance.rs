@@ -162,117 +162,7 @@ pub(super) fn execute(
             monario_node::cli::manifest::Consensus::PqTestnetShieldedV5,
             verifier,
         )?;
-        use sha2::{Digest, Sha256};
-        let chain = source.chain().map_err(|_| Error::Scan)?;
-        let checkpoint = store.checkpoint().map_err(storage)?;
-        let progress = store
-            .account_progress()
-            .map_err(storage)?
-            .get(&account)
-            .copied()
-            .unwrap_or_default();
-        let external = options
-            .external
-            .max(u32::try_from(progress.pq_external).map_err(|_| Error::Scan)?);
-        let internal = options
-            .internal
-            .max(u32::try_from(progress.pq_internal).map_err(|_| Error::Scan)?);
-        let context = Sha256::new()
-            .chain_update(b"Monario/v5/balance-cache/v2")
-            .chain_update(options.profile)
-            .chain_update(chain.tip())
-            .chain_update(checkpoint.revision.to_be_bytes())
-            .chain_update(account.to_be_bytes())
-            .chain_update(external.to_be_bytes())
-            .chain_update(internal.to_be_bytes())
-            .finalize()
-            .into();
-        if !options.rescan
-            && let Ok(Some(bytes)) = store.load_scan_cache(context)
-            && let Ok(cached) = serde_json::from_slice::<CachedBalance>(&bytes)
-        {
-            return Ok(BalanceOutput {
-                checkpoint: receipt(checkpoint, store.recovery_required().map_err(storage)?),
-                account,
-                transparent_external_count: cached.external,
-                transparent_internal_count: cached.internal,
-                validation_profile: hex(&options.profile),
-                validated_tip: hex(&chain.tip()),
-                height: chain.height().to_string(),
-                complete_to_local_tip: true,
-                units: "atoms",
-                confirmed_transparent_atoms: cached.transparent.to_string(),
-                confirmed_private_atoms: cached.private.to_string(),
-                immature_coinbase_atoms: cached.immature.to_string(),
-                pending_reservations: store
-                    .reservations()
-                    .map_err(storage)?
-                    .values()
-                    .filter(|r| r.profile == options.profile)
-                    .count(),
-                excludes_pending: true,
-                chain_checkpoint: options.checkpoint.map(|v| hex(&v)),
-                full_chain_replay: false,
-                receipt_limit: RECEIPT_LIMIT,
-                receipt_count: cached.receipts.len(),
-                receipts: cached.receipts,
-                inputs: None,
-            });
-        }
-        let mut output = pq_output(store, account, &options, &source, false)?;
-        let (history, origins) =
-            monario_node::pq_pool::scan_indexed(&source).map_err(|_| Error::Scan)?;
-        let seed = store.expose_seed().map_err(storage)?;
-        let network = store.checkpoint().map_err(storage)?.network;
-        let mut notes = history
-            .account_notes(seed, network, options.profile, account, external, internal)
-            .map_err(|_| Error::Scan)?;
-        output.confirmed_private_atoms = notes
-            .iter()
-            .try_fold(0u64, |sum, (_, value)| {
-                sum.checked_add(*value).ok_or(Error::Scan)
-            })?
-            .to_string();
-        notes.sort_unstable_by_key(|(position, _)| std::cmp::Reverse(*position));
-        for (position, value) in notes.into_iter().take(RECEIPT_LIMIT) {
-            let (height, transaction) = origins.get(position as usize).ok_or(Error::Scan)?;
-            output.receipts.push(serde_json::json!({
-                "kind":"shielded","amount_atoms":value.to_string(),"transaction":hex(transaction),
-                "height":height.to_string(),"confirmations":(chain.height()-height+1).to_string()
-            }));
-        }
-        output.receipts.sort_by_cached_key(|v| {
-            std::cmp::Reverse(
-                v["height"]
-                    .as_str()
-                    .and_then(|h| h.parse::<u64>().ok())
-                    .unwrap_or_default(),
-            )
-        });
-        output.receipts.truncate(RECEIPT_LIMIT);
-        output.receipt_count = output.receipts.len();
-        let bytes = zeroize::Zeroizing::new(
-            serde_json::to_vec(&CachedBalance {
-                external: output.transparent_external_count,
-                internal: output.transparent_internal_count,
-                private: output
-                    .confirmed_private_atoms
-                    .parse()
-                    .map_err(|_| Error::Scan)?,
-                transparent: output
-                    .confirmed_transparent_atoms
-                    .parse()
-                    .map_err(|_| Error::Scan)?,
-                immature: output
-                    .immature_coinbase_atoms
-                    .parse()
-                    .map_err(|_| Error::Scan)?,
-                receipts: output.receipts.clone(),
-            })
-            .map_err(|_| Error::Scan)?,
-        );
-        store.save_scan_cache(context, &bytes).map_err(storage)?;
-        return Ok(output);
+        return pq_output(store, account, &options, &source, true);
     }
     #[cfg(feature = "pq-testnet")]
     if selected_consensus(&options)?
@@ -329,10 +219,14 @@ fn pq_output(
     let balance = scanner.balance(source, account).map_err(scan_error)?;
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let mut receipts = Vec::new();
-    for (outpoint, owned) in scanner.unspent_coins(source).map_err(scan_error)? {
-        if owned.account != account || owned.coin.value.atoms() == 0 {
-            continue;
-        }
+    let mut coins = scanner
+        .unspent_coins(source)
+        .map_err(scan_error)?
+        .iter()
+        .filter(|(_, owned)| owned.account == account && owned.coin.value.atoms() > 0)
+        .collect::<Vec<_>>();
+    coins.sort_by_key(|(_, owned)| std::cmp::Reverse(owned.coin.created_height));
+    for (outpoint, owned) in coins.into_iter().take(RECEIPT_LIMIT) {
         receipts.push(serde_json::json!({
             "kind": "transparent",
             "amount_atoms": owned.coin.value.atoms().to_string(),
@@ -343,10 +237,24 @@ fn pq_output(
             "confirmations": (chain.height()-owned.coin.created_height+1).to_string(),
             "coinbase": owned.coin.coinbase,
         }));
-        if receipts.len() == RECEIPT_LIMIT {
-            break;
-        }
     }
+    let mut private = 0u64;
+    for &(value, height, transaction) in scanner.private_receipts(source).map_err(scan_error)? {
+        private = private.checked_add(value).ok_or(Error::Scan)?;
+        receipts.push(serde_json::json!({
+            "kind":"shielded","amount_atoms":value.to_string(),"transaction":hex(&transaction),
+            "height":height.to_string(),"confirmations":(chain.height()-height+1).to_string()
+        }));
+    }
+    receipts.sort_by_cached_key(|v| {
+        std::cmp::Reverse(
+            v["height"]
+                .as_str()
+                .and_then(|h| h.parse::<u64>().ok())
+                .unwrap_or_default(),
+        )
+    });
+    receipts.truncate(RECEIPT_LIMIT);
     Ok(BalanceOutput {
         checkpoint: receipt(
             store.checkpoint().map_err(storage)?,
@@ -362,7 +270,7 @@ fn pq_output(
         units: "atoms",
         confirmed_transparent_atoms: balance.spendable.atoms().to_string(),
         immature_coinbase_atoms: balance.immature_coinbase.atoms().to_string(),
-        confirmed_private_atoms: "0".to_owned(),
+        confirmed_private_atoms: private.to_string(),
         pending_reservations: store
             .reservations()
             .map_err(storage)?
@@ -428,17 +336,32 @@ pub(super) fn prepare_profile(
             accounts: 1,
             transparent_addresses: 20_000,
             unspent_coins: 100_000,
-            unspent_notes: 1,
+            unspent_notes: 100_000,
         },
     )
     .map_err(|_| Error::Scan)?;
+    #[cfg(feature = "pq-shielded-testnet")]
+    if cache
+        && selected_consensus(options)?
+            == monario_node::cli::manifest::Consensus::PqTestnetShieldedV5
+    {
+        scanner
+            .watch_private(
+                store.expose_seed().map_err(storage)?,
+                account,
+                external.max(options.external),
+                internal.max(options.internal),
+            )
+            .map_err(scan_error)?;
+    }
     let cache_restored =
         cache && !options.rescan && scanner.restore_cache(store, source).unwrap_or(false);
+    let restored_tip = cache_restored.then(|| scanner.scanned_tip());
     let progress = scanner.sync(source, options.blocks).map_err(scan_error)?;
     if !progress.complete {
         return Err(Error::Scan);
     }
-    if cache {
+    if cache && restored_tip != Some(progress.tip) {
         scanner.save_cache(store, source).map_err(scan_error)?;
     }
     Ok((
@@ -622,18 +545,6 @@ pub(super) fn open(options: &Options) -> Result<DurableChain<V6Verifier>, Error>
         StorageError::Busy => Error::ScanBusy,
         _ => Error::Scan,
     })
-}
-
-#[cfg(feature = "pq-shielded-testnet")]
-#[derive(Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CachedBalance {
-    external: u32,
-    internal: u32,
-    private: u64,
-    transparent: u64,
-    immature: u64,
-    receipts: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize)]

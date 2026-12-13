@@ -529,7 +529,117 @@ fn batch(proving: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// Apply limits before reading any witness or constructing a circuit.
+#[cfg(windows)]
+fn restrict_worker() -> std::io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::{JobObjects::*, Threading::GetCurrentProcess},
+    };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    limits.ProcessMemoryLimit = 2 * 1024 * 1024 * 1024;
+    // SAFETY: the job is unnamed and owned here. Both calls borrow live handles
+    // and the typed structure for the duration of the call. Closing the last
+    // handle preserves limits on the assigned process until it exits.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) != 0
+            && AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+        let result = if ok {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+        CloseHandle(job);
+        result
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn restrict_worker() -> std::io::Result<()> {
+    // SAFETY: all limits are initialized, the references are live for each
+    // syscall and prctl uses only integer arguments on the current process.
+    unsafe {
+        for (resource, cap) in [
+            (libc::RLIMIT_CORE, 0),
+            (libc::RLIMIT_FSIZE, 0),
+            (libc::RLIMIT_CPU, 120),
+            (libc::RLIMIT_NOFILE, 64),
+        ] {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(resource, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_cur.min(cap);
+            limit.rlim_max = limit.rlim_cur;
+            if libc::setrlimit(resource, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let memory = libc::rlimit {
+                rlim_cur: 3 << 30,
+                rlim_max: 3 << 30,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn worker_limits_initialize_in_child() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "worker_limit_child", "--ignored"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "runs only in a disposable process"]
+fn worker_limit_child() {
+    restrict_worker().unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .status()
+            .is_err()
+    );
+    #[cfg(target_os = "linux")]
+    // SAFETY: these prctl operations only query process flags.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+        assert_eq!(libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), 1);
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
+    restrict_worker()?;
     match std::env::args().nth(1).as_deref() {
         Some("--prove-batch") => return batch(true),
         Some("--verify-batch") => return batch(false),
