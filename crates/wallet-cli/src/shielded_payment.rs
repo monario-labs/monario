@@ -128,6 +128,13 @@ pub(super) fn send(
                 }
             }
         }
+        // Avoid resolving equal-value ties by deterministic receiver order.
+        // Keep the bounded withdrawal candidate set stable across retries.
+        let limit = if recipient.is_some() { notes.len() } else { notes.len().min(128) };
+        for i in (1..limit).rev() {
+            let random = getrandom::u64().map_err(|_| Error::Transaction)?;
+            notes.swap(i, (random % (i + 1) as u64) as usize);
+        }
         let (positions, change) = if recipient.is_some() {
             notes
                 .iter()

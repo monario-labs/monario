@@ -113,8 +113,10 @@ on the active chain. A queued transaction might never be mined.
   restricts the job to one process and 2 GiB of committed process memory.
   Linux and macOS cap CPU time and file descriptors and disable core dumps
   and regular file growth. Linux also caps address space at 3 GiB, disables
-  dumpability and sets no-new-privileges. These controls leave filesystem
-  reads and networking possible. The helper sees secret witnesses and must
+  dumpability and sets no-new-privileges. The Linux helper prestarts Rayon
+  and applies a synchronized syscall allowlist before reading the witness.
+  macOS requests a deny-by-default sandbox. Windows job limits alone leave
+  filesystem reads and networking possible. The helper sees secret witnesses and must
   be trusted. Independent proof and privacy reviews remain outstanding.
 
 ### Local GUI payment test
@@ -127,6 +129,11 @@ before compiling both commands. Use the same target directory for both.
 cargo +1.96.1 build --locked -p monario-wallet-cli -p monario-node --features pq-shielded-testnet --bins
 cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --lib -- pq_gui_payments --ignored --nocapture
 ```
+
+For a native Send window use the same setup and run
+`cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --test native-payments -- --run-payments`.
+It uses a disposable wallet and drives the payment handlers between rendered
+frames. It requires a desktop or a virtual display and runs on the main thread.
 
 The ignored test drives the GUI action handlers in a separate test process.
 It uses a disposable wallet, real CLI executables and one local mining node

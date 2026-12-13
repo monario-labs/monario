@@ -605,6 +605,90 @@ fn restrict_worker() -> std::io::Result<()> {
             }
         }
     }
+    isolate_io()
+}
+
+#[cfg(target_os = "macos")]
+fn isolate_io() -> std::io::Result<()> {
+    #[link(name = "sandbox")]
+    unsafe extern "C" {
+        fn sandbox_init(
+            profile: *const libc::c_char,
+            flags: u64,
+            error: *mut *mut libc::c_char,
+        ) -> i32;
+    }
+    // Keep existing anonymous pipes usable. No path opens or network operations.
+    let profile = c"(version 1)(deny default)(allow sysctl-read)(allow mach-lookup (global-name \"com.apple.system.logger\"))";
+    // SAFETY: static NUL-terminated profile, no error buffer requested.
+    if unsafe { sandbox_init(profile.as_ptr(), 0, std::ptr::null_mut()) } != 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn isolate_io() -> std::io::Result<()> {
+    use libc::*;
+    // Only anonymous computation and inherited descriptors. Install across
+    // every thread, including the prestarted Rayon pool. No clone or exec.
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: u32 = 0xc000003e;
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: u32 = 0xc00000b7;
+    let ins = |code, jt, jf, k| sock_filter { code, jt, jf, k };
+    let mut filter = vec![
+        ins(0x20, 0, 0, 4), // seccomp_data.arch
+        ins(0x15, 1, 0, ARCH),
+        ins(0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),
+        ins(0x20, 0, 0, 0), // seccomp_data.nr
+    ];
+    for syscall in [
+        SYS_read,
+        SYS_write,
+        SYS_writev,
+        SYS_close,
+        SYS_fstat,
+        SYS_futex,
+        SYS_clock_gettime,
+        SYS_sched_yield,
+        SYS_sched_getaffinity,
+        SYS_getrandom,
+        SYS_mmap,
+        SYS_mprotect,
+        SYS_munmap,
+        SYS_mremap,
+        SYS_madvise,
+        SYS_brk,
+        SYS_rt_sigaction,
+        SYS_rt_sigprocmask,
+        SYS_rt_sigreturn,
+        SYS_sigaltstack,
+        SYS_getpid,
+        SYS_gettid,
+        SYS_exit,
+        SYS_exit_group,
+    ] {
+        filter.push(ins(0x15, 0, 1, syscall as u32));
+        filter.push(ins(0x06, 0, 0, SECCOMP_RET_ALLOW));
+    }
+    filter.push(ins(0x06, 0, 0, SECCOMP_RET_ERRNO | EPERM as u32));
+    let program = sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: program and its instruction buffer live through the kernel copy.
+    if unsafe {
+        syscall(
+            SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            SECCOMP_FILTER_FLAG_TSYNC,
+            &program,
+        )
+    } != 0
+    {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     Ok(())
 }
 
@@ -622,7 +706,20 @@ fn worker_limits_initialize_in_child() {
 #[test]
 #[ignore = "runs only in a disposable process"]
 fn worker_limit_child() {
+    #[cfg(unix)]
+    let executable = std::env::current_exe().unwrap();
+    #[cfg(target_os = "linux")]
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build_global()
+        .unwrap();
     restrict_worker().unwrap();
+    #[cfg(unix)]
+    {
+        assert!(std::fs::File::open(executable).is_err());
+        assert!(std::net::TcpListener::bind("127.0.0.1:0").is_err());
+        assert!(std::net::UdpSocket::bind("127.0.0.1:0").is_err());
+    }
     #[cfg(windows)]
     assert!(
         std::process::Command::new(std::env::current_exe().unwrap())
@@ -631,14 +728,18 @@ fn worker_limit_child() {
             .is_err()
     );
     #[cfg(target_os = "linux")]
-    // SAFETY: these prctl operations only query process flags.
+    // SAFETY: prctl itself is denied after the filter is installed.
     unsafe {
-        assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
-        assert_eq!(libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), 1);
+        assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), -1);
+        assert_eq!(libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), -1);
     }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build_global()?;
     restrict_worker()?;
     match std::env::args().nth(1).as_deref() {
         Some("--prove-batch") => return batch(true),

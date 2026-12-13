@@ -5453,4 +5453,4 @@ mod tests {
 
 #[cfg(all(test, feature = "pq-shielded-testnet"))]
 #[path = "payments_test.rs"]
-mod payments_test;
+pub(crate) mod payments_test;

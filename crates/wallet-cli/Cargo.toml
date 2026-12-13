@@ -10,6 +10,7 @@ name = "monario-wallet"
 path = "src/main.rs"
 
 [dependencies]
+getrandom = "=0.4.3"
 monario-wallet = { path = "../wallet" }
 monario-address = { path = "../address" }
 monario-wallet-scan = { path = "../wallet-scan" }

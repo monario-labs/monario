@@ -44,3 +44,9 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = "deny"
+
+[[test]]
+name = "native-payments"
+path = "src/native_payments.rs"
+harness = false
+required-features = ["pq-shielded-testnet"]

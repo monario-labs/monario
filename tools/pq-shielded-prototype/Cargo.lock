@@ -866,6 +866,7 @@ dependencies = [
  "hpke",
  "libc",
  "rand",
+ "rayon",
  "sha2",
  "windows-sys",
  "zeroize",
