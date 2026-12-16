@@ -69,6 +69,16 @@ jobs:
       - name: Install X11 keyboard and display libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-x11-0 libxcb-xkb1 xvfb xauth
+      - name: Supply software OpenGL to the Windows test executable only
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z
+          echo '64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1  mesa.7z' | sha256sum --check
+          mkdir -p target/debug/deps
+          7z e -y -otarget/debug/deps mesa.7z 'x64/opengl32.dll' 'x64/libgallium_wgl.dll' 'x64/libglapi.dll'
+          test -f target/debug/deps/opengl32.dll
       - name: Build matching wallet and node, then confirm native GUI payments
         shell: bash
         run: |
@@ -91,9 +101,11 @@ jobs:
           fi
           export MONARIO_PQ_VERIFIER_SHA256="${digest%% *}"
           cargo +1.96.1 build --locked -p monario-node -p monario-wallet-cli --features pq-shielded-testnet --bins
-          display=()
-          if [[ "$RUNNER_OS" == Linux ]]; then display=(xvfb-run -a); fi
-          "${display[@]}" cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --test native-payments -- --run-payments
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --test native-payments -- --run-payments
+          else
+            cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --test native-payments -- --run-payments
+          fi
 
   prototype:
     name: ${{ matrix.runner }}

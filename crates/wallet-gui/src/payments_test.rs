@@ -94,12 +94,14 @@ pub(crate) fn exercise(native: bool) {
     };
     let root = std::path::PathBuf::from(path);
     assert!(state::config_path().unwrap().starts_with(&root));
-    let mut builder = tempfile::Builder::new();
+    let builder = tempfile::Builder::new();
     #[cfg(unix)]
-    {
+    let builder = {
+        let mut builder = builder;
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
+        builder
+    };
     let dir = builder.tempdir_in(&root).unwrap();
     let root_dir = dir.path();
     let directory = root_dir.display().to_string();
