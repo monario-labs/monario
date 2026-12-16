@@ -52,7 +52,15 @@ pub(crate) fn launch(native: bool) {
             "--nocapture",
         ]);
     }
-    assert!(cmd.status().unwrap().success());
+    let output = cmd.output().unwrap();
+    if !output.status.success() {
+        eprintln!(
+            "GUI payment child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(output.status.success());
     assert!(root.path().join("passed").is_file());
 }
 
