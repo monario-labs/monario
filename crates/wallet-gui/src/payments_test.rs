@@ -52,15 +52,22 @@ pub(crate) fn launch(native: bool) {
             "--nocapture",
         ]);
     }
-    let output = cmd.output().unwrap();
-    if !output.status.success() {
-        eprintln!(
-            "GUI payment child failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    assert!(output.status.success());
+    let mut child = cmd.spawn().unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() >= Duration::from_secs(1200) {
+            let kill_result = child.kill();
+            let wait_result = child.wait();
+            panic!(
+                "GUI payment child exceeded the 20-minute test limit, kill result: {kill_result:?}, wait result: {wait_result:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success(), "GUI payment child exited with {status}");
     assert!(root.path().join("passed").is_file());
 }
 
@@ -369,6 +376,7 @@ impl eframe::App for Native {
         }
         finish(app);
         let Some((shielded, to, amount, expected)) = self.payments.front() else {
+            eprintln!("Native GUI payment scenarios complete");
             app.node.take().unwrap().stop(Duration::from_secs(15));
             fs::write(&self.passed, b"ok").unwrap();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -376,10 +384,19 @@ impl eframe::App for Native {
         };
         self.phase = match &self.phase {
             Phase::Scan => {
+                eprintln!(
+                    "Native GUI payment {} of 4: scanning before {} atom send",
+                    5 - self.payments.len(),
+                    amount
+                );
                 app.refresh_balance();
                 Phase::Prepare
             }
             Phase::Prepare => {
+                eprintln!(
+                    "Native GUI payment: preparing {:?} funding",
+                    if *shielded { "shielded" } else { "transparent" }
+                );
                 app.set_send_mode(if *shielded {
                     backend::FundingPool::Shielded
                 } else {
@@ -392,11 +409,13 @@ impl eframe::App for Native {
                 Phase::Sign
             }
             Phase::Sign => {
+                eprintln!("Native GUI payment: constructing and signing");
                 app.construct_payment();
                 Phase::Submitted
             }
             Phase::Submitted => {
                 assert!(app.send_submitted);
+                eprintln!("Native GUI payment: submitted, waiting for confirmation");
                 Phase::Confirm(app.construct.as_ref().unwrap().transaction_id.clone(), tip)
             }
             Phase::Confirm(tx, before) => {
