@@ -55,7 +55,7 @@ env:
 
 jobs:
   native-payments:
-    name: Native v5 payments (${{ matrix.runner }})
+    name: Wallet v5 payment integration (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -79,7 +79,7 @@ jobs:
           mkdir -p target/debug/deps
           7z e -y -otarget/debug/deps mesa.7z 'x64/opengl32.dll' 'x64/libgallium_wgl.dll' 'x64/libglapi.dll'
           test -f target/debug/deps/opengl32.dll
-      - name: Build matching wallet and node, then confirm native GUI payments
+      - name: Build matching wallet and prover, then test GUI payment flows
         shell: bash
         run: |
           set -euo pipefail
@@ -103,6 +103,8 @@ jobs:
           cargo +1.96.1 build --locked -p monario-node -p monario-wallet-cli --features pq-shielded-testnet --bins
           if [[ "$RUNNER_OS" == Linux ]]; then
             xvfb-run -a cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --test native-payments -- --run-payments
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --lib pq_gui_payments -- --ignored --nocapture
           else
             cargo +1.96.1 test --locked -p monario-wallet-gui --features pq-shielded-testnet --test native-payments -- --run-payments
           fi
