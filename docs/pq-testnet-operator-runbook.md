@@ -1,16 +1,13 @@
 # PQ Testnet Operator Runbook
 
-This runbook covers two separate, opt-in testnet prototypes: a PQ-only peer
-transport selected with `--pq-config`, and the experimental
-`pq-testnet-transparent-v2` consensus selected by a chain manifest. The latter
-uses post-quantum authorization for transparent transactions and PQ coinbase
-encoding. The PQ-enabled wallet CLI can scan transparent balances for this
-profile using an encrypted incremental scan cache. Its experimental `pq-send`
-command selects mature, unreserved transparent outputs, signs locally, and
-queues the exact signed bytes in an explicitly pinned local node inbox. It does
-not provide shielded transactions, post-quantum proof of work, or mainnet-ready
-consensus. Do not use it for funds. The normal V6 profile remains separate and
-unchanged.
+This runbook covers opt-in PQ testnet prototypes. The
+`pq-testnet-transparent-v2` consensus profile uses post-quantum authorization
+for transparent transactions and PQ coinbase encoding. The separate
+`pq-testnet-shielded-v5` profile adds an experimental shared shielded pool,
+wallet scanning and deposit, private-spend and withdrawal flows. Both may use
+the PQ-only peer transport selected with `--pq-config`. Neither PQ profile is
+mainnet-ready, neither uses post-quantum proof of work, and neither may be used
+for real funds. The normal V6 profile remains separate and unchanged.
 
 ## Build and provision
 
@@ -21,6 +18,9 @@ Build both binaries from the same source revision with the experimental
 cargo build --locked --release -p monario-node -p monario-wallet-cli -p monario-wallet-gui --features pq-testnet
 ```
 
+For the experimental shielded v5 profile, build all wallet and node binaries
+with `--features pq-shielded-testnet`. This feature includes `pq-testnet`.
+
 The repository publishes the first shared, zero-allocation PQ testnet root and
 manifest at `launch/testnet/pq-v2/`. Validate those exact files before
 initializing a node:
@@ -30,10 +30,12 @@ monario-launch root-check launch/testnet/pq-v2/root.json launch/testnet/pq-v2/ma
 monario-launch check launch/testnet/pq-v2/manifest.json --strict
 ```
 
-The committed manifest uses `pq-testnet-v2.sqlite`; it does not overwrite the
-existing V6 testnet database, migrate balances, or switch the active testnet.
-It starts at height zero with no premine. The profile remains experimental,
-transparent-only, and RandomX-mined. Keep it separate from real funds.
+The committed manifest selects `pq-testnet-transparent-v2` and uses
+`pq-testnet-v2.sqlite`; it does not overwrite the existing V6 testnet database,
+migrate balances, or switch the active testnet. It starts at height zero with
+no premine. Keep it separate from real funds. It is not a shielded v5 genesis
+manifest. No public shielded v5 genesis or activation ceremony is committed.
+The shielded v5 process tests use disposable roots, keys and databases only.
 
 For a future independent testnet root, generate a blank template and conduct a
 public ceremony before using it:
@@ -127,8 +129,14 @@ automatically selects mature, unreserved transparent funds, persists the
 reservation and signed transaction, and queues the exact bytes in the active
 pinned local inbox. The inbox key must be independently verified. A queued or
 admitted inbox record does not prove peer delivery or chain confirmation. The
-command requires a testnet wallet and rejects mainnet wallets; private/shielded
-payments are not supported by this prototype.
+command requires a testnet wallet and rejects mainnet wallets. `pq-send` with
+`--private-funds` is available only in builds with `pq-shielded-testnet` and
+only for a matching `pq-testnet-shielded-v5` chain source. Its proof helper
+must be built from the same revision, installed beside the node, and pinned by
+SHA-256 at build time. The desktop wallet also has testnet-only shielded
+receive and send flows under this feature. See
+`tools/pq-shielded-prototype/README.md` for the exact local test setup and
+behavioral limits.
 
 Before any public testnet rollout, operators must test separate node processes
 with the intended firewall/NAT topology, confirm peer authentication and
@@ -137,6 +145,9 @@ and old-peer rejection. Automated tests now include two independent node
 processes syncing a locally mined block, relaying a signed PQ transparent
 payment, and confirming it in the next block over pinned PQ transport. This
 local process test is not evidence of public-network operation. This
-transport itself does not change consensus. The PQ transparent-authorization
-profile remains testnet-only; shielded proofs and proof of work have no
-post-quantum upgrade in this prototype.
+transport itself does not change consensus. The shielded v5 profile is a
+separate experimental consensus with a SHA-256 commitment/nullifier tree and
+an unreviewed Binius64 proof relation. Its wallet/consensus/worker integration
+has local two-node and GUI-handler tests, but no public network deployment,
+independent cryptographic review, or mainnet readiness. Proof of work remains
+RandomX. Do not replace the public testnet with this profile.

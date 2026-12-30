@@ -694,7 +694,7 @@ one in code.
 
 ### 3. Private funds
 
-#### Isolated wallet note construction and recovery (11 December 2026)
+#### Opt-in shielded v5 integration (30 December 2026)
 
 The wallet now has an opt-in `pq-shielded-testnet` feature that derives a
 deterministic ML-KEM-768 receiver key from the existing wallet seed, profile,
@@ -707,22 +707,37 @@ buffers use zeroizing storage. Tests cover stable/scoped derivation,
 testnet-only behavior, both recovery paths for one output, wrong
 account/index/profile/key, and commitment mismatch.
 
-The opt-in feature now derives and parses a canonical long-form testnet receiver
-string (1,681 characters) bound to its network and validation profile. This is
-only a wallet/address prototype: it does **not** scan chain outputs, prove that
-consensus-encrypted bytes contain the committed note, or integrate with the
-actual transaction format, node, mining, or consensus. The selected HPKE
-ML-KEM identifiers follow an IETF draft and the pinned crate documents that it
-has not received a paid audit. Treat this as local testnet research only; do not
-use it to receive or protect funds. As of 11 December 2026, the IETF HPKE
-post-quantum extension is still draft-ietf-hpke-pq-05, so these identifiers are
-not yet a finalized cross-wallet wire contract. Run it explicitly with
-`cargo +1.99.1 test --manifest-path Cargo.toml -p monario-wallet --features pq-shielded-testnet`.
+The `pq-shielded-testnet` feature now connects the long-form testnet receiver
+format to wallet scanning, a shared pool state in node validation, shielded
+deposit/spend/withdrawal transactions, CLI operations, and GUI payment handlers.
+The separate `pq-testnet-shielded-v5` manifest selection is opt-in and has no
+committed public genesis. The transparent v2 profile and default V6 remain
+separate. A two-process node test uses independent SQLite stores and pinned PQ
+transport to mine a deposit, recover notes, make private spends, withdraw to a
+transparent output, reopen both chains, and test the detached spend on a fork.
+On this Windows x64 host the ignored integration test passed in 280.66 seconds.
+CI now includes this test in its native platform matrix. The GUI payment test
+drives payment handlers using disposable wallets and a local node. It passed
+on this Windows x64 host in 508.32 seconds, including mined receipts,
+shielding, transparent and private sends, and a two-note withdrawal. It does
+not drive interactive desktop clicks. These are testnet integration results,
+not a production launch qualification.
 
-Keep the Ironwood v3 note recoverability property as a migration input. Design a
-new shielded pool whose authorization, key agreement/note encryption,
-commitments, nullifiers, and zero-knowledge proof soundness all have explicitly
-reviewed post-quantum assumptions. A PQ signature alone is insufficient if the
+Important limits remain. The pool uses a depth-32 SHA-256 tree and one rolling
+UTXO. The proof relation is pinned to an unreviewed Binius64 revision. It does
+not prove that ML-KEM ciphertexts decrypt to the committed output openings;
+receivers check this after decryption. The HPKE suite uses draft identifiers
+and an unaudited crate. The local multi-node path is slow, with this Windows
+scenario taking about 4.7 minutes. Private spends are parent-bound without a
+height expiry, and wallet recovery/reorg behavior has only test coverage, not
+an independent security review. This profile must remain isolated testnet
+research and must not hold real funds.
+
+Keep the Ironwood v3 note recoverability property as a migration input. The
+current experimental pool is not an approved migration design. Define a
+reviewed migration for existing notes and evaluate whether the current hash
+commitment/nullifier tree, encryption suite and proof relation meet explicit
+post-quantum security targets. A PQ signature alone is insufficient if the
 proof system or commitment tree remains curve-based.
 
 Compare candidate hash-based and lattice-based proof/commitment systems on

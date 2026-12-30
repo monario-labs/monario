@@ -6,9 +6,11 @@ SHA-256 relation for note commitments, spend-key preimages, nullifiers, Merkle
 membership, and balanced amounts. See the sections below for the exact limits
 of each experiment.
 
-**Isolated testing only.** Default builds and the transparent v2 profile reject these transactions. The
-separate node process test below uses its own validation profile, temporary
-databases and disposable keys. Never fund these outputs.
+**Experimental testnet only.** Default builds and the transparent v2 profile
+reject this shielded format. Only the separately selected
+`pq-testnet-shielded-v5` profile accepts it. The node process test below uses
+its own validation profile, temporary databases and disposable keys. Never
+fund these outputs.
 
 ## Two-node persistence test
 
@@ -143,8 +145,9 @@ The ignored test drives the GUI action handlers in a separate test process.
 It uses a disposable wallet, real CLI executables and one local mining node
 without peers. It waits for normal reward maturity and checks mined receipts
 and private balances for shielding, transparent transfer, private transfer
-and a two-note withdrawal. It does not drive desktop clicks or test relay.
-The separate two-node test exercises synchronization and a withdrawal reorg.
+and a two-note withdrawal. On this Windows x64 host it passed in 508.32 seconds.
+It does not drive desktop clicks or test relay. The separate two-node test
+exercises synchronization and a withdrawal reorg.
 
 Run the balanced proof and verifier:
 
