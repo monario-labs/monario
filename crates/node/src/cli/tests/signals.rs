@@ -367,6 +367,10 @@ fn wait(child: &mut std::process::Child, timeout: Duration) -> std::process::Exi
 fn worker(root: &Path, mode: &str, checkpoint: Checkpoint) -> std::process::ExitStatus {
     use std::os::windows::process::CommandExt;
     let log = fs::File::create(root.join("helper.log")).unwrap();
+    let script = root.join("signal_windows.ps1");
+    fs::write(&script, include_str!("signal_windows.ps1")).unwrap();
+    let work_directory = root.to_string_lossy();
+    let work_directory = work_directory.strip_prefix(r"\\?\").unwrap_or(&work_directory);
     let mut child = Process::new("powershell.exe")
         // CREATE_NO_WINDOW applies to the helper; Start-Process hides the worker console.
         .creation_flags(0x08000000)
@@ -374,14 +378,16 @@ fn worker(root: &Path, mode: &str, checkpoint: Checkpoint) -> std::process::Exit
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
-            "-Command",
-            include_str!("signal_windows.ps1"),
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
         ])
-        .env("MONAR_SIGNAL_WORKER", std::env::current_exe().unwrap())
-        .env("MONAR_SIGNAL_DIRECTORY", root)
-        .env("MONAR_SIGNAL_MODE", mode)
-        .env("MONAR_SIGNAL_PROFILE", hex(&checkpoint.profile))
-        .env("MONAR_SIGNAL_KEY", hex(&checkpoint.public_key))
+        .arg(&script)
+        .arg(std::env::current_exe().unwrap())
+        .arg(work_directory)
+        .arg(mode)
+        .arg(hex(&checkpoint.profile))
+        .arg(hex(&checkpoint.public_key))
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()

@@ -58,8 +58,10 @@ rules are unchanged. See [finality anchors and pins](finality.md).
 `run` and `mine` accept `--write-checkpoint` when no `--checkpoint` is supplied.
 After full validation, it persists a state checkpoint and writes the public
 commitment to `wallet-scan-checkpoint.json` in the node directory. The GUI uses
-this one-time record to make later node starts and wallet scans restore the
-authenticated snapshot instead of replaying all history. See
+this record to make later node starts and wallet scans restore the authenticated
+snapshot instead of replaying all history. While running with a status file, the
+node refreshes the record every 256 accepted blocks and after a detected reorg,
+then keeps only the newest three checkpoint generations. See
 [checkpoint CLI](checkpoint-cli.md).
 
 `chain-init` requires an existing encrypted node identity whose profile matches

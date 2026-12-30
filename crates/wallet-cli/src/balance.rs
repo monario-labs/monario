@@ -199,9 +199,6 @@ fn execute_pq(
     account: u32,
     options: &Options,
 ) -> Result<BalanceOutput, Error> {
-    if options.with_inputs {
-        return Err(Error::Configuration);
-    }
     let source = open_pq(options)?;
     pq_output(store, account, options, &source, true)
 }
@@ -215,7 +212,7 @@ fn pq_output(
     cache: bool,
 ) -> Result<BalanceOutput, Error> {
     let (scanner, external, internal, full_chain_replay) =
-        prepare_profile(store, account, options, source, false, cache)?;
+        prepare_profile(store, account, options, source, true, cache)?;
     let balance = scanner.balance(source, account).map_err(scan_error)?;
     let chain = source.chain().map_err(|_| Error::Scan)?;
     let mut receipts = Vec::new();
@@ -255,6 +252,13 @@ fn pq_output(
         )
     });
     receipts.truncate(RECEIPT_LIMIT);
+    let inputs = if options.with_inputs {
+        Some(pq_inputs(
+            store, account, options, source, &scanner, &receipts,
+        )?)
+    } else {
+        None
+    };
     Ok(BalanceOutput {
         checkpoint: receipt(
             store.checkpoint().map_err(storage)?,
@@ -283,8 +287,76 @@ fn pq_output(
         receipt_limit: RECEIPT_LIMIT,
         receipt_count: receipts.len(),
         receipts,
-        inputs: None,
+        inputs,
     })
+}
+
+#[cfg(feature = "pq-testnet")]
+fn pq_inputs(
+    store: &WalletStore,
+    account: u32,
+    options: &Options,
+    source: &DurableChain<impl monario_chain::transactions::TransactionVerifier>,
+    scanner: &monario_wallet_scan::pq::Scanner,
+    receipts: &[serde_json::Value],
+) -> Result<serde_json::Value, Error> {
+    let all = store.reservations().map_err(storage)?;
+    let reservations: Vec<_> = all
+        .values()
+        .filter(|reservation| reservation.profile == options.profile)
+        .collect();
+    let claims: std::collections::BTreeSet<_> = all
+        .values()
+        .flat_map(|reservation| reservation.inputs.iter().copied())
+        .collect();
+    let chain = source.chain().map_err(|_| Error::Scan)?;
+    let height = chain.height();
+    let next = height.checked_add(1).ok_or(Error::Scan)?;
+    let maturity = source.coinbase_maturity().map_err(|_| Error::Scan)?;
+    let transparent: Vec<_> = scanner
+        .unspent_coins(source)
+        .map_err(scan_error)?
+        .values()
+        .filter(|owned| owned.account == account)
+        .map(|owned| {
+            serde_json::json!({
+                "transaction": hex(&owned.outpoint.transaction),
+                "index": owned.outpoint.index,
+                "amount_atoms": owned.coin.value.atoms().to_string(),
+                "mature_next_block": !owned.coin.coinbase
+                    || next.saturating_sub(owned.coin.created_height) >= maturity,
+                "reserved": claims.contains(
+                    &monario_wallet::storage::pending::Input::Transparent {
+                        transaction: owned.outpoint.transaction,
+                        index: owned.outpoint.index,
+                    }
+                ),
+            })
+        })
+        .collect();
+    let reservations: Vec<_> = reservations
+        .iter()
+        .map(|reservation| {
+            serde_json::json!({
+                "reservation": hex(&reservation.id),
+                "signed_bytes_available": reservation.expose_transaction().is_some(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "checkpoint": receipt(
+            store.checkpoint().map_err(storage)?,
+            store.recovery_required().map_err(storage)?,
+        ),
+        "account": account,
+        "validation_profile": hex(&options.profile),
+        "validated_tip": hex(&chain.tip()),
+        "height": height.to_string(),
+        "receipts": receipts,
+        "transparent": transparent,
+        "private": [],
+        "reservations": reservations,
+    }))
 }
 
 #[cfg(feature = "pq-testnet")]
@@ -816,7 +888,9 @@ pub(super) fn prepare(
     let restored = if options.rescan {
         false
     } else {
-        scanner.restore_cache(store, source, context).unwrap_or(false)
+        scanner
+            .restore_cache(store, source, context)
+            .unwrap_or(false)
     };
     let previous_tip = scanner.scanned_tip();
     let progress = scanner.sync(source, options.blocks).map_err(scan_error)?;

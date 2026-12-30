@@ -1,3 +1,6 @@
 /target/
 /tools/pq-prototype/target/
+/crates/wallet-gui/frontend/node_modules/
+/crates/wallet-gui/frontend/dist/
+/crates/wallet-gui/gen/
 

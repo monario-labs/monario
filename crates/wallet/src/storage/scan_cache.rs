@@ -5,7 +5,7 @@ use rusqlite::OptionalExtension;
 
 const SCHEMA: &str = "CREATE TABLE scan_cache(singleton INTEGER PRIMARY KEY CHECK(singleton=1), envelope BLOB NOT NULL)";
 /// Local cache bound, independent of consensus limits.
-const MAX: usize = 4 * 1024 * 1024;
+const MAX: usize = super::SCAN_CACHE_MAX_BYTES;
 
 pub(super) fn valid_schema(db: &Connection, objects: i64) -> Result<bool, StorageError> {
     if objects == 1 {
@@ -112,7 +112,7 @@ impl WalletStore {
         if !(512..=65536).contains(&page_size) || !(page_size as u64).is_power_of_two() {
             return Err(StorageError::Invalid);
         }
-        tx.pragma_update(None, "max_page_count", 16 * 1024 * 1024 / page_size)
+        tx.pragma_update(None, "max_page_count", MAX as i64 / page_size)
             .map_err(|_| StorageError::Storage)?;
         tx.execute(
             &SCHEMA.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "),

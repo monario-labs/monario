@@ -9,6 +9,10 @@ publish = false
 name = "monario-wallet-gui"
 path = "src/main.rs"
 
+[[bin]]
+name = "monario-wallet-web"
+path = "src/bin/monario-wallet-web.rs"
+
 [lib]
 name = "monario_wallet_gui"
 path = "src/lib.rs"
@@ -24,6 +28,7 @@ monario-node = { path = "../node", optional = true }
 monario-wallet = { path = "../wallet" }
 monario-randomx = { path = "../randomx" }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+tauri = "=2.12.5"
 rfd = "=0.17.2"
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
 getrandom = "=0.4.3"
@@ -35,6 +40,9 @@ tempfile = "=3.27.0"
 ureq = { version = "=3.5.2", default-features = false, features = ["native-tls-no-default"] }
 url = "=2.5.8"
 zeroize = "=1.9.1"
+
+[build-dependencies]
+tauri-build = "=2.7.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "=0.31.1", default-features = false, features = ["x11", "wayland"] }

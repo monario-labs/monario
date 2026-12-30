@@ -120,7 +120,7 @@ Staging duplicates the current projection and bounded rollback buffers. First
 scan, scope changes and reorgs outside retention are linear in chain history;
 ordinary append-only restarts scan the tail. Retained reorgs scan only replacement
 bodies, including after process restart.
-Serialized cache plaintext is limited to 4 MiB, with checked entry/blob bounds,
+Serialized cache plaintext is limited to 512 MiB, with checked entry/blob bounds,
 strict canonical decoding, note ownership/nullifier and witness-root checks.
 Cache capacity exhaustion returns an error without losing the prior projection or
 claims. This can bind before the in-memory entry limits. Production-scale
@@ -207,7 +207,7 @@ encrypted cache on disk. They contain no signing keys. They cannot roll back
 authoritative issuance counters, wallet revisions, recovery locks or pending claims.
 
 Retention is capped at 128 prior blocks and 2 MiB of serialized rollback deltas
-(including four-byte record lengths), within the unchanged 4 MiB aggregate cache
+(including four-byte record lengths), within the 512 MiB aggregate cache
 plaintext limit. Oldest records are evicted first. Large projections retain fewer
 blocks and may retain none; this is not a promise of 128-block coverage for every
 wallet or of a particular peak RAM footprint. Unchanged coins, notes, memos and

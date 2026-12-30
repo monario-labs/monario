@@ -229,6 +229,22 @@ impl<V: TransactionVerifier> Node<V> {
     pub fn source(&self) -> &DurableChain<V> {
         &self.store
     }
+    /// Persist a checkpoint of the node's already validated current state.
+    pub fn create_state_checkpoint(
+        &mut self,
+        limits: monario_chain::storage::SnapshotLimits,
+    ) -> Result<monario_chain::storage::TrustedCheckpoint, Error> {
+        self.store
+            .create_state_checkpoint(limits)
+            .map_err(|_| Error::Storage)
+    }
+    /// Keep only the newest local scan checkpoints after publishing a replacement.
+    pub fn prune_state_checkpoints(&mut self, keep: usize) -> Result<(), Error> {
+        self.store
+            .prune_checkpoints(keep)
+            .map(|_| ())
+            .map_err(|_| Error::Storage)
+    }
     /// Publish this node's explicitly pinned peers for one-hop advertisement.
     /// The list is never extended with untrusted candidates. No connection is
     /// opened or scheduled here.

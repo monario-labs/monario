@@ -278,7 +278,7 @@ or a reorg outside retained history.
 If the remaining bodies exceed it, the command emits no balance. This limit does
 not bound the preceding consensus replay/state restore, which also validates stored
 forks after the selected checkpoint. Projection limits are 100,000
-unspent coins and 100,000 private notes, with a 4 MiB serialized cache bound;
+unspent coins and 100,000 private notes, with a 512 MiB serialized cache bound;
 exhaustion fails without a partial report. `--rescan` is accepted by `balance`,
 `inputs` and `construct` only. No peer or remote balance result is trusted.
 

@@ -130,6 +130,8 @@ struct State {
     next_note: u32,
     // nullifier -> amount, creation height and transaction
     private: BTreeMap<Hash, (u64, u64, Hash)>,
+    #[cfg(feature = "pq-shielded-testnet")]
+    pool_history: monario_wallet::pq_shielded::PoolHistory,
 }
 
 impl State {
@@ -141,6 +143,8 @@ impl State {
             owned: BTreeMap::new(),
             next_note: 0,
             private: BTreeMap::new(),
+            #[cfg(feature = "pq-shielded-testnet")]
+            pool_history: monario_wallet::pq_shielded::PoolHistory::default(),
         }
     }
 }
@@ -246,6 +250,22 @@ impl Scanner {
         Ok(self.state.private.values())
     }
 
+    /// Current authenticated shared-pool history for this shielded scan.
+    #[cfg(feature = "pq-shielded-testnet")]
+    pub fn pool_history(
+        &self,
+        source: &DurableChain<impl TransactionVerifier>,
+    ) -> Result<&monario_wallet::pq_shielded::PoolHistory, Error> {
+        self.current(source)?;
+        if self.receivers.is_empty() {
+            return Err(Error::Configuration);
+        }
+        if self.state.pool_history.output_count() != self.state.next_note as usize {
+            return Err(Error::InvalidBody);
+        }
+        Ok(&self.state.pool_history)
+    }
+
     fn cache_context(&self) -> Hash {
         let mut bytes = b"Monario/pq-wallet-scan/v3\0".to_vec();
         bytes.extend(self.profile);
@@ -301,6 +321,11 @@ impl Scanner {
         reader
             .read_exact(&mut magic)
             .map_err(|_| Error::InvalidBody)?;
+        #[cfg(feature = "pq-shielded-testnet")]
+        if &magic != b"MONPQSC2" {
+            return Ok(false);
+        }
+        #[cfg(not(feature = "pq-shielded-testnet"))]
         if &magic != b"MONPQSC1" {
             return Err(Error::InvalidBody);
         }
@@ -323,6 +348,8 @@ impl Scanner {
             owned: BTreeMap::new(),
             next_note: 0,
             private: BTreeMap::new(),
+            #[cfg(feature = "pq-shielded-testnet")]
+            pool_history: monario_wallet::pq_shielded::PoolHistory::default(),
         };
         for _ in 0..count {
             let outpoint = OutPoint {
@@ -395,6 +422,22 @@ impl Scanner {
                 return Err(Error::InvalidBody);
             }
         }
+        #[cfg(feature = "pq-shielded-testnet")]
+        {
+            let history_len = u32::from_le_bytes(read_bytes(&mut reader)?) as usize;
+            if history_len > monario_wallet::storage::SCAN_CACHE_MAX_BYTES {
+                return Err(Error::Capacity);
+            }
+            let mut history = vec![0; history_len];
+            reader
+                .read_exact(&mut history)
+                .map_err(|_| Error::InvalidBody)?;
+            state.pool_history = monario_wallet::pq_shielded::PoolHistory::decode_cache(&history)
+                .map_err(|_| Error::InvalidBody)?;
+            if state.pool_history.output_count() != state.next_note as usize {
+                return Err(Error::InvalidBody);
+            }
+        }
         if reader.position() as usize != encoded.len() {
             return Err(Error::InvalidBody);
         }
@@ -410,6 +453,9 @@ impl Scanner {
     ) -> Result<(), Error> {
         self.current(source)?;
         let mut encoded = zeroize::Zeroizing::new(Vec::new());
+        #[cfg(feature = "pq-shielded-testnet")]
+        encoded.extend(b"MONPQSC2");
+        #[cfg(not(feature = "pq-shielded-testnet"))]
         encoded.extend(b"MONPQSC1");
         encoded.extend(self.state.tip);
         encoded.extend(self.state.height.to_le_bytes());
@@ -430,24 +476,43 @@ impl Scanner {
                     .to_le_bytes(),
             );
             encoded.extend(&coin.script);
-            if encoded.len() > 4 * 1024 * 1024 {
+            if encoded.len() > monario_wallet::storage::SCAN_CACHE_MAX_BYTES {
                 // Caching is an optimization; a large UTXO set must not block a
                 // validated balance from being returned.
                 return Ok(());
             }
         }
         encoded.extend(self.state.next_note.to_le_bytes());
-        encoded.extend((self.state.private.len() as u32).to_le_bytes());
+        let private_count = u32::try_from(self.state.private.len()).map_err(|_| Error::Capacity)?;
+        encoded.extend(private_count.to_le_bytes());
         for (nf, (value, height, tx)) in &self.state.private {
             encoded.extend(nf);
             encoded.extend(value.to_le_bytes());
             encoded.extend(height.to_le_bytes());
             encoded.extend(tx);
-            if encoded.len() > 4 * 1024 * 1024 {
+            if encoded.len() > monario_wallet::storage::SCAN_CACHE_MAX_BYTES {
                 return Ok(());
             }
         }
-        if encoded.len() > 4 * 1024 * 1024 {
+        #[cfg(feature = "pq-shielded-testnet")]
+        {
+            let history = match self.state.pool_history.encode_cache() {
+                Ok(history) => history,
+                Err(_) => return Ok(()),
+            };
+            encoded.extend(
+                u32::try_from(history.len())
+                    .map_err(|_| Error::Capacity)?
+                    .to_le_bytes(),
+            );
+            if encoded.len().saturating_add(history.len())
+                > monario_wallet::storage::SCAN_CACHE_MAX_BYTES
+            {
+                return Ok(());
+            }
+            encoded.extend(history);
+        }
+        if encoded.len() > monario_wallet::storage::SCAN_CACHE_MAX_BYTES {
             return Ok(());
         }
         wallet
@@ -470,6 +535,14 @@ impl Scanner {
             });
         }
         let chain = source.chain()?;
+        if self.state.tip == chain.tip() {
+            return Ok(Progress {
+                tip: self.state.tip,
+                height: self.state.height,
+                complete: true,
+                restarted: false,
+            });
+        }
         if self.state.height == 0 {
             require_retained(0, source.history_floor()?)?;
         }
@@ -833,9 +906,11 @@ impl Scanner {
             }
             #[cfg(feature = "pq-shielded-testnet")]
             if !self.receivers.is_empty() {
-                let (spent, records) =
-                    monario_wallet::pq_shielded::PoolHistory::verified_delta(raw)
-                        .map_err(|_| Error::InvalidBody)?;
+                let (spent, records) = self
+                    .state
+                    .pool_history
+                    .apply_verified_delta(raw)
+                    .map_err(|_| Error::InvalidBody)?;
                 for nf in spent {
                     self.state.private.remove(&nf);
                 }

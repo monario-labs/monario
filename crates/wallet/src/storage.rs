@@ -16,6 +16,9 @@ use std::{
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+/// Maximum serialized, encrypted disposable scan projection per wallet.
+pub const SCAN_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+
 /// An owned, zeroizing password. Bytes are exact: no trimming or normalization.
 pub struct Password(Zeroizing<Vec<u8>>);
 impl Password {
@@ -570,7 +573,11 @@ const SCHEMA: &str =
     "CREATE TABLE vault(singleton INTEGER PRIMARY KEY CHECK(singleton=1), envelope BLOB NOT NULL)";
 fn bounded_file(path: &Path, required: bool) -> Result<(), StorageError> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() <= 16 * 1024 * 1024 => {
+        Ok(m)
+            if m.is_file()
+                && !m.file_type().is_symlink()
+                && m.len() <= (SCAN_CACHE_MAX_BYTES + 16 * 1024 * 1024) as u64 =>
+        {
             Ok(())
         }
         Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -78,7 +78,14 @@ fn incremental_cache_restores_private_witnesses_appends_and_replays_reorgs() {
     model.accept(&mut source, 3, &[fixture("deposit")]);
     let funding = model.clone();
     let mut first = scanner(&source, 7);
-    first.sync(&source, 100).unwrap();
+    let initial = first.sync(&source, 100).unwrap();
+    assert!(initial.complete);
+    let unchanged = first.sync(&source, 100).unwrap();
+    assert_eq!(unchanged.tip, initial.tip);
+    assert_eq!(unchanged.height, initial.height);
+    assert!(unchanged.complete);
+    assert!(!unchanged.restarted);
+    assert_eq!(unchanged.rolled_back, 0);
     first.save_cache(&store, &source, [0; 32]).unwrap();
     let mut expanded = Scanner::new(
         &source,

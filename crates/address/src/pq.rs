@@ -19,7 +19,7 @@ fn hrp(network: Network) -> Hrp {
     Hrp::parse(value).expect("fixed valid lowercase HRP")
 }
 
-/// A profile-bound transparent receiver for the isolated PQ address prototype.
+/// A testnet/regtest profile-bound transparent receiver for the isolated PQ address prototype.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqAddress {
     network: Network,
@@ -34,7 +34,7 @@ impl PqAddress {
         profile: [u8; 32],
         key_commitment: [u8; HASH_BYTES],
     ) -> Result<Self, AddressError> {
-        if profile == [0; 32] || key_commitment == [0; HASH_BYTES] {
+        if network == Network::Main || profile == [0; 32] || key_commitment == [0; HASH_BYTES] {
             return Err(AddressError::InvalidReceiver);
         }
         Ok(Self {
@@ -70,6 +70,9 @@ impl PqAddress {
         expected_network: Network,
         expected_profile: [u8; 32],
     ) -> Result<Self, AddressError> {
+        if expected_network == Network::Main {
+            return Err(AddressError::InvalidReceiver);
+        }
         if encoded.is_empty() || encoded.len() > MAX_PQ_ADDRESS_LEN || !encoded.is_ascii() {
             return Err(AddressError::Encoding);
         }
@@ -164,6 +167,24 @@ mod tests {
         );
         assert_eq!(
             PqAddress::new(Network::Test, [0x51; 32], [0; HASH_BYTES]),
+            Err(AddressError::InvalidReceiver)
+        );
+    }
+
+    #[test]
+    fn experimental_pq_address_cannot_be_constructed_for_mainnet() {
+        assert_eq!(
+            PqAddress::new(Network::Main, [0x51; 32], [0x61; HASH_BYTES]),
+            Err(AddressError::InvalidReceiver)
+        );
+        let encoded = PqAddress {
+            network: Network::Main,
+            profile_tag: profile_tag([0x51; 32]),
+            key_commitment: [0x61; HASH_BYTES],
+        }
+        .encode();
+        assert_eq!(
+            PqAddress::decode(&encoded, Network::Main, [0x51; 32]),
             Err(AddressError::InvalidReceiver)
         );
     }

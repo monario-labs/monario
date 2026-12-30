@@ -705,9 +705,11 @@ fn encrypted_scan_cache_authentication_scope_rotation_and_backup() {
     assert!(store.load_scan_cache([8; 32]).unwrap().is_none());
     assert_eq!(store.checkpoint().unwrap(), cp);
     assert_eq!(read_record(&store.db).unwrap(), envelope);
+    let larger_cache = vec![0; 4 * 1024 * 1024 + 1];
+    store.save_scan_cache([9; 32], &larger_cache).unwrap();
     assert_eq!(
-        store.save_scan_cache([9; 32], &vec![0; 4 * 1024 * 1024 + 1]),
-        Err(StorageError::Capacity)
+        store.load_scan_cache([9; 32]).unwrap().unwrap().as_slice(),
+        larger_cache
     );
     let backup = store.backup(&dir, "backup", &backup_password()).unwrap();
     let recovered = WalletStore::recover(
@@ -727,7 +729,7 @@ fn encrypted_scan_cache_authentication_scope_rotation_and_backup() {
     let store = WalletStore::open(&dir, "wallet", &backup_password(), cp).unwrap();
     assert_eq!(
         store.load_scan_cache([9; 32]).unwrap().unwrap().as_slice(),
-        marker
+        larger_cache
     );
     for entry in fs::read_dir(temp.path()).unwrap() {
         let b = fs::read(entry.unwrap().path()).unwrap();
@@ -843,7 +845,10 @@ fn scan_cache_growth_ceiling_accounts_for_sqlite_page_size() {
         .query_row("PRAGMA max_page_count", [], |r| r.get(0))
         .unwrap();
     assert_eq!(page_size, 65536);
-    assert_eq!(page_size * pages, 16 * 1024 * 1024);
+    assert_eq!(
+        page_size * pages,
+        super::SCAN_CACHE_MAX_BYTES as i64
+    );
     assert_eq!(
         store.load_scan_cache([9; 32]).unwrap().unwrap().as_slice(),
         b"public page-size fixture"

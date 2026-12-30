@@ -1,4 +1,4 @@
-//! Monario's obsidian, amber and frosted surfaces.
+//! Monario's quiet surfaces and amber accent.
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, TextStyle, Vec2,
 };
@@ -36,15 +36,15 @@ pub struct Palette {
 }
 
 const DARK: Palette = Palette {
-    canvas: rgb(0x101219),
-    input: rgb(0x10121a),
-    surface: rgb(0x1c202b),
-    button: rgb(0x2c313d),
-    hover: rgb(0x383e4b),
-    line: rgb(0x373c48),
-    field_border: rgb(0x677082),
-    text: rgb(0xf5f3f0),
-    muted: rgb(0xbec5d1),
+    canvas: rgb(0x0b0b0c),
+    input: rgb(0x101012),
+    surface: rgb(0x151517),
+    button: rgb(0x1d1d20),
+    hover: rgb(0x28282b),
+    line: rgb(0x2b2b2e),
+    field_border: rgb(0x4c4c52),
+    text: rgb(0xf3f3f5),
+    muted: rgb(0xa6a6ad),
     accent: rgb(0xffdda0),
     selection: rgb(0x4a3c2a),
     focus: rgb(0xa9c5ff),
@@ -52,29 +52,29 @@ const DARK: Palette = Palette {
     success_fill: rgb(0x173a34),
     danger: rgb(0xffa0b3),
     danger_fill: rgb(0x452331),
-    chrome: [42, 45, 58, 190],
-    card: [24, 27, 37, 224],
+    chrome: [21, 21, 23, 248],
+    card: [21, 21, 23, 248],
 };
 
 const LIGHT: Palette = Palette {
-    canvas: rgb(0xe7ecf5),
-    input: rgb(0xfdfdff),
-    surface: rgb(0xf8f9fc),
-    button: rgb(0xe8ebf2),
-    hover: rgb(0xdde4f0),
-    line: rgb(0xd2d7e1),
-    field_border: rgb(0x7b8496),
-    text: rgb(0x181d2a),
-    muted: rgb(0x4b5568),
-    accent: rgb(0x6e4909),
-    selection: rgb(0xf8e4b5),
-    focus: rgb(0x2459ad),
+    canvas: rgb(0xf4f3f0),
+    input: rgb(0xffffff),
+    surface: rgb(0xfaf9f7),
+    button: rgb(0xeeece8),
+    hover: rgb(0xe5e2dc),
+    line: rgb(0xdedbd5),
+    field_border: rgb(0xb8b3aa),
+    text: rgb(0x1b1a18),
+    muted: rgb(0x5f5c56),
+    accent: rgb(0x704600),
+    selection: rgb(0xf7e4bd),
+    focus: rgb(0x6e4909),
     success: rgb(0x146450),
     success_fill: rgb(0xd6f0e8),
     danger: rgb(0x982b48),
     danger_fill: rgb(0xfae5eb),
-    chrome: [252, 253, 255, 202],
-    card: [255, 255, 255, 226],
+    chrome: [250, 249, 247, 250],
+    card: [250, 249, 247, 250],
 };
 
 pub fn palette(mode: egui::Theme) -> &'static Palette {
@@ -173,10 +173,10 @@ pub fn backdrop(painter: &egui::Painter, rect: egui::Rect, mode: egui::Theme) {
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(
             origin,
-            Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 78),
+            Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 24),
         );
         const SEGMENTS: u32 = 48;
-        for (ring, alpha) in [(0.35, 51), (0.65, 20), (1.0, 0)] {
+        for (ring, alpha) in [(0.35, 17), (0.65, 7), (1.0, 0)] {
             for index in 0..SEGMENTS {
                 let angle = std::f32::consts::TAU * index as f32 / SEGMENTS as f32;
                 let point = origin + Vec2::angled(angle) * radius * ring;
@@ -209,7 +209,7 @@ pub fn chrome(mode: egui::Theme, margin: Margin) -> egui::Frame {
     egui::Frame::NONE
         .fill(rgba(p.chrome))
         .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::same(16))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(margin)
 }
 
@@ -218,7 +218,7 @@ pub fn card(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::NONE
         .fill(rgba(p.card))
         .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::same(16))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(if ui.spacing().interact_size.y < CONTROL_HEIGHT {
             Margin::symmetric(14, 10)
         } else {
@@ -253,7 +253,7 @@ pub fn inset(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::NONE
         .fill(p.input)
         .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(14, 12))
 }
 
@@ -298,13 +298,13 @@ pub fn active_pill(ui: &mut egui::Ui, text: &str) {
 pub fn button_primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_owned()).color(ON_GOLD).strong())
         .fill(GOLD)
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(CONTROL_HEIGHT, 0.0))
 }
 
 pub fn button_secondary(text: &str) -> egui::Button<'static> {
     egui::Button::new(text.to_owned())
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(CONTROL_HEIGHT, 0.0))
 }
 

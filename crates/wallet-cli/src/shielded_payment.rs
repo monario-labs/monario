@@ -68,7 +68,7 @@ pub(super) fn send(
         monario_address::pq::PqAddress::decode(&p.recipient, network, profile)
             .map_err(|_| Error::Arguments)?;
         if !p.private_funds {
-            return transparent_payment(store, account, options, p, &source, false);
+            return transparent_payment(store, account, options, p, &source, true);
         }
     }
     let chain = source.chain().map_err(|_| Error::Scan)?;
@@ -79,7 +79,9 @@ pub(super) fn send(
     {
         return Err(Error::Arguments);
     }
-    let history = monario_node::pq_pool::scan(&source).map_err(|_| Error::Scan)?;
+    let (scanner, _, _, _) =
+        balance::prepare_profile(store, account, options, &source, true, true)?;
+    let history = scanner.pool_history(&source).map_err(|_| Error::Scan)?;
     let reserved: BTreeSet<_> = store
         .reservations()
         .map_err(storage)?
@@ -130,7 +132,11 @@ pub(super) fn send(
         }
         // Avoid resolving equal-value ties by deterministic receiver order.
         // Keep the bounded withdrawal candidate set stable across retries.
-        let limit = if recipient.is_some() { notes.len() } else { notes.len().min(128) };
+        let limit = if recipient.is_some() {
+            notes.len()
+        } else {
+            notes.len().min(128)
+        };
         for i in (1..limit).rev() {
             let random = getrandom::u64().map_err(|_| Error::Transaction)?;
             notes.swap(i, (random % (i + 1) as u64) as usize);
@@ -192,8 +198,6 @@ pub(super) fn send(
         (proof, change, reservation)
     } else {
         let recipient = recipient.ok_or(Error::Arguments)?;
-        let (scanner, _, _, _) =
-            balance::prepare_profile(store, account, options, &source, true, false)?;
         let maturity = source.coinbase_maturity().map_err(|_| Error::Scan)?;
         let owned = scanner
             .unspent_coins(&source)

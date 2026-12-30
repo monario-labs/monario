@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod hash384;
 pub mod transaction_auth {
     use ml_dsa::{
         EncodedSignature, ExpandedSigningKey, MlDsa65, Signature, SignatureEncoding, Verifier,
         signature::RandomizedSigner,
     };
-    use sha2::{Digest, Sha256, Sha384};
+    use sha2::{Digest, Sha256};
 
     const HASH_BYTES: usize = 48;
 
@@ -139,10 +140,7 @@ pub mod transaction_auth {
         /// Hash canonical effects with a dedicated domain separator.
         pub fn digest(&self) -> Result<[u8; HASH_BYTES], Error> {
             let encoded = self.encode()?;
-            let mut digest = Sha384::new();
-            digest.update(Self::DOMAIN);
-            digest.update(encoded);
-            Ok(digest.finalize().into())
+            Ok(super::hash384::hash_legacy(Self::DOMAIN, &[&encoded]))
         }
     }
 
@@ -712,10 +710,10 @@ pub mod transaction_auth {
             {
                 return Err(Error::Encoding);
             }
-            let mut digest = Sha384::new();
-            digest.update(b"Monario/PQ-transparent-key/v2\0");
-            digest.update(public_key);
-            Ok(digest.finalize().into())
+            Ok(super::hash384::hash_legacy(
+                b"Monario/PQ-transparent-key/v2\0",
+                &[public_key],
+            ))
         }
 
         /// Sign the profile, spent outpoint, and canonical transaction effects.

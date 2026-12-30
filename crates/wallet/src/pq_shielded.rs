@@ -7,6 +7,7 @@ use hpke::{
     kdf::KdfShake128, kem::MlKem768,
 };
 use sha2::{Digest, Sha256};
+use std::io::{Cursor, Read};
 use zeroize::Zeroizing;
 
 use super::{Error, Network, Scope, Seed, prf};
@@ -112,7 +113,7 @@ pub struct DepositFunding<'a> {
 
 /// Rebuild from consensus-verified transactions in canonical block order.
 /// On a fork discard this snapshot and replay the replacement history.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PoolHistory {
     tip: [u8; 32],
     outputs: Vec<(u32, PqShieldedEncryptedOutput)>,
@@ -148,6 +149,107 @@ pub fn batch_layout(bytes: &[u8]) -> Result<(usize, usize, usize), Error> {
 }
 
 impl PoolHistory {
+    /// Encode the public pool projection for an authenticated wallet scan cache.
+    pub fn encode_cache(&self) -> Result<Vec<u8>, Error> {
+        let output_count = u32::try_from(self.outputs.len()).map_err(|_| Error::Derivation)?;
+        let spent_count = u32::try_from(self.spent.len()).map_err(|_| Error::Derivation)?;
+        let encoded_size = 48_usize
+            .checked_add(
+                self.outputs
+                    .len()
+                    .checked_mul(5 + PqShieldedEncryptedOutput::SIZE)
+                    .ok_or(Error::Derivation)?,
+            )
+            .and_then(|size| size.checked_add(self.spent.len().checked_mul(32)?))
+            .ok_or(Error::Derivation)?;
+        if encoded_size > crate::storage::SCAN_CACHE_MAX_BYTES {
+            return Err(Error::Derivation);
+        }
+        let mut encoded = Vec::with_capacity(encoded_size);
+        encoded.extend(b"MONPQPH1");
+        encoded.extend(self.tip);
+        encoded.extend(output_count.to_le_bytes());
+        for (index, output) in &self.outputs {
+            encoded.extend(index.to_le_bytes());
+            encoded.push(1);
+            encoded.extend(output.commitment);
+            encoded.extend(&output.recipient_encapsulated_key);
+            encoded.extend(&output.recipient_ciphertext);
+            encoded.extend(&output.outgoing_encapsulated_key);
+            encoded.extend(&output.outgoing_ciphertext);
+        }
+        encoded.extend(spent_count.to_le_bytes());
+        for nullifier in &self.spent {
+            encoded.extend(nullifier);
+        }
+        Ok(encoded)
+    }
+
+    /// Decode a bounded pool projection from the authenticated wallet cache.
+    pub fn decode_cache(encoded: &[u8]) -> Result<Self, Error> {
+        if encoded.len() > crate::storage::SCAN_CACHE_MAX_BYTES {
+            return Err(Error::Derivation);
+        }
+        let mut reader = Cursor::new(encoded);
+        let mut magic = [0; 8];
+        reader
+            .read_exact(&mut magic)
+            .map_err(|_| Error::Derivation)?;
+        if &magic != b"MONPQPH1" {
+            return Err(Error::Derivation);
+        }
+        let mut tip = [0; 32];
+        reader.read_exact(&mut tip).map_err(|_| Error::Derivation)?;
+        let mut count = [0; 4];
+        reader
+            .read_exact(&mut count)
+            .map_err(|_| Error::Derivation)?;
+        let output_count = u32::from_le_bytes(count) as usize;
+        if output_count > (encoded.len() / (4 + PqShieldedEncryptedOutput::SIZE)) {
+            return Err(Error::Derivation);
+        }
+        let mut outputs = Vec::with_capacity(output_count);
+        for _ in 0..output_count {
+            let mut index = [0; 4];
+            reader
+                .read_exact(&mut index)
+                .map_err(|_| Error::Derivation)?;
+            let start = reader.position() as usize;
+            let end = start
+                .checked_add(PqShieldedEncryptedOutput::SIZE)
+                .ok_or(Error::Derivation)?;
+            let bytes = encoded.get(start..end).ok_or(Error::Derivation)?;
+            reader.set_position(end as u64);
+            outputs.push((
+                u32::from_le_bytes(index),
+                PqShieldedEncryptedOutput::decode(bytes)?,
+            ));
+        }
+        reader
+            .read_exact(&mut count)
+            .map_err(|_| Error::Derivation)?;
+        let spent_count = u32::from_le_bytes(count) as usize;
+        if spent_count > encoded.len() / 32 {
+            return Err(Error::Derivation);
+        }
+        let mut spent = Vec::with_capacity(spent_count);
+        for _ in 0..spent_count {
+            let mut nullifier = [0; 32];
+            reader
+                .read_exact(&mut nullifier)
+                .map_err(|_| Error::Derivation)?;
+            spent.push(nullifier);
+        }
+        if reader.position() as usize != encoded.len() {
+            return Err(Error::Derivation);
+        }
+        Ok(Self {
+            tip,
+            outputs,
+            spent,
+        })
+    }
+
     /// Extract only this transaction's nullifiers and ciphertexts after consensus verification.
     /// The caller tracks the global note positions across blocks.
     pub fn verified_delta(
@@ -227,6 +329,22 @@ impl PoolHistory {
         self.outputs.extend(decoded);
         self.tip = pool_id(tx);
         Ok(())
+    }
+
+    /// Apply one consensus-verified transaction and return only the new pool
+    /// records it added. This avoids parsing the same transaction twice during
+    /// an incremental wallet scan.
+    pub fn apply_verified_delta(
+        &mut self,
+        tx: &[u8],
+    ) -> Result<(Vec<Hash>, Vec<(u32, PqShieldedEncryptedOutput)>), Error> {
+        let spent_start = self.spent.len();
+        let output_start = self.outputs.len();
+        self.apply_verified(tx)?;
+        Ok((
+            self.spent[spent_start..].to_vec(),
+            self.outputs[output_start..].to_vec(),
+        ))
     }
 
     /// Withdraw two to four whole notes in one atomic payment. Only the
@@ -879,6 +997,7 @@ impl PqShieldedRecipient {
 }
 
 /// Paired recipient and sender ciphertexts committed to the same note opening.
+#[derive(Clone)]
 pub struct PqShieldedEncryptedOutput {
     commitment: [u8; 32],
     recipient_encapsulated_key: Vec<u8>,
@@ -1376,6 +1495,60 @@ mod tests {
         }
         assert_eq!(history.tip(), [0; 32]);
         assert!(history.nullifiers().is_empty());
+    }
+
+    #[test]
+    fn applying_verified_delta_matches_independent_extraction() {
+        let profile = [0x51; 32];
+        let seed = Seed::from_bytes(&[0x42; 32]).unwrap();
+        let key = seed
+            .pq_shielded_testnet_key(Network::Test, profile, 3, Scope::External, 7)
+            .unwrap();
+        let recipient = PqShieldedRecipient::decode(
+            &key.shielded_address().unwrap(),
+            Network::Test,
+            profile,
+        )
+        .unwrap();
+        let sender = seed
+            .pq_shielded_testnet_outgoing_key(Network::Test, profile, 3)
+            .unwrap();
+        let output = sender.encrypt_output(0, &recipient, 42).unwrap();
+        let mut tx = [b"MPD4".as_slice(), &[0; 32], &output.encode()].concat();
+        tx.extend(1_u32.to_be_bytes());
+        tx.push(0);
+        tx.extend(b"MPST");
+        tx.extend(b"verified transaction suffix");
+
+        let expected = PoolHistory::verified_delta(&tx).unwrap();
+        let mut history = PoolHistory::default();
+        let actual = history.apply_verified_delta(&tx).unwrap();
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(actual.1.len(), expected.1.len());
+        assert_eq!(actual.1[0].0, expected.1[0].0);
+        assert_eq!(actual.1[0].1.encode(), expected.1[0].1.encode());
+        assert_eq!(history.output_count(), 1);
+
+        let cached = history.encode_cache().unwrap();
+        let restored = PoolHistory::decode_cache(&cached).unwrap();
+        assert_eq!(restored.tip(), history.tip());
+        assert_eq!(restored.output_count(), history.output_count());
+        assert_eq!(restored.nullifiers(), history.nullifiers());
+        assert!(PoolHistory::decode_cache(&cached[..cached.len() - 1]).is_err());
+        let mut trailing = cached;
+        trailing.push(0);
+        assert!(PoolHistory::decode_cache(&trailing).is_err());
+
+        let mut inflated_output_count = b"MONPQPH1".to_vec();
+        inflated_output_count.extend([0; 32]);
+        inflated_output_count.extend(u32::MAX.to_le_bytes());
+        assert!(PoolHistory::decode_cache(&inflated_output_count).is_err());
+
+        let mut inflated_spent_count = b"MONPQPH1".to_vec();
+        inflated_spent_count.extend([0; 32]);
+        inflated_spent_count.extend(0_u32.to_le_bytes());
+        inflated_spent_count.extend(u32::MAX.to_le_bytes());
+        assert!(PoolHistory::decode_cache(&inflated_spent_count).is_err());
     }
 
     #[test]

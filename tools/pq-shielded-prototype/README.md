@@ -105,7 +105,7 @@ on the active chain. A queued transaction might never be mined.
   and owned unspent note metadata keyed by nullifier. The scanner follows
   validated descendants from that tip. A disconnected tip, changed receiver
   range, cache miss or explicit rescan requires replay from the root. Large
-  snapshots above 4 MiB are skipped. Chain opening and transaction construction
+  snapshots above 512 MiB are skipped. Chain opening and transaction construction
   can still replay history and reverify proofs. Supply sufficient external and
   internal ranges after seed recovery.
 * Each proof process has a fresh working directory, restricted environment,

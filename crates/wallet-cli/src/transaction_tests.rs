@@ -628,7 +628,7 @@ fn full_cli_constructs_and_validates_after_production_coinbase_maturity() {
     let mut source =
         DurableChain::open(&path, cfg.clone(), root(), V6Verifier, u64::MAX / 2).unwrap();
     let mut model = Model::new();
-    for height in 1..=100 {
+    for height in 1..=241 {
         model.accept(&mut source, height, &[]);
     }
     let doc = intent(&store, &source, false, true, 7);
@@ -646,7 +646,7 @@ fn full_cli_constructs_and_validates_after_production_coinbase_maturity() {
     let mut source =
         DurableChain::open(&path, cfg.clone(), root(), V6Verifier, u64::MAX / 2).unwrap();
     let bytes = verify(&source, &result);
-    model.accept(&mut source, 241, &[bytes]);
+    model.accept(&mut source, 242, &[bytes]);
     let store = open_wallet(dir.path(), cp);
     let doc = intent(&store, &source, true, false, 8);
     write_request(dir.path(), &doc);
@@ -662,7 +662,7 @@ fn full_cli_constructs_and_validates_after_production_coinbase_maturity() {
     let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
     let mut source = DurableChain::open(&path, cfg, root(), V6Verifier, u64::MAX / 2).unwrap();
     let bytes = verify(&source, &result);
-    model.accept(&mut source, 242, &[bytes]);
+    model.accept(&mut source, 243, &[bytes]);
     drop(source);
     let mut args = cli_args(dir.path(), cp, profile);
     args[0] = "inputs".into();

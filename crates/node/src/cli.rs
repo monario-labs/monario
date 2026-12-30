@@ -62,6 +62,7 @@ pub const STATE_CHECKPOINT_LIMITS: SnapshotLimits = SnapshotLimits {
     max_row_bytes: 8 * 1024 * 1024,
     max_bytes: 256 * 1024 * 1024,
 };
+const SCAN_CHECKPOINT_INTERVAL: u64 = 256;
 
 pub const HELP: &str = "Monario node CLI (no launch defaults)\n\nCommands: identity-create, identity-info, peers-set, password-change, submission-create, submission-forget, submission-rotate, checkpoint-create, checkpoint-prune, blocks-import, blocks-export, transaction-get, archive-audit, prune, check, run, mine, pool-server, pool-payout, pool-status, pool-verify, pool-pay\nRequired: --directory DIR --profile HEX --password-stdin\nPool-server requires: --pool-config NAME.json plus the chain --manifest. The pool manifest names the listen address, share ledger, payout address and each client token file; tokens are read from private .token files and never from this manifest. Optional --enable-network also syncs peers. No listener is bound before the runtime loop starts. Pool-server also accepts --stop-file NAME.stop for a clean shutdown.\nPool-payout requires: --pool-config NAME.json --pool-period N --pool-pot ATOMS. It opens no chain or network, records one exact proportional settlement in the share ledger, and signs or broadcasts nothing; keep the receipt and pay the listed addresses manually. A period can settle only once.\nPool-status requires: --pool-config NAME.json. It is read-only: it validates every client token file, opens the existing ledger, checks the pool identity and reports credited, settled and available units plus credits held by clients no longer in the manifest. It binds no socket and prints no secret.\nPool-verify requires: --pool-config NAME.json --receipt NAME.json (inside the directory). It re-reads the recorded settlement for the receipt's period and requires exact agreement on pool, client, units, atoms, address and totals; the ledger is the authority, so an edited or stale receipt fails closed. It is read-only and signs nothing.\nPool-pay requires: --pool-config NAME.json --receipt NAME.json --manifest CHAIN.json --pool-fee-atoms N --pool-expiry-blocks 1..100 --pool-batch-prefix NAME. It re-verifies the receipt, then writes new payment requests (at most 32 recipients each, never overwriting) bound to the current validated tip for the wallet's plan-payment, construct and submit flow. It selects no wallet input, signs nothing and broadcasts nothing; each batch is a separate transaction with its own fee.\nExisting identity: --public-key HEX --revision N\nCreate/set peers: --peers NAME.json\nCheck/run/mine/checkpoint-create/blocks-import/blocks-export/transaction-get/archive-audit: --manifest NAME.json\nCheckpoint-create always fully replays and emits a commitment to preserve independently. Check/run/mine/block transfers/checkpoint-prune/prune optionally accept --checkpoint TRUSTED_HEX; missing/corrupt pins never fall back.\nBlocks-import requires: --block-file NAME.monb (existing bounded page). Blocks-export requires: --block-file NAME.monb --after HEX (new file; never overwrite). Interrupted transfers may leave validated commits or a partial file; inspect before retrying. Both commands are offline.\nTransaction-get requires: --transaction HEX; optional --checkpoint TRUSTED_HEX. Returns exact authenticated bytes only for current confirmed inclusion, with tip-bound depth. Protect stdout. No mempool, delivery or finality proof; offline only.\nArchive-audit requires: --after HEX; optional --checkpoint TRUSTED_HEX. Authenticates at most sixteen canonical successors against validated archive summaries. Resume with end; at_tip describes this page only, never whole-history coverage. No saved trust flag or network.
 Checkpoint-prune requires --keep N (1..1024) and deletes older state-checkpoint generations; preserve any commitment you may still need, because a removed checkpoint cannot restore. It never creates genesis or starts networking.
@@ -1158,6 +1159,9 @@ fn startup_receipt<V: TransactionVerifier>(
 struct StatusWriter {
     path: PathBuf,
     last_ms: Option<u64>,
+    checkpoint_directory: PathBuf,
+    checkpoint_height: Option<u64>,
+    checkpoint_tip: Option<[u8; 32]>,
 }
 
 /// Bounded, identity-directory-scoped shutdown request. The file is only
@@ -1202,6 +1206,9 @@ impl StatusWriter {
         Ok(Self {
             path: directory.join(file),
             last_ms: None,
+            checkpoint_directory: directory.to_path_buf(),
+            checkpoint_height: None,
+            checkpoint_tip: None,
         })
     }
 
@@ -1216,16 +1223,23 @@ impl StatusWriter {
 
     fn force<V: TransactionVerifier>(
         &mut self,
-        node: &Node<V>,
+        node: &mut Node<V>,
         now_ms: u64,
         mining: Option<&OperatorStatus>,
     ) {
+        self.refresh_scan_checkpoint(node);
         self.force_with(node, now_ms, mining, None);
     }
 
     /// Final snapshot that preserves a terminal pool phase such as a rejected
     /// credential, so the reader sees it after the process exits.
-    fn force_pool<V: TransactionVerifier>(&mut self, node: &Node<V>, now_ms: u64, pool: &PoolStatus) {
+    fn force_pool<V: TransactionVerifier>(
+        &mut self,
+        node: &mut Node<V>,
+        now_ms: u64,
+        pool: &PoolStatus,
+    ) {
+        self.refresh_scan_checkpoint(node);
         let synthetic = OperatorStatus {
             refreshed: pool.assigned,
             accepted: None,
@@ -1275,6 +1289,93 @@ impl StatusWriter {
             job: None,
         };
         self.maybe_with(node, now_ms, Some(&synthetic), Some(pool));
+    }
+
+    fn refresh_scan_checkpoint<V: TransactionVerifier>(&mut self, node: &mut Node<V>) {
+        let Ok(chain) = node.source().chain() else {
+            return;
+        };
+        let tip = chain.tip();
+        let height = chain.height();
+        let (previous_tip, previous_height) = match (self.checkpoint_tip, self.checkpoint_height) {
+            (Some(tip), Some(height)) => (tip, height),
+            _ => {
+                let checkpoint_path = self.checkpoint_directory.join(SCAN_CHECKPOINT_FILE);
+                let previous = fs::symlink_metadata(&checkpoint_path)
+                    .ok()
+                    .filter(|meta| {
+                        meta.is_file()
+                            && !meta.file_type().is_symlink()
+                            && meta.len() <= 1_024
+                    })
+                    .and_then(|_| fs::read(&checkpoint_path).ok())
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|value| {
+                        let tip = value
+                            .get("validated_tip")?
+                            .as_str()
+                            .and_then(|value| hash(value).ok())?;
+                        let height = value.get("height")?.as_str()?.parse::<u64>().ok()?;
+                        Some((tip, height))
+                    });
+                match previous {
+                    Some((previous_tip, previous_height)) => {
+                        self.checkpoint_tip = Some(previous_tip);
+                        self.checkpoint_height = Some(previous_height);
+                        (previous_tip, previous_height)
+                    }
+                    None => {
+                        self.checkpoint_tip = Some(tip);
+                        self.checkpoint_height = Some(height);
+                        return;
+                    }
+                }
+            }
+        };
+        let reorged = match chain.route_to_tip(previous_tip) {
+            Ok(route) => !route.disconnected.is_empty(),
+            Err(_) => true,
+        };
+        if !reorged
+            && height.saturating_sub(previous_height) < SCAN_CHECKPOINT_INTERVAL
+        {
+            return;
+        }
+        let pin = match node.create_state_checkpoint(STATE_CHECKPOINT_LIMITS) {
+            Ok(pin) => pin,
+            Err(_) => {
+                eprintln!("could not refresh the local wallet scan checkpoint");
+                return;
+            }
+        };
+        let checkpoint_path = self
+            .checkpoint_directory
+            .join(SCAN_CHECKPOINT_FILE);
+        if matches!(fs::symlink_metadata(&checkpoint_path), Ok(meta) if meta.file_type().is_symlink()) {
+            eprintln!("wallet scan checkpoint path is a symlink");
+            return;
+        }
+        let bytes = match serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "chain_checkpoint": hex(&pin.commitment()),
+            "validated_tip": hex(&tip),
+            "height": height.to_string(),
+        })) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                eprintln!("could not encode the local wallet scan checkpoint");
+                return;
+            }
+        };
+        if fs::write(&checkpoint_path, bytes).is_err() {
+            eprintln!("could not publish the local wallet scan checkpoint");
+            return;
+        }
+        if node.prune_state_checkpoints(3).is_err() {
+            eprintln!("could not prune old local wallet scan checkpoints");
+        }
+        self.checkpoint_tip = Some(tip);
+        self.checkpoint_height = Some(height);
     }
 
     fn write<V: TransactionVerifier>(
@@ -1451,6 +1552,7 @@ pub fn execute(
                             .map_err(|_| crate::Error::Io)?;
                     }
                     if let Some(writer) = status.as_mut() {
+                        writer.refresh_scan_checkpoint(node);
                         writer.maybe(node, clock.monotonic_ms, None);
                     }
                     Ok(())
@@ -1543,6 +1645,7 @@ pub fn execute(
                             }
                         };
                         if let Some(writer) = status.as_mut() {
+                            writer.refresh_scan_checkpoint(node);
                             writer.maybe_pool(node, clock.monotonic_ms, &tick);
                         }
                         Ok(())
@@ -1627,6 +1730,7 @@ pub fn execute(
                         .tick(node, clock)
                         .map_err(|_| crate::Error::Mining)?;
                     if let Some(writer) = status.as_mut() {
+                        writer.refresh_scan_checkpoint(node);
                         writer.maybe(node, clock.monotonic_ms, Some(&tick));
                     }
                     Ok(())
@@ -1949,7 +2053,7 @@ fn execute_pq_runtime(
     }
     let result = if command.action == Action::Run {
         if let Some(writer) = status.as_mut() {
-            writer.force(&node, 0, None);
+            writer.force(&mut node, 0, None);
         }
         driver
             .as_ref()
@@ -1969,6 +2073,7 @@ fn execute_pq_runtime(
                     .map_err(|_| crate::Error::Io)?;
             }
             if let Some(writer) = status.as_mut() {
+                writer.refresh_scan_checkpoint(node);
                 writer.maybe(node, clock.monotonic_ms, None);
             }
             Ok(())
@@ -2003,7 +2108,7 @@ fn execute_pq_runtime(
         })
         .map_err(|_| Error::Mining)?;
         if let Some(writer) = status.as_mut() {
-            writer.force(&node, 0, None);
+            writer.force(&mut node, 0, None);
         }
         let result = if command.network {
             driver
@@ -2027,6 +2132,7 @@ fn execute_pq_runtime(
                     .tick(node, clock)
                     .map_err(|_| crate::Error::Mining)?;
                 if let Some(writer) = status.as_mut() {
+                    writer.refresh_scan_checkpoint(node);
                     writer.maybe(node, clock.monotonic_ms, Some(&tick));
                 }
                 Ok(())
@@ -2066,7 +2172,7 @@ fn execute_pq_runtime(
     };
     let shutdown = node.shutdown().map_err(|_| Error::Runtime);
     if let Some(writer) = status.as_mut() {
-        writer.force(&node, 0, None);
+        writer.force(&mut node, 0, None);
     }
     result.and(shutdown)
 }

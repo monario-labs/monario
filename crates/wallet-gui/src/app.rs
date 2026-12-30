@@ -3440,22 +3440,30 @@ impl GuiApp {
                 }
             }
         }
-        if self.awaiting_checkpoint
-            && self
-                .node_status
-                .as_ref()
-                .is_some_and(|status| !status.stopped)
+        if self
+            .node_status
+            .as_ref()
+            .is_some_and(|status| !status.stopped)
             && let Some(directory) = checkpoint_directory
             && let Ok(Some(checkpoint)) = backend::read_scan_checkpoint(&directory)
         {
-            self.state.source.checkpoint = checkpoint.clone();
-            self.state.node_checkpoint = checkpoint.clone();
-            self.node_checkpoint = checkpoint;
+            let changed = self.state.source.checkpoint != checkpoint;
+            if changed {
+                self.state.source.checkpoint = checkpoint.clone();
+                self.state.node_checkpoint = checkpoint.clone();
+                self.node_checkpoint = checkpoint;
+                self.persist();
+            }
+            let was_awaiting_checkpoint = self.awaiting_checkpoint;
             self.awaiting_checkpoint = false;
-            self.persist();
-            self.success(
-                "Local scan checkpoint saved. Balance and spend scans now start from the validated tail.",
-            );
+            if was_awaiting_checkpoint {
+                if !changed {
+                    self.persist();
+                }
+                self.success(
+                    "Local scan checkpoint saved. Balance and spend scans now start from the validated tail.",
+                );
+            }
         }
         if self.node.is_some() || self.stop_rx.is_some() || self.busy > 0 {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -3652,12 +3660,24 @@ impl GuiApp {
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         let palette = theme::palette(ctx.theme());
-                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let mut active_group = "";
                         for (page, label) in Page::ALL {
-                            if page == Page::Mining {
-                                ui.add_space(12.0);
-                                theme::divider(ui);
-                                ui.add_space(6.0);
+                            let group = match page {
+                                Page::Overview | Page::Send | Page::Receive => "WALLET",
+                                Page::Mining | Page::Node => "NETWORK",
+                                Page::Settings | Page::Tools => "MORE",
+                            };
+                            if group != active_group {
+                                ui.add_space(if active_group.is_empty() { 2.0 } else { 10.0 });
+                                ui.label(
+                                    RichText::new(group)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(palette.muted),
+                                );
+                                ui.add_space(2.0);
+                                active_group = group;
                             }
                             // Tools is reachable while locked or in onboarding.
                             let reachable = self.unlocked || page == Page::Tools;
@@ -3689,7 +3709,7 @@ impl GuiApp {
                             {
                                 painter.rect_filled(
                                     rect,
-                                    CornerRadius::same(11),
+                                    CornerRadius::same(7),
                                     if selected {
                                         palette.selection
                                     } else {
@@ -3700,7 +3720,7 @@ impl GuiApp {
                             if response.has_focus() {
                                 painter.rect_stroke(
                                     rect,
-                                    11,
+                                    7,
                                     Stroke::new(2.0, palette.focus),
                                     egui::StrokeKind::Inside,
                                 );

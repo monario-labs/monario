@@ -1,4 +1,16 @@
-# Test-only, fixed code. Paths/mode are data from the owning Rust test process.
+# Test-only, fixed code. Paths/mode are arguments from the owning Rust test process.
+param(
+    [Parameter(Mandatory=$true)][string]$WorkerPath,
+    [Parameter(Mandatory=$true)][string]$WorkDirectory,
+    [Parameter(Mandatory=$true)][string]$SignalMode,
+    [Parameter(Mandatory=$true)][string]$ProfileHex,
+    [Parameter(Mandatory=$true)][string]$KeyHex
+)
+$env:MONAR_SIGNAL_WORKER = $WorkerPath
+$env:MONAR_SIGNAL_DIRECTORY = $WorkDirectory
+$env:MONAR_SIGNAL_MODE = $SignalMode
+$env:MONAR_SIGNAL_PROFILE = $ProfileHex
+$env:MONAR_SIGNAL_KEY = $KeyHex
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -39,12 +51,12 @@ public static class MonarioConsoleSignal {
 '@
 $worker = $null
 try {
-    if ($env:MONAR_SIGNAL_MODE -notin @('graceful','burst','delayed-burst','error','crash','kill','conflict','probe','wrong-pid','exit-code')) { throw 'Invalid test mode' }
-    $worker = Start-Process -FilePath $env:MONAR_SIGNAL_WORKER -ArgumentList @('--exact','cli::tests::signals::signal_worker','--nocapture') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $env:MONAR_SIGNAL_DIRECTORY 'worker.out') -RedirectStandardError (Join-Path $env:MONAR_SIGNAL_DIRECTORY 'worker.err')
+    if ($SignalMode -notin @('graceful','burst','delayed-burst','error','crash','kill','conflict','probe','wrong-pid','exit-code')) { throw 'Invalid test mode' }
+    $worker = Start-Process -FilePath $WorkerPath -ArgumentList @('--exact','cli::tests::signals::signal_worker','--nocapture') -WindowStyle Hidden -PassThru -RedirectStandardOutput ([IO.Path]::Combine($WorkDirectory, 'worker.out')) -RedirectStandardError ([IO.Path]::Combine($WorkDirectory, 'worker.err'))
     # Retain the process handle before signalling. Windows PowerShell otherwise
     # can lose ExitCode when the child dies before WaitForExit opens its handle.
     $null = $worker.Handle
-    $readyPath = Join-Path $env:MONAR_SIGNAL_DIRECTORY 'ready.json'
+    $readyPath = [IO.Path]::Combine($WorkDirectory, 'ready.json')
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath $readyPath)) {
         $worker.Refresh()
@@ -58,18 +70,18 @@ try {
     }
     $ready = Get-Content -Raw -LiteralPath $readyPath | ConvertFrom-Json
     if ($ready.pid -ne $worker.Id) { throw 'Worker PID mismatch' }
-    if ($env:MONAR_SIGNAL_MODE -eq 'kill') { $worker.Kill() }
+    if ($SignalMode -eq 'kill') { $worker.Kill() }
     else {
         [MonarioConsoleSignal]::AttachPrivate($worker.Id)
-        $count = if ($env:MONAR_SIGNAL_MODE -eq 'probe') { 128 } elseif ($env:MONAR_SIGNAL_MODE -in @('burst','delayed-burst')) { 4 } else { 1 }
+        $count = if ($SignalMode -eq 'probe') { 128 } elseif ($SignalMode -in @('burst','delayed-burst')) { 4 } else { 1 }
         for ($i = 0; $i -lt $count; $i++) {
             if ($worker.HasExited) { throw 'Owned worker exited before signal burst completed' }
             [MonarioConsoleSignal]::SendBreak()
-            if ($env:MONAR_SIGNAL_MODE -eq 'delayed-burst' -and $i -eq 0) { Start-Sleep -Seconds 5 }
-            elseif ($env:MONAR_SIGNAL_MODE -eq 'burst') { Start-Sleep -Milliseconds 20 }
+            if ($SignalMode -eq 'delayed-burst' -and $i -eq 0) { Start-Sleep -Seconds 5 }
+            elseif ($SignalMode -eq 'burst') { Start-Sleep -Milliseconds 20 }
         }
-        if ($env:MONAR_SIGNAL_MODE -eq 'exit-code') { Start-Sleep -Milliseconds 500 }
-        if ($env:MONAR_SIGNAL_MODE -in @('probe','burst','delayed-burst')) { [IO.File]::WriteAllText((Join-Path $env:MONAR_SIGNAL_DIRECTORY 'sent'), 'sent') }
+        if ($SignalMode -eq 'exit-code') { Start-Sleep -Milliseconds 500 }
+        if ($SignalMode -in @('probe','burst','delayed-burst')) { [IO.File]::WriteAllText([IO.Path]::Combine($WorkDirectory, 'sent'), 'sent') }
     }
     if (-not $worker.WaitForExit(20000)) { throw 'Owned worker shutdown timeout' }
     $code = $worker.ExitCode

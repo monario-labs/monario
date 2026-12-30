@@ -79,9 +79,11 @@ it contains no key material.
 The wallet GUI passes this flag only when it has no saved checkpoint. It reads
 the record after the exact managed node reports a live status, saves the
 commitment as both the node and wallet chain checkpoint, and uses it on later
-node starts and wallet balance/inputs scans. Supplying the flag does not skip the
-initial full replay; subsequent opens restore the authenticated snapshot and
-validate only later records. The wallet scan cache remains authenticated and
+node starts and wallet balance/inputs scans. While running, the node refreshes
+the public record after each 256 accepted blocks and after a detected reorg. The
+GUI adopts each newer record while the managed node is live, so subsequent
+starts validate only the newer tail. Supplying the flag does not skip the
+initial full replay. The wallet scan cache remains authenticated and
 context-bound, so adopting a checkpoint rebuilds the wallet projection once and
 then resumes incrementally.
 

@@ -264,7 +264,7 @@ fn cli_incremental_private_scans_reuse_cache_and_rebuild_on_reorg_or_explicit_re
     )
     .unwrap();
     opts.rescan = false;
-    assert!(prepare(&store, 0, &opts, &source).is_err());
+    assert!(prepare(&store, 0, &opts, &source).is_ok());
     opts.rescan = true;
     assert!(prepare(&store, 0, &opts, &source).is_ok());
     opts.rescan = false;
@@ -700,9 +700,9 @@ fn manifest_database_and_link_attacks_fail_without_balance_output() {
         assert!(output.is_empty());
     }
     fs::write(dir.path().join("manifest.json"), document).unwrap();
-    // A held chain owner excludes a concurrent scan, avoiding inconsistent views.
+    // Read-only scans can coexist with the chain writer using a consistent SQLite snapshot.
     let source = DurableChain::open(&path, production(), root(), V6Verifier, u64::MAX / 2).unwrap();
-    assert!(cli(dir.path(), cp, profile).is_err());
+    amounts(&cli(dir.path(), cp, profile).unwrap(), "0", "0", "0");
     drop(source);
     #[cfg(unix)]
     {
@@ -827,7 +827,9 @@ fn cli_requires_existing_authenticated_chain_and_bounded_complete_scan() {
     }
     let latest = store.checkpoint().unwrap();
     drop(store);
-    assert_eq!(cli(dir.path(), latest, profile).err(), Some(Error::Scan));
+    let rescanned = cli(dir.path(), latest, profile).unwrap();
+    amounts(&rescanned, "0", "100", "0");
+    assert_eq!(rescanned["height"], "2");
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
         "UPDATE blocks SET data=zeroblob(length(data)) WHERE seq=1",

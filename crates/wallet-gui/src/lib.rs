@@ -11,6 +11,7 @@ mod compact;
 mod onboarding_files;
 pub mod pages;
 pub mod state;
+pub mod tauri_app;
 pub mod theme;
 mod updater;
 mod wallet_tools;

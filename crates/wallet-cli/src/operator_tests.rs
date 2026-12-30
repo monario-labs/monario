@@ -44,7 +44,7 @@ fn make_service(
 ) -> Result<serde_json::Value, Error> {
     let mut opts = options(source);
     opts.blocks = 10000;
-    opts.internal = 4;
+    opts.internal = 32;
     tx::construct(
         store,
         0,
@@ -58,11 +58,28 @@ fn make_service(
 fn points(store: &WalletStore, source: &DurableChain<V6Verifier>) -> Vec<serde_json::Value> {
     let mut opts = options(source);
     opts.blocks = 10000;
-    opts.internal = 4;
+    opts.internal = 32;
     let scanner = prepare(store, 0, &opts, source).unwrap();
+    let chain = source.chain().unwrap();
     tx::inputs(store,source,&scanner,0).unwrap()["transparent"].as_array().unwrap().iter()
         .filter(|v|v["mature_next_block"]==true && v["reserved"]==false && v["amount_atoms"]!="0")
-        .map(|v|serde_json::json!({"transaction":v["transaction"],"index":v["index"],"amount_atoms":v["amount_atoms"]})).collect()
+        .map(|v| {
+            let transaction: [u8; 32] = decode(v["transaction"].as_str().unwrap())
+                .try_into()
+                .unwrap();
+            let point = OutPoint {
+                transaction,
+                index: v["index"].as_u64().unwrap() as u32,
+            };
+            let coinbase = chain.ledger().coin(&point).unwrap().coinbase;
+            serde_json::json!({
+                "transaction": v["transaction"],
+                "index": v["index"],
+                "amount_atoms": v["amount_atoms"],
+                "coinbase": coinbase,
+            })
+        })
+        .collect()
 }
 fn subsidy_points(all: &[serde_json::Value], store: &WalletStore) -> Vec<serde_json::Value> {
     let rewards: std::collections::HashSet<u64> = (1..=200)
@@ -215,7 +232,7 @@ fn operator_crash_worker() {
     let pin = balance::hash(control["pin"].as_str().unwrap()).unwrap();
     let mut args = construct_args(&dir, cp, manifest_file(&dir, &cfg()));
     let pos = args.iter().position(|s| s == "--internal").unwrap();
-    args[pos + 1] = "1024".into();
+    args[pos + 1] = "32".into();
     let pos = args.iter().position(|s| s == "--name").unwrap();
     args[pos + 1] = control["name"].as_str().unwrap().into();
     args.extend(["--checkpoint".into(), hex(&pin).into()]);
@@ -311,29 +328,55 @@ fn archival_fixture() -> Archival {
     )
     .unwrap();
     let operator_key = crate::service::issue_key(&mut operator, 0).unwrap();
-    for _ in 0..133 {
+    for _ in 0..400 {
         let tip = source.chain().unwrap().tip();
         accept(&mut source, tip, vec![], b"operator fixture");
     }
-    let funding = points(&owner, &source).into_iter().take(32).collect();
+    let funding = points(&owner, &source)
+        .into_iter()
+        .filter(|p| p["coinbase"] == true)
+        .take(100)
+        .collect();
     let merge = doc(
         &source,
         funding,
-        vec![pay(receiver(7), 23_999_999_999)],
+        vec![pay(receiver(7), 75_000_000_000)],
         serde_json::Value::Null,
     );
     let merged = make_service(&mut owner, &source, &merge).unwrap();
     let raw = verify(&source, &merged);
     let tip = source.chain().unwrap().tip();
     accept(&mut source, tip, vec![raw], b"operator fixture");
-    let all = points(&owner, &source);
-    let mut funding = vec![
-        all.iter()
-            .find(|p| p["transaction"] == merged["transaction_id"] && p["index"] == 0)
-            .unwrap()
-            .clone(),
+    let mut funding = points(&owner, &source);
+    let merged_outputs: Vec<_> = funding
+        .iter()
+        .filter(|p| p["transaction"] == merged["transaction_id"])
+        .cloned()
+        .collect();
+    funding.retain(|p| p["coinbase"] == true);
+    funding.extend(merged_outputs);
+    let consolidated = doc(
+        &source,
+        funding,
+        vec![pay(receiver(7), service::COLLATERAL_ATOMS + 1_000)],
+        serde_json::Value::Null,
+    );
+    let consolidated = make_service(&mut owner, &source, &consolidated).unwrap();
+    let raw = verify(&source, &consolidated);
+    let tip = source.chain().unwrap().tip();
+    accept(&mut source, tip, vec![raw], b"operator fixture");
+    let funding = vec![
+        points(&owner, &source)
+            .into_iter()
+            .filter(|p| p["transaction"] == consolidated["transaction_id"])
+            .max_by_key(|p| {
+                p["amount_atoms"]
+                    .as_str()
+                    .and_then(|a| a.parse::<u64>().ok())
+                    .unwrap_or_default()
+            })
+            .expect("consolidated collateral funding is watched"),
     ];
-    funding.extend(subsidy_points(&all, &owner).into_iter().rev().take(2));
     let collateral_request = doc(
         &source,
         funding,
@@ -621,7 +664,7 @@ fn real_registration_archival_proof_reorg_and_crash_recovery() {
             .credited_seconds,
         86400
     );
-    assert_eq!(owner.reservations().unwrap().len(), 4);
+    assert_eq!(owner.reservations().unwrap().len(), 5);
     for name in ["wallet.monw", "operator.monw"] {
         let bytes = fs::read(dir.path().join(name)).unwrap();
         for secret in [PASSWORD, [7; 32].as_slice(), [8; 32].as_slice()] {
@@ -763,7 +806,7 @@ fn real_registration_archival_proof_reorg_and_crash_recovery() {
             .service_entry(&registration),
         Some(&before)
     );
-    assert_eq!(owner.reservations().unwrap().len(), 5);
+    assert_eq!(owner.reservations().unwrap().len(), 6);
 }
 
 #[test]

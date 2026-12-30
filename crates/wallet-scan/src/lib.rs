@@ -344,6 +344,15 @@ impl Scanner {
             return Err(Error::Configuration);
         }
         let chain = source.chain()?;
+        if self.state.tip == chain.tip() {
+            return Ok(Progress {
+                tip: self.state.tip,
+                height: self.state.height,
+                complete: true,
+                restarted: false,
+                rolled_back: 0,
+            });
+        }
         // A bounded-history source cannot resync a wallet whose cursor fell below
         // its retained window: the effects before that point are unavailable. Fail
         // closed instead of reporting a stale projection as current.

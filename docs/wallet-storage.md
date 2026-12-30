@@ -91,7 +91,7 @@ Queries use static SQL with bound blob values.
 The scan-cache row is an atomic singleton. Its envelope contains a 32-byte
 authenticated context (the selected chain checkpoint, or all zero without one), a
 24-byte OS-random nonce, ciphertext and 16-byte Poly1305 tag. Plaintext is at most
-4 MiB; SQL checks envelope length before copying. Its 32-byte key is the first half
+512 MiB; SQL checks envelope length before copying. Its 32-byte key is the first half
 of the existing HMAC-SHA512 PRF under domain `Monario/wallet-scan-cache/key/v1\0`,
 with the seed and wallet identity as inputs. It is independent of the password
 encryption key and survives password rotation. Authenticated versioned plaintext
@@ -102,7 +102,7 @@ oldest-first order. Records now contain compact reverse deltas: parent/child blo
 IDs and SHA-256 projection hashes (four 32-byte fields), parent/child canonical
 lengths and edit count (three u32 fields), then edits consisting of child offset,
 removed length and length-prefixed restored bytes (u32 fields, little endian).
-At most 128 records and 2 MiB of rollback records fit within the same 4 MiB plaintext
+At most 128 records and 2 MiB of rollback records fit within the same 512 MiB plaintext
 ceiling. Validated parent links, full projection hashes, canonical reconstruction
 and output bounds are checked before use; see [delta validation](wallet-scanning.md).
 Legacy `MONWUD01` snapshot trailers are validated and migrated without changing
