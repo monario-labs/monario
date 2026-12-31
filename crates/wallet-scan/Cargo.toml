@@ -32,7 +32,7 @@ pq-testnet = ["monario-wallet/pq-testnet", "dep:monario-pq-consensus"]
 
 [dev-dependencies]
 tempfile = "=3.27.0"
-rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled"] }
 
 [lints.rust]
 unsafe_code = "forbid"

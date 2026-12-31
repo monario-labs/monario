@@ -18,9 +18,9 @@ monario-chain = { path = "../chain" }
 monario-v6 = { path = "../v6" }
 monario-monetary = { path = "../.." }
 monario-node = { path = "../node" }
-rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.158"
 zeroize = "=1.9.1"
 subtle = "=2.6.1"
 secp256k1 = "=0.33.1"
