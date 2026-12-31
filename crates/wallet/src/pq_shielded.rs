@@ -15,6 +15,9 @@ use super::{Error, Network, Scope, Seed, prf};
 const KEY_DOMAIN: &[u8] = b"Monario/PQ-shielded-wallet-key/v1\0";
 const SPEND_KEY_DOMAIN: &[u8] = b"Monario/PQ-shielded-spend-key/v1\0";
 const OUTGOING_KEY_DOMAIN: &[u8] = b"Monario/PQ-shielded-outgoing-key/v1\0";
+
+/// A verified shielded-pool delta containing nullifiers and indexed outputs.
+pub type PqShieldedDelta = (Vec<Hash>, Vec<(u32, PqShieldedEncryptedOutput)>);
 const NOTE_INFO: &[u8] = b"Monario/testnet/pq-note-encryption/v1";
 const OUTGOING_NOTE_INFO: &[u8] = b"Monario/testnet/pq-outgoing-note-encryption/v1";
 const SPEND_KEY_COMMITMENT_DOMAIN: [u8; 4] = *b"MNK1";
@@ -252,9 +255,7 @@ impl PoolHistory {
 
     /// Extract only this transaction's nullifiers and ciphertexts after consensus verification.
     /// The caller tracks the global note positions across blocks.
-    pub fn verified_delta(
-        tx: &[u8],
-    ) -> Result<(Vec<Hash>, Vec<(u32, PqShieldedEncryptedOutput)>), Error> {
+    pub fn verified_delta(tx: &[u8]) -> Result<PqShieldedDelta, Error> {
         let mut delta = Self::default();
         if matches!(tx.get(..4), Some(b"MPD4" | b"MPS4" | b"MPE5" | b"MPB5")) {
             delta.tip = tx
@@ -334,10 +335,7 @@ impl PoolHistory {
     /// Apply one consensus-verified transaction and return only the new pool
     /// records it added. This avoids parsing the same transaction twice during
     /// an incremental wallet scan.
-    pub fn apply_verified_delta(
-        &mut self,
-        tx: &[u8],
-    ) -> Result<(Vec<Hash>, Vec<(u32, PqShieldedEncryptedOutput)>), Error> {
+    pub fn apply_verified_delta(&mut self, tx: &[u8]) -> Result<PqShieldedDelta, Error> {
         let spent_start = self.spent.len();
         let output_start = self.outputs.len();
         self.apply_verified(tx)?;
