@@ -281,6 +281,7 @@ jobs:
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-public-profile
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-output-ciphertext
           cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --mutate-output-commitment
+          cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- --prove-mismatched-recipient-ciphertext
           for case in --zero-output --wide-secret --wrong-position --wrong-secret --invalid-membership --invalid-balance; do
             if cargo +"$RUSTUP_TOOLCHAIN" run --locked --manifest-path "$manifest" --bin spend-membership -- "$case"; then
               echo "invalid witness unexpectedly accepted: $case" >&2
