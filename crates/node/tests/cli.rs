@@ -462,6 +462,12 @@ fn separate_pq_node_processes_connect_and_mining_stays_active() {
 #[cfg(feature = "pq-testnet")]
 #[test]
 fn executable_pq_consensus_processes_sync_a_mined_block_over_pq_transport() {
+    if monario_randomx::mining_worker_limit() == 0 {
+        eprintln!(
+            "skipping PQ mining integration because the live local memory budget cannot safely fit one RandomX worker"
+        );
+        return;
+    }
     sync_pq_executables(pq_runtime_manifest());
 }
 
