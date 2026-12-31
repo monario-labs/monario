@@ -112,7 +112,7 @@ mod tests {
             repeated.signing_key().verifying_key().encode()
         );
         for (network, other_profile, account, index) in [
-            (Network::Main, profile, 3, 7),
+            (Network::Regtest, profile, 3, 7),
             (Network::Test, [0x52; 32], 3, 7),
             (Network::Test, profile, 4, 7),
             (Network::Test, profile, 3, 8),
