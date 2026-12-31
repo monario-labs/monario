@@ -199,6 +199,17 @@ cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.tom
 cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --mutate-output-commitment
 ```
 
+The following deliberate counterexample demonstrates the remaining output
+encryption gap. It alters a recipient ciphertext **before** calculating the
+public bundle digest and generating the proof. Verification succeeds because
+the circuit binds the digest but does not prove the ML-KEM/HPKE encryption
+relation. The receiver then rejects the output. This mode is a security test,
+not a valid spend or a workaround.
+
+```powershell
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --prove-mismatched-recipient-ciphertext
+```
+
 The fixture starts with one synthetic note, reconstructs the public statement
 from the chain context and encoded outputs, and verifies two chained spends.
 The second spends the note decrypted by the other recipient at leaf 2. Each

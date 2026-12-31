@@ -992,7 +992,7 @@ fn spend(
             rho: path.output_rhos[1],
         },
     ];
-    let encrypted_outputs = if exporting {
+    let mut encrypted_outputs = if exporting {
         supplied
     } else {
         let generated_outputs = [
@@ -1018,6 +1018,15 @@ fn spend(
             note_encryption::EncryptedOutput::decode(&generated_outputs[1].encode())?,
         ]
     };
+    let prove_mismatched_recipient_ciphertext = args
+        .iter()
+        .any(|arg| arg == "--prove-mismatched-recipient-ciphertext");
+    if prove_mismatched_recipient_ciphertext {
+        if exporting {
+            return Err("mismatched-recipient-ciphertext mode cannot export a spend".into());
+        }
+        encrypted_outputs[0].recipient_ciphertext.ciphertext[0] ^= 1;
+    }
     let bind = |digest: [u8; 32]| {
         if exporting {
             bridge_digest(&context.pool_id, &payout, &digest)
@@ -1161,6 +1170,26 @@ fn spend(
     verification?;
     verifier_transcript.finalize()?;
     let verify_time = verify_started.elapsed();
+
+    if prove_mismatched_recipient_ciphertext {
+        let output = &encrypted_outputs[0];
+        if note_encryption::decrypt_note(
+            &receivers[0],
+            &profile_id,
+            0,
+            &path.output_spend_key_commitments[0],
+            &output.commitment,
+            &output.recipient_ciphertext,
+        )
+        .is_ok()
+        {
+            return Err("receiver unexpectedly decrypted the mutated ciphertext".into());
+        }
+        println!(
+            "Counterexample confirmed: the proof verified, but the receiver rejected its encrypted output"
+        );
+        return Ok(None);
+    }
 
     if exporting {
         let mut stdout = std::io::stdout().lock();
