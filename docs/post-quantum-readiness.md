@@ -1028,6 +1028,18 @@ consensus-blocking correctness issue for private output creation and must be
 fixed with a relation that constrains recipient-key encryption and output
 opening together, then tested with adversarial ciphertext substitutions.
 
+A separate RISC Zero feasibility probe on 1 January 2027 used an isolated
+guest to recompute the current 40-byte note commitment and recipient HPKE
+encryption, including ML-KEM-768, SHAKE128, and ChaCha20-Poly1305. The ML-KEM
+dependency was pinned to the wallet's `0.3.5` version. Under WSL2 Ubuntu, the
+default local prover had not returned a receipt after approximately 4 minutes
+50 seconds, while its `r0vm` worker used roughly 9 GiB resident memory. The
+experiment was stopped, so this is not a completed-proof benchmark or security
+result. It is evidence that this generic VM route is not a usable immediate
+wallet candidate on this host. The isolated experiment did not change Monario
+code or consensus. A completed, optimized full-relation proof and adversarial
+verification remain required before considering any backend.
+
 Additional process-boundary checks passed on 22 October 2026. The Windows
 AppContainer test proved that the proof worker cannot read a host manifest or
 connect to a local TCP service. The Linux restricted-child test passed its
