@@ -123,7 +123,7 @@ mod tests {
         for (wire, chunk) in plaintext.iter().zip(plaintext_bytes.chunks_exact(8)) {
             witness[*wire] = Word(u64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        for (wire, expected) in public.iter().zip(expected) {
+        for (wire, expected) in public.iter().zip(expected.iter().copied()) {
             witness[*wire] = Word(u64::from(expected));
         }
         for (wire, chunk) in ciphertext_public
@@ -133,9 +133,35 @@ mod tests {
             witness[*wire] = Word(u64::from_le_bytes(chunk.try_into().unwrap()));
         }
         circuit.populate_wire_witness(&mut witness).unwrap();
-        circuit
-            .constraint_system()
-            .verify(&witness.into_value_vec())
-            .unwrap();
+        let values = witness.into_value_vec();
+        circuit.constraint_system().verify(&values).unwrap();
+        let mut tampered = circuit.new_witness_filler();
+        for (wire, bytes) in key.iter().zip(key_bytes.chunks_exact(4)) {
+            tampered[*wire] = Word(u64::from(u32::from_le_bytes(bytes.try_into().unwrap())));
+        }
+        tampered[counter] = Word(1);
+        for (wire, bytes) in nonce.iter().zip(nonce_bytes.chunks_exact(4)) {
+            tampered[*wire] = Word(u64::from(u32::from_le_bytes(bytes.try_into().unwrap())));
+        }
+        for (wire, chunk) in plaintext.iter().zip(plaintext_bytes.chunks_exact(8)) {
+            tampered[*wire] = Word(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        for (wire, expected) in public.iter().zip(expected.iter().copied()) {
+            tampered[*wire] = Word(u64::from(expected));
+        }
+        for (wire, chunk) in ciphertext_public
+            .iter()
+            .zip(expected_ciphertext.chunks_exact(8))
+        {
+            tampered[*wire] = Word(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        circuit.populate_wire_witness(&mut tampered).unwrap();
+        tampered[ciphertext_public[0]] = Word(tampered[ciphertext_public[0]].as_u64() ^ 1);
+        assert!(
+            circuit
+                .constraint_system()
+                .verify(&tampered.into_value_vec())
+                .is_err()
+        );
     }
 }
