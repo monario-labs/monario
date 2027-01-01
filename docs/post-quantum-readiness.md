@@ -963,6 +963,16 @@ consensus-blocking correctness issue for private output creation and must be
 fixed with a relation that constrains recipient-key encryption and output
 opening together, then tested with adversarial ciphertext substitutions.
 
+Additional process-boundary checks passed on 22 October 2026. The Windows
+AppContainer test proved that the proof worker cannot read a host manifest or
+connect to a local TCP service. The Linux restricted-child test passed its
+file-read and TCP/UDP denial assertions. Separately, two executable Monario
+nodes passed the Windows CLI integration test for a mined block, convergence
+to the same tip, and one connected peer using the PQ-only pinned transport
+(26.12 seconds). This covers the opt-in transparent testnet profile; it does
+not activate PQ rules in the default chain or prove the shielded ciphertext
+relation above.
+
 Keep the Ironwood v3 note recoverability property as a migration input. The
 current experimental pool is not an approved migration design. Define a
 reviewed migration for existing notes and evaluate whether the current hash
