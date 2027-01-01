@@ -973,6 +973,16 @@ to the same tip, and one connected peer using the PQ-only pinned transport
 not activate PQ rules in the default chain or prove the shielded ciphertext
 relation above.
 
+The complete Windows `monario-node` suite with `pq-shielded-testnet` enabled
+passed 325 library tests, 5 CLI tests, and 4 launch tests. Three library tests
+were ignored, including the long shielded library integration test already run
+separately. The previously ignored executable shielded-v5 CLI test also passed
+after building the prover, compiling the node with its SHA-256 pin, and placing
+the prover beside the node. Two actual node processes started the isolated
+profile, connected over pinned PQ transport, mined, and converged in 35.14
+seconds. This test covers node startup and chain sync; it does not exercise a
+shielded payment through the executable CLI or close the ciphertext-proof gap.
+
 Keep the Ironwood v3 note recoverability property as a migration input. The
 current experimental pool is not an approved migration design. Define a
 reviewed migration for existing notes and evaluate whether the current hash
