@@ -263,6 +263,45 @@ change consensus until a verifier can reject independently mutated KEM bytes,
 AEAD ciphertext, AEAD tag, output commitment and note values, while valid
 wallet-generated ciphertexts remain recoverable on each supported platform.
 
+### Research update: Hekate ML-KEM chiplet (reviewed at `5ec19a2`)
+
+Oumuamua Labs' Hekate repository and `hekate-pqc` documentation now describe
+zero-knowledge ML-KEM pipelines. The ML-KEM sender example proves FIPS 203
+encapsulation and AES-256-CTR encryption and publishes the encapsulation key
+hash, KEM ciphertext, plaintext, nonce, and symmetric ciphertext. The ML-KEM
+768 figures shown by the project's documentation are 170 ms proving, 14.9 ms
+verification, about 1.1 MiB proof size, and 147 MiB peak memory. These are
+upstream reported figures, not measurements reproduced on Monario's toolchain.
+This is a materially more relevant circuit component than the current
+hand-built Binius prototype.
+
+It is not a production dependency for Monario yet. The repository labels itself
+under aggressive development, explicitly says not to deploy to mainnet, and
+states it has not been independently audited. The ML-KEM chiplet is AGPL-3.0-only
+with commercial licensing available, which needs a project licensing review
+before adoption. Its security page gives a default proof security level of 128
+bits, below the security target of ML-KEM-768 itself. The example's plaintext
+is public, so it does not directly prove a shielded note relation. Its trace
+generation also takes encapsulation randomness as a witness and says that
+uniform sampling is the caller's responsibility. In the inspected revision,
+the prover implementation is a signed binary behind an open FFI shim, and the
+project says no public x86-64 prover build exists. That prevents reproducing
+the reported ML-KEM performance on Monario's Windows and x86-64 Linux test
+hosts and prevents a complete independent review of prover code. These
+conditions must be resolved in an integrated statement and independent review.
+
+The source was fetched and inspected at commit
+`5ec19a20662bbe2b7add0b53e8b2b8f9b06558eb`. The next evaluation is a throwaway,
+out-of-tree prototype pinned to that exact Hekate revision. It must first
+reproduce the documented ML-KEM-768 sender
+statement and figures. Then it must keep the note opening private and publish
+only the receiver key commitment, KEM ciphertext, note commitment, and AEAD
+ciphertext. Adversarial cases must mutate the receiver key, KEM ciphertext,
+AEAD nonce, AEAD ciphertext, authentication tag, and note commitment after
+proof generation and be rejected by the verifier. No Hekate code or dependency
+is added to consensus until reproducible cross-platform tests, licensing
+approval, soundness review, and independent audit are complete.
+
 As a local baseline, I ran the current `spend-membership` binary three times
 with Rust 1.99.1 on Windows. Each invocation generated and verified two chained
 proofs. Across six proof instances, median prove time was 1.08 seconds and
@@ -1142,6 +1181,8 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [Akita announcement](https://layerzero.network/blog/introducing-akita)
 - [Binius64 source, example circuits, and ZK APIs](https://github.com/binius-zk/binius64)
 - [RFC 9180: Hybrid Public Key Encryption](https://www.rfc-editor.org/rfc/rfc9180.html)
+- [Hekate source and explicit non-production warning](https://github.com/oumuamua-labs/hekate)
+- [Hekate ML-KEM proof statement, performance, security, and license](https://oumuamua.dev/primitives/encryption/mlkem)
 - [HPKE ML-KEM extension draft](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/)
 - [HPKE ML-KEM extension draft -05](https://datatracker.ietf.org/doc/html/draft-ietf-hpke-pq-05)
 - [Rust `hpke` crate 0.15.1 implementation and security notes](https://docs.rs/crate/hpke/0.15.1/source/README.md)
