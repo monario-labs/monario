@@ -209,6 +209,29 @@ Sources: [Takahashi and Zaverucha, IACR Communications in Cryptology 1(1),
 2024](https://cic.iacr.org/p/1/1/3), [full paper, ePrint 2021/1704](https://eprint.iacr.org/2021/1704.pdf),
 and [authors' implementation at the pinned commit](https://github.com/akiratk0355/verenc-mpcith/tree/206a938abdfdf00e9a8f5168e5a37150a961a221).
 
+### Follow-up (1 January 2027): evaluate an existing ML-KEM circuit
+
+The LF Decentralized Trust Zeto repository contains a Circom example that
+implements SHA3-512-based ML-KEM encapsulation and K-PKE encryption
+([`mlkem.circom`](https://github.com/LFDT-Paladin/zeto/blob/main/zkp/circuits/lib/kyber/mlkem.circom),
+[`kyber.circom`](https://github.com/LFDT-Paladin/zeto/blob/main/zkp/circuits/lib/kyber/kyber.circom)).
+This is relevant evidence that the encryption relation can be expressed in a
+general-purpose arithmetic circuit. It is not a reusable Monario component:
+the circuit specializes Kyber parameters and key material, while Monario needs
+to prove encryption to an arbitrary recipient public key and separately bind
+the resulting KEM secret to the note-AEAD ciphertext and note commitment. It
+also uses a different circuit/proof toolchain from the current Binius64
+prototype. Porting it would require a fresh implementation, exact FIPS 203
+cross-checks, key-binding analysis, and a new performance/security review.
+
+The immediate evaluation gate is therefore a minimal arbitrary-key ML-KEM-768
+encapsulation circuit with public recipient key and ciphertext, plus negative
+tests for changing either public value after witness generation. The next
+composition must bind the derived shared secret to the exact note-AEAD key and
+nonce schedule, then bind the AEAD ciphertext and tag to the note opening and
+commitment. Until those tests pass in the selected proof system, the existing
+recipient-ciphertext counterexample remains a consensus-blocking vulnerability.
+
 ### Follow-up (1 January 2027): define the complete encryption relation
 
 FIPS 203 standardizes ML-KEM as a KEM. Its encapsulation takes a 32-byte random
