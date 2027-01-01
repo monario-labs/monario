@@ -249,6 +249,27 @@ membership and note commitments, but it does not prove ML-KEM or note-AEAD
 correctness. These results are not estimates of the completed transaction cost
 and do not support a production performance claim.
 
+### Follow-up (1 January 2027): FIPS 203 sponge-circuit microcost
+
+The prototype now exposes fixed-length SHA3-256, SHA3-512, SHAKE128 and
+SHAKE256 circuits from a library module. The SHA3 circuits pass NIST empty
+message known-answer checks and reference comparisons across padding boundaries.
+The `sponge-cost` command measures two secret-dependent ML-KEM-768 hash steps
+from FIPS 203: `G(m || H(ek))` as SHA3-512 over 64 bytes, and one
+`PRF_2(seed, nonce)` as SHAKE256 over 33 bytes with a 128-byte output. Under
+the pinned Binius64 revision on Windows with Rust 1.99.1, the first circuit
+uses 2,752 gates and 583 AND constraints; the PRF circuit uses 2,759 gates and
+592 AND constraints. Each circuit separately binds its digest to public output
+wires for this measurement.
+
+These are sponge-only circuit counts, not transaction proof measurements.
+They exclude K-PKE polynomial sampling/arithmetic and encoding, ML-KEM key and
+ciphertext relations, HPKE key scheduling, ChaCha20-Poly1305 note encryption,
+note commitment, spend/nullifier and amount-conservation composition. In
+particular, they do not close the known ciphertext-substitution gap and do not
+justify activating this relation in consensus. Reproduce with
+`cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin sponge-cost`.
+
 Sources include [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final),
 [One-Shot Verifiable Encryption from Lattices](https://eprint.iacr.org/2017/122.pdf),
 and [LaZer](https://github.com/lazer-crypto/lazer).
