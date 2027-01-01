@@ -209,6 +209,41 @@ Sources: [Takahashi and Zaverucha, IACR Communications in Cryptology 1(1),
 2024](https://cic.iacr.org/p/1/1/3), [full paper, ePrint 2021/1704](https://eprint.iacr.org/2021/1704.pdf),
 and [authors' implementation at the pinned commit](https://github.com/akiratk0355/verenc-mpcith/tree/206a938abdfdf00e9a8f5168e5a37150a961a221).
 
+### Follow-up (1 January 2027): define the complete encryption relation
+
+FIPS 203 standardizes ML-KEM as a KEM. Its encapsulation takes a 32-byte random
+input, derives the shared secret and encryption randomness, then invokes its
+internal K-PKE encryption to produce the encapsulation ciphertext. The note
+payload is encrypted separately with symmetric authenticated encryption. A
+consensus proof therefore has to tie the ML-KEM encapsulation ciphertext, its
+derived key, the note AEAD ciphertext and tag, and the committed note opening
+together. Proving only a ciphertext digest or a KEM ciphertext's presence does
+not do this. The FIPS 203 publication page also records an identified issue
+pending a future revision, so the exact errata must be resolved before freezing
+a consensus encoding.
+
+The 2017 one-shot lattice verifiable-encryption paper is another candidate to
+review, but its scheme is Ring-LWE-specific, proves short linear relations, and
+relaxes what decryption is guaranteed to recover. Its reported 9 KB proof and
+ciphertext are for a proof-of-plaintext-knowledge example, not for ML-KEM or a
+shielded note relation. It must not be presented as a direct drop-in. The LaZer
+repository is also a research library whose documented build requires Linux
+x86-64 with AVX-512 and AES instructions. The repository does not supply a
+demonstrated FIPS 203 plus note-AEAD relation. That is not an acceptable
+cross-platform production dependency for Monario nodes and wallets as they
+currently target Windows, Linux and macOS.
+
+The implementation gate is now specific: prototype and benchmark a proof of
+the exact FIPS 203 ML-KEM encapsulation plus note-AEAD relation, then compose it
+with the note-commitment, amount-conservation and nullifier relation. Do not
+change consensus until a verifier can reject independently mutated KEM bytes,
+AEAD ciphertext, AEAD tag, output commitment and note values, while valid
+wallet-generated ciphertexts remain recoverable on each supported platform.
+
+Sources include [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final),
+[One-Shot Verifiable Encryption from Lattices](https://eprint.iacr.org/2017/122.pdf),
+and [LaZer](https://github.com/lazer-crypto/lazer).
+
 Shielded Labs' 25 November 2026 Epoch update describes a related binary-field
 multi-chiplet R1CS direction with Flock batching, while explicitly leaving the
 commitment choice between hash-based STARK and lattice-based SNARK open. This is
