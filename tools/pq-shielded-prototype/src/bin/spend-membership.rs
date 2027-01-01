@@ -23,6 +23,7 @@ mod pq_address;
 const TREE_DEPTH: usize = 32;
 const KEY_DOMAIN: [u8; 4] = *b"MNK1";
 const NOTE_DOMAIN: [u8; 4] = *b"MNN1";
+const BUNDLE_BIND_DOMAIN: [u8; 4] = *b"MPB1";
 #[path = "../../../../crates/wallet/src/pq_shielded/nullifier.rs"]
 mod nullifier;
 const TREE_DOMAIN: [u8; 4] = *b"MNT1";
@@ -73,6 +74,10 @@ fn encrypted_bundle_digest(outputs: &[note_encryption::EncryptedOutput]) -> [u8;
         hasher.update(encoded);
     }
     hasher.finalize().into()
+}
+
+fn bundle_statement_digest(bundle: &[u8; 32]) -> [u8; 32] {
+    hash(BUNDLE_BIND_DOMAIN, &[bundle])
 }
 
 fn hash_wires(
@@ -310,7 +315,9 @@ fn verify_exit(
     public.push(Word(amount));
     public.extend(words(nf));
     public.extend(words(anchor));
-    public.extend(words(&exit_digest(parent, destination)));
+    let bundle = exit_digest(parent, destination);
+    public.extend(words(&bundle));
+    public.extend(words(&bundle_statement_digest(&bundle)));
     let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof);
     verifier.verify(&public, &mut transcript)?;
     transcript.finalize()?;
@@ -320,7 +327,8 @@ fn verify_exit(
 fn verify_bridge(verifier: &ZKVerifier<Sha256HashSuite>) -> Result<(), Box<dyn Error>> {
     let mut data = Vec::new();
     std::io::stdin().take(400_001).read_to_end(&mut data)?;
-    if data.len() != 96 + 88 + 2 * 2353 + 385776 {
+    let proof_offset = 96 + 88 + 2 * 2353;
+    if data.len() <= proof_offset || data.len() > proof_offset + 390_000 {
         return Err("invalid bridge framing".into());
     }
     let outputs = [
@@ -345,7 +353,9 @@ fn verify_bridge(verifier: &ZKVerifier<Sha256HashSuite>) -> Result<(), Box<dyn E
     public.extend(words(&data[152..184]));
     public.extend(words(&data[32..64]));
     public.extend(words(&digest));
-    let mut transcript = VerifierTranscript::new(StdChallenger::default(), data[4890..].to_vec());
+    public.extend(words(&bundle_statement_digest(&digest)));
+    let mut transcript =
+        VerifierTranscript::new(StdChallenger::default(), data[proof_offset..].to_vec());
     verifier.verify(&public, &mut transcript)?;
     transcript.finalize()?;
     println!("verified");
@@ -876,6 +886,13 @@ fn spend(
     let root = public_digest(&builder);
     assert_digest(&builder, "membership_root", computed_root, root);
     let encrypted_bundle = public_digest(&builder);
+    let encrypted_bundle_binding = public_digest(&builder);
+    assert_digest(
+        &builder,
+        "encrypted_bundle_statement_binding",
+        hash_wires(&builder, BUNDLE_BIND_DOMAIN, &encrypted_bundle, 36),
+        encrypted_bundle_binding,
+    );
 
     let circuit = builder.build();
     if args.iter().any(|arg| arg == "--verify-exit") {
@@ -1039,6 +1056,7 @@ fn spend(
     } else {
         bind(encrypted_bundle_digest(&encrypted_outputs))
     };
+    let bundle_binding_value = bundle_statement_digest(&bundle_digest_value);
     let nk = hash(KEY_DOMAIN, &[&path.secret]);
     let commitment_value = note_commitment(&profile_id, path.amount, &nk, &path.rho);
     let claimed_position = leaf ^ u32::from(args.iter().any(|arg| arg == "--wrong-position"));
@@ -1081,6 +1099,7 @@ fn spend(
     }
     witness[fee] = Word(debit);
     fill_digest(encrypted_bundle, bundle_digest_value, &mut witness);
+    fill_digest(encrypted_bundle_binding, bundle_binding_value, &mut witness);
     fill_digest(nullifier, nullifier_value, &mut witness);
     fill_digest(root, root_value, &mut witness);
     fill_words(&sibling_wires, &siblings_witness.concat(), &mut witness);
@@ -1147,7 +1166,9 @@ fn spend(
     public.push(Word(debit));
     public.extend(words(&nullifier_value));
     public.extend(words(&root_value));
-    public.extend(words(&bind(encrypted_bundle_digest(&transaction_outputs))));
+    let bundle_digest = bind(encrypted_bundle_digest(&transaction_outputs));
+    public.extend(words(&bundle_digest));
+    public.extend(words(&bundle_statement_digest(&bundle_digest)));
     if mutate_public_nullifier {
         public[25].0 ^= 1;
     }

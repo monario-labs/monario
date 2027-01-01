@@ -283,6 +283,22 @@ mode, not a passing security test. The spend proof currently authenticates the
 public encrypted-bundle digest without proving that the bundle decrypts to the
 output-note openings used by the commitment relation.
 
+### Follow-up (1 January 2027): constrained public bundle binding
+
+The spend circuit now hashes the host-computed bundle digest with the
+domain `MPB1` and constrains that result to an additional public digest. The
+verifier recomputes the bundle digest from the serialized encrypted outputs,
+then supplies both digests in the circuit's public input order. This prevents
+replacing ciphertext bytes after a proof has been made while merely updating
+the host-computed public digest. The `--mutate-output-ciphertext` path now
+returns success only when verification rejects that post-proof mutation.
+
+This binding does not establish valid encapsulation or AEAD encryption. A
+prover can still create a proof around a malformed recipient ciphertext, as
+demonstrated by `--prove-mismatched-recipient-ciphertext`. That mode continues
+to verify and intentionally confirms the unresolved semantic gap. The change
+is limited to the isolated prototype and does not authorize a consensus change.
+
 Sources include [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final),
 [One-Shot Verifiable Encryption from Lattices](https://eprint.iacr.org/2017/122.pdf),
 and [LaZer](https://github.com/lazer-crypto/lazer).
