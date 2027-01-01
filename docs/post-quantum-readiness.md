@@ -998,8 +998,8 @@ transport to mine a deposit, recover notes, make private spends, withdraw to a
 transparent output, reopen both chains, and test the detached spend on a fork.
 On this Windows x64 host the ignored integration test passed in 278.33 seconds.
 CI now includes this test in its native platform matrix. The GUI payment test
-drives payment handlers using disposable wallets and a local node. It passed
-on this Windows x64 host in 491.43 seconds, including mined receipts,
+drives payment handlers using disposable wallets and a local node. Its latest
+Windows x64 rerun passed in 477.31 seconds, including mined receipts,
 shielding, transparent and private sends, and a two-note withdrawal. It does
 not drive interactive desktop clicks. These are testnet integration results,
 not a production launch qualification.
