@@ -275,6 +275,14 @@ particular, they do not close the known ciphertext-substitution gap and do not
 justify activating this relation in consensus. Reproduce with
 `cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin sponge-cost`.
 
+The relation gap was re-exercised on Windows with
+`cargo +1.99.1 run --release --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --prove-mismatched-recipient-ciphertext`.
+It exited successfully after reporting that the proof verified but the
+recipient rejected the encrypted output. This is an expected counterexample
+mode, not a passing security test. The spend proof currently authenticates the
+public encrypted-bundle digest without proving that the bundle decrypts to the
+output-note openings used by the commitment relation.
+
 Sources include [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final),
 [One-Shot Verifiable Encryption from Lattices](https://eprint.iacr.org/2017/122.pdf),
 and [LaZer](https://github.com/lazer-crypto/lazer).
