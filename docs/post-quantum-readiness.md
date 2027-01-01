@@ -302,6 +302,32 @@ proof generation and be rejected by the verifier. No Hekate code or dependency
 is added to consensus until reproducible cross-platform tests, licensing
 approval, soundness review, and independent audit are complete.
 
+### Research update: open zkVM route for a complete relation
+
+RISC Zero is another candidate for the composed relation because its
+documentation describes both composite and succinct receipts as zero-knowledge
+STARKs built with DEEP-ALI and FRI, and its supported installation targets
+include x86-64 Linux and arm64 macOS. In principle, a small guest can execute a
+standards-validated ML-KEM encapsulation, note AEAD encryption, and commitment
+calculation, then publish the KEM ciphertext, AEAD ciphertext, and commitment
+while keeping the note and encapsulation randomness private. This could avoid
+hand-writing the complete ML-KEM circuit, but this use has not been prototyped
+or benchmarked for Monario.
+
+Only the STARK receipt path is relevant to this PQ evaluation. RISC Zero also
+offers a Groth16 receipt, which uses an elliptic-curve SNARK and cannot be
+treated as post-quantum. The STARK path still requires an explicit security
+analysis of its concrete parameters, Fiat-Shamir transform in the quantum
+random-oracle model, hash assumptions, and witness zero-knowledge. The official
+proof-system material describes Fiat-Shamir with HMAC-SHA-256, so a classical
+STARK label alone does not establish quantum soundness. The published audit
+summary lists protocol and implementation reviews from 2023-2024, but those
+reports do not review Monario's guest program or establish the security of a
+new shielded relation. A prototype must pin a released RISC Zero revision,
+inspect the relevant reports and advisories, and use only STARK receipts for
+the transaction statement. This is a candidate for a measured, out-of-tree
+experiment, not a selected consensus dependency.
+
 As a local baseline, I ran the current `spend-membership` binary three times
 with Rust 1.99.1 on Windows. Each invocation generated and verified two chained
 proofs. Across six proof instances, median prove time was 1.08 seconds and
@@ -1183,6 +1209,9 @@ unauthorized issuance, user control of funds, privacy, and availability.
 - [RFC 9180: Hybrid Public Key Encryption](https://www.rfc-editor.org/rfc/rfc9180.html)
 - [Hekate source and explicit non-production warning](https://github.com/oumuamua-labs/hekate)
 - [Hekate ML-KEM proof statement, performance, security, and license](https://oumuamua.dev/primitives/encryption/mlkem)
+- [RISC Zero proof-system receipt types](https://dev.risczero.com/proof-system/)
+- [RISC Zero installation targets](https://dev.risczero.com/api/zkvm/install)
+- [RISC Zero audit summary](https://github.com/risc0/rz-security/blob/main/audits/README.md)
 - [HPKE ML-KEM extension draft](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/)
 - [HPKE ML-KEM extension draft -05](https://datatracker.ietf.org/doc/html/draft-ietf-hpke-pq-05)
 - [Rust `hpke` crate 0.15.1 implementation and security notes](https://docs.rs/crate/hpke/0.15.1/source/README.md)
