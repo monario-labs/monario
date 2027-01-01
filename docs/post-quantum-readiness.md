@@ -260,9 +260,12 @@ from FIPS 203: `G(m || H(ek))` as SHA3-512 over 64 bytes, and one
 the pinned Binius64 revision on Windows with Rust 1.99.1, the first circuit
 uses 2,752 gates and 583 AND constraints; the PRF circuit uses 2,759 gates and
 592 AND constraints. Each circuit separately binds its digest to public output
-wires for this measurement.
+wires for this measurement. Three prove/verify runs per circuit produced a
+349,056-byte proof each. Median prove/verify times were 0.780/1.214 seconds for
+G and 0.787/1.270 seconds for PRF₂. Setup is excluded from these timings.
 
-These are sponge-only circuit counts, not transaction proof measurements.
+These are sponge-only circuit counts and timings, not transaction proof
+measurements.
 They exclude K-PKE polynomial sampling/arithmetic and encoding, ML-KEM key and
 ciphertext relations, HPKE key scheduling, ChaCha20-Poly1305 note encryption,
 note commitment, spend/nullifier and amount-conservation composition. In
