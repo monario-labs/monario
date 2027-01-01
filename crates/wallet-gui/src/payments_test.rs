@@ -84,7 +84,7 @@ fn finish(app: &mut GuiApp) {
     if let Some(b) = &app.banner
         && matches!(b.level, Level::Error)
     {
-        panic!("{}", b.text);
+        panic!("{}: {}", app.last_action, b.text);
     }
 }
 
