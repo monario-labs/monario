@@ -275,6 +275,15 @@ particular, they do not close the known ciphertext-substitution gap and do not
 justify activating this relation in consensus. Reproduce with
 `cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin sponge-cost`.
 
+The same harness now checks an RFC 8439 ChaCha20 block and a 40-byte note
+ciphertext XOR relation. The circuit uses 1,036 gates and 336 AND constraints,
+with a 348,944-byte proof. Across three release-mode runs on this Windows host,
+median proving and verification took 0.480 and 0.690 seconds. This is a
+primitive-only measurement. It excludes Poly1305 authentication, the key and
+nonce derivation, ML-KEM encapsulation, and composition with the spend proof,
+so it does not establish an end-to-end encrypted-note proof or close the
+ciphertext-substitution gap.
+
 The relation gap was re-exercised on Windows with
 `cargo +1.99.1 run --release --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --prove-mismatched-recipient-ciphertext`.
 It exited successfully after reporting that the proof verified but the
