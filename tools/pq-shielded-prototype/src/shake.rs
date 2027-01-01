@@ -1,0 +1,184 @@
+use binius_core::word::Word;
+use binius_frontend::{CircuitBuilder, Wire};
+
+const SHAKE128_RATE_BYTES: usize = 168;
+const SHAKE256_RATE_BYTES: usize = 136;
+
+/// Compute SHAKE128 in a circuit for a fixed input and output length.
+pub fn shake128_fixed(
+    builder: &CircuitBuilder,
+    message: &[Wire],
+    len_bytes: usize,
+    output_bytes: usize,
+) -> Vec<Wire> {
+    shake_fixed(
+        builder,
+        message,
+        len_bytes,
+        output_bytes,
+        SHAKE128_RATE_BYTES,
+    )
+}
+
+/// Compute SHAKE256 in a circuit for a fixed input and output length.
+///
+/// Message and output bytes are packed little-endian into 64-bit wires. The
+/// caller must provide one input wire per eight message bytes, rounded up.
+pub fn shake256_fixed(
+    builder: &CircuitBuilder,
+    message: &[Wire],
+    len_bytes: usize,
+    output_bytes: usize,
+) -> Vec<Wire> {
+    shake_fixed(
+        builder,
+        message,
+        len_bytes,
+        output_bytes,
+        SHAKE256_RATE_BYTES,
+    )
+}
+
+fn shake_fixed(
+    builder: &CircuitBuilder,
+    message: &[Wire],
+    len_bytes: usize,
+    output_bytes: usize,
+    rate_bytes: usize,
+) -> Vec<Wire> {
+    assert_eq!(
+        message.len(),
+        len_bytes.div_ceil(8),
+        "message wire count must match the fixed byte length"
+    );
+    if output_bytes == 0 {
+        return Vec::new();
+    }
+
+    let rate_words = rate_bytes / 8;
+    let block_count = (len_bytes + 1).div_ceil(rate_bytes);
+    let padded_words = block_count * rate_words;
+    let mut padded = Vec::with_capacity(padded_words);
+    if len_bytes.is_multiple_of(8) {
+        padded.extend_from_slice(message);
+        padded.push(builder.add_constant(Word(0x1f)));
+    } else {
+        padded.extend_from_slice(&message[..message.len() - 1]);
+        let trailing_bytes = len_bytes % 8;
+        let mask = (1_u64 << (trailing_bytes * 8)) - 1;
+        let suffix = 0x1f_u64 << (trailing_bytes * 8);
+        padded.push(builder.bxor(
+            builder.band(message[message.len() - 1], builder.add_constant(Word(mask))),
+            builder.add_constant(Word(suffix)),
+        ));
+    }
+
+    let zero = builder.add_constant(Word::ZERO);
+    padded.resize(padded_words, zero);
+    let final_word = padded_words - 1;
+    padded[final_word] = builder.bxor(
+        padded[final_word],
+        builder.add_constant(Word(0x80_u64 << 56)),
+    );
+
+    let mut state = [zero; 25];
+    for block in padded.chunks(rate_words) {
+        for (index, word) in block.iter().enumerate() {
+            state[index] = builder.bxor(state[index], *word);
+        }
+        binius_circuits::keccak::permutation::keccak_f1600(builder, &mut state);
+    }
+
+    let output_words = output_bytes.div_ceil(8);
+    let mut output = Vec::with_capacity(output_words);
+    while output.len() < output_words {
+        let take = (output_words - output.len()).min(rate_words);
+        output.extend_from_slice(&state[..take]);
+        if output.len() < output_words {
+            binius_circuits::keccak::permutation::keccak_f1600(builder, &mut state);
+        }
+    }
+    if !output_bytes.is_multiple_of(8) {
+        let valid_bytes = output_bytes % 8;
+        let mask = (1_u64 << (valid_bytes * 8)) - 1;
+        let last = output.len() - 1;
+        output[last] = builder.band(output[last], builder.add_constant(Word(mask)));
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use binius_core::word::Word;
+    use binius_frontend::CircuitBuilder;
+    use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
+
+    use super::{shake128_fixed, shake256_fixed};
+
+    fn verify_shake(input: &[u8], output_bytes: usize, use_128: bool) {
+        let mut expected = vec![0; output_bytes];
+        if use_128 {
+            let mut hasher = Shake128::default();
+            hasher.update(input);
+            hasher.finalize_xof().read(&mut expected);
+        } else {
+            let mut hasher = Shake256::default();
+            hasher.update(input);
+            hasher.finalize_xof().read(&mut expected);
+        }
+
+        let builder = CircuitBuilder::new();
+        let input_wires = (0..input.len().div_ceil(8))
+            .map(|_| builder.add_witness())
+            .collect::<Vec<_>>();
+        let output_wires = if use_128 {
+            shake128_fixed(&builder, &input_wires, input.len(), output_bytes)
+        } else {
+            shake256_fixed(&builder, &input_wires, input.len(), output_bytes)
+        };
+        let public_output = output_wires
+            .iter()
+            .enumerate()
+            .map(|(index, computed)| {
+                let public = builder.add_inout();
+                builder.assert_eq(format!("output_{index}"), *computed, public);
+                public
+            })
+            .collect::<Vec<_>>();
+        let circuit = builder.build();
+        let constraints = circuit.constraint_system();
+        let mut witness = circuit.new_witness_filler();
+        for (wire, chunk) in input_wires.iter().zip(input.chunks(8)) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            witness[*wire] = Word(u64::from_le_bytes(word));
+        }
+        for (wire, chunk) in public_output.iter().zip(expected.chunks(8)) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            witness[*wire] = Word(u64::from_le_bytes(word));
+        }
+        circuit.populate_wire_witness(&mut witness).unwrap();
+        let actual = public_output
+            .iter()
+            .map(|wire| witness[*wire].as_u64())
+            .collect::<Vec<_>>();
+        constraints.verify(&witness.into_value_vec()).unwrap();
+        for (actual_word, chunk) in actual.iter().zip(expected.chunks(8)) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            assert_eq!(*actual_word, u64::from_le_bytes(word));
+        }
+    }
+
+    #[test]
+    fn fixed_shake_matches_reference_across_rate_and_squeeze_boundaries() {
+        for input_bytes in [0, 1, 7, 8, 135, 136, 137, 167, 168, 169, 272] {
+            for output_bytes in [1, 32, 64, 135, 136, 137, 167, 168, 169, 300] {
+                for use_128 in [true, false] {
+                    verify_shake(&vec![input_bytes as u8; input_bytes], output_bytes, use_128);
+                }
+            }
+        }
+    }
+}

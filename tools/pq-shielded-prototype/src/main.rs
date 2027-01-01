@@ -11,6 +11,9 @@ use binius_verifier::{
 };
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod shake;
+
 const NOTE_DOMAIN: [u8; 4] = *b"MNR1";
 const FEE: u64 = 1;
 
