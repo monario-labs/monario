@@ -138,6 +138,64 @@ Ironwood funds, or a mainnet-ready performance/security profile. Keep the
 shielded experiment out of consensus until those gaps have a reviewed design,
 reproducible benchmarks, and adversarial test vectors.
 
+### Research update (1 January 2027): verifiable encryption for recipient recovery
+
+The MPC-in-the-Head verifiable-encryption construction by Takahashi and
+Zaverucha is a directly relevant research direction for the unresolved output
+ciphertext relation. Its transform replaces commitments to hidden witness
+shares with public-key encryptions, while the proof checks the witness relation.
+The authors explain that soundness requires the encryption ciphertext to be a
+binding commitment to its plaintext, not only a confidential envelope. Their
+paper analyzes the required undeniability property and discusses
+Fujisaki–Okamoto conversions for statistically correct lattice encryption.
+
+The authors' public implementation, pinned here for evaluation at commit
+`206a938abdfdf00e9a8f5168e5a37150a961a221`, instantiates Helium-AES with an
+AVX2 PQClean Kyber implementation. Its example verifiably encrypts an AES key
+while proving the key's relation to a public AES plaintext/ciphertext pair. The
+paper reports approximately 22 KB proofs, 13 KB ciphertexts, about 67 ms for
+proving and verification, and under 1 ms for decryption in its shortest-size
+parameter set. These are the authors' AES-VE measurements on their stated
+platform, not Monario measurements. The implementation is a research example,
+uses pre-standard Kyber rather than FIPS 203 ML-KEM, and has no demonstrated
+Monario note or balance relation.
+
+I reproduced the pinned source build in WSL2 Ubuntu 26.04 with GCC 15.2.0 and
+CMake 4.2.3. NTL 11.5.1 was built from the archive included by the authors,
+using the installed GMP 6.3.0. The repository's NTL finder located the headers
+but did not propagate their include directory to its test targets, so the
+temporary build supplied that include flag explicitly. The upstream CTest suite
+then passed all 46 cases, including its three parameterized prove/verify/
+compress/decrypt cases and Kyber/PKE round trips, in 156.45 seconds. This
+reproduces the sample implementation and its tests only. No upstream source was
+copied into Monario, and the run does not establish ML-KEM FIPS 203 compatibility
+or a valid shielded-note relation.
+
+This result changes the research path for the known mismatch gap, but it does
+not close it. A candidate note relation must jointly bind the private note
+opening to the public note commitment, bind the recipient-encrypted recovery
+material to that exact opening, bind any outgoing-view ciphertext to the same
+opening, and preserve amount conservation, nullifier uniqueness, and profile
+separation. A composed proof must account for the MPC-in-the-Head Fiat–Shamir
+transform and its quantum random-oracle assumptions, the exact FIPS 203 ML-KEM
+variant and ciphertext binding property, and the combined soundness and
+zero-knowledge of the note relation. The proof must also be checked against
+malformed ciphertexts, alternate decryptions, ciphertext substitutions, and
+recovery after wallet restore and chain reorganization.
+
+The immediate prototype task is to evaluate whether a standardized-ML-KEM
+verifiable-encryption component can be composed with the existing hash-based
+note relation without leaking the note opening. The authors' AES example cannot
+be adopted as-is because its plaintext is public and its relation is not a
+shielded transaction. Keep the current Binius64 profile and the research
+implementation out of consensus until a composed relation has an executable
+adversarial test suite, independent cryptographic review, reproducible resource
+measurements, and an explicit migration design.
+
+Sources: [Takahashi and Zaverucha, IACR Communications in Cryptology 1(1),
+2024](https://cic.iacr.org/p/1/1/3), [full paper, ePrint 2021/1704](https://eprint.iacr.org/2021/1704.pdf),
+and [authors' implementation at the pinned commit](https://github.com/akiratk0355/verenc-mpcith/tree/206a938abdfdf00e9a8f5168e5a37150a961a221).
+
 Shielded Labs' 25 November 2026 Epoch update describes a related binary-field
 multi-chiplet R1CS direction with Flock batching, while explicitly leaving the
 commitment choice between hash-based STARK and lattice-based SNARK open. This is
