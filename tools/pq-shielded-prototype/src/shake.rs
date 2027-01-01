@@ -181,4 +181,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn fixed_shake_constraints_reject_a_mutated_public_output() {
+        let input = [0x42; 17];
+        let mut expected = [0; 32];
+        let mut hasher = Shake256::default();
+        hasher.update(&input);
+        hasher.finalize_xof().read(&mut expected);
+
+        let builder = CircuitBuilder::new();
+        let input_wires = std::array::from_fn::<_, 3, _>(|_| builder.add_witness());
+        let computed = shake256_fixed(&builder, &input_wires, input.len(), expected.len());
+        let public = std::array::from_fn::<_, 4, _>(|_| builder.add_inout());
+        for (index, (computed, public)) in computed.into_iter().zip(public).enumerate() {
+            builder.assert_eq(format!("output_{index}"), computed, public);
+        }
+        let circuit = builder.build();
+        let constraints = circuit.constraint_system();
+        let mut witness = circuit.new_witness_filler();
+        for (wire, chunk) in input_wires.into_iter().zip(input.chunks(8)) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            witness[wire] = Word(u64::from_le_bytes(word));
+        }
+        for (wire, chunk) in public.into_iter().zip(expected.chunks(8)) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            witness[wire] = Word(u64::from_le_bytes(word));
+        }
+        circuit.populate_wire_witness(&mut witness).unwrap();
+        witness[public[0]] = Word(witness[public[0]].as_u64() ^ 1);
+        assert!(constraints.verify(&witness.into_value_vec()).is_err());
+    }
 }
