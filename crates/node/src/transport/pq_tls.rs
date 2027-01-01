@@ -877,6 +877,43 @@ mod tests {
     }
 
     #[test]
+    fn strict_pq_server_rejects_a_classical_only_tls_client() {
+        let identity = PqIdentity::generate().unwrap();
+        let credentials = server_credentials(&identity).unwrap();
+        let server_config = credentials.config();
+        let mut roots = RootCertStore::empty();
+        roots.add(credentials.certificate().clone()).unwrap();
+        let classical_provider = CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let client_config = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(classical_provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_name = ServerName::try_from(peer_server_name(&identity.peer_id())).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+            socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+            let mut connection = rustls::ServerConnection::new(server_config).unwrap();
+            assert!(connection.complete_io(&mut socket).is_err());
+        });
+
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let mut connection = rustls::ClientConnection::new(client_config, server_name).unwrap();
+        assert!(connection.complete_io(&mut socket).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn nonblocking_pq_stream_authenticates_before_exchanging_application_data() {
         let server_identity = PqIdentity::generate().unwrap();
         let client_identity = PqIdentity::generate().unwrap();
