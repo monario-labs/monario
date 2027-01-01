@@ -89,12 +89,20 @@ derivation, or wallet-scanning rules. I inspected the authors' public source at
 commit `b24f3176d2db15ca55d91c8c9cbe1cef201c5d2d`. It is a BSD Zero Clause
 licensed C benchmark for anonymity sets 1/10, 1/20, and 1/50, and its README
 requires XKCP. The source does not pin an XKCP revision or provide a reproducible
-dependency setup. A local build attempt stopped because the required
-`libXKCP.a.headers/SimpleFIPS202.h` was absent; no Monario benchmark or
-integration was performed. The paper's reported runtimes are not measurements
-of Monario. Lether's authors report an ACM artifact, but that artifact has not
-been reproduced here. Epoch is a promising new research stream to monitor, not
-deployable protocol code.
+dependency setup. I reproduced its `n10` benchmark in WSL2 x86_64 with GCC
+15.2.0, using XKCP commit `79847d2922fff4470ca640dfa9de4fd9ea8be43a` and its
+reference Keccak implementation. Across 100 rounds, all 100 verifications
+returned success. Median and p95 TSC-cycle counts were 989,469 and 1,193,084
+for setup, 754,969,357 and 3,791,763,502 for spend, and 32,479,757 and
+33,446,205 for verification. The benchmark's `cpucycles()` reads the timestamp
+counter, so these are host-specific cycle counts, not wall-clock or Monario
+payment timings. The build used a reference Keccak implementation and is not
+the paper's optimized platform benchmark. This reproduction establishes that
+the published sample executable can be built and its verification path can
+succeed. It does not establish a secure Monario integration, complete ledger
+semantics, wallet recovery, or production suitability. Lether's authors report
+an ACM artifact, but that artifact has not been reproduced here. Epoch is a
+promising new research stream to monitor, not deployable protocol code.
 
 ### Research update (11 December 2026): open full-privacy protocol discussion
 
