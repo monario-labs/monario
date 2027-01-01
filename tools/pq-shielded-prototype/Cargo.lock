@@ -871,6 +871,7 @@ dependencies = [
  "rand",
  "rayon",
  "sha2",
+ "sha3",
  "shake",
  "windows-sys",
  "zeroize",

@@ -3,6 +3,8 @@ use binius_frontend::{CircuitBuilder, Wire};
 
 const SHAKE128_RATE_BYTES: usize = 168;
 const SHAKE256_RATE_BYTES: usize = 136;
+const SHA3_256_RATE_BYTES: usize = 136;
+const SHA3_512_RATE_BYTES: usize = 72;
 
 /// Compute SHAKE128 in a circuit for a fixed input and output length.
 pub fn shake128_fixed(
@@ -11,12 +13,13 @@ pub fn shake128_fixed(
     len_bytes: usize,
     output_bytes: usize,
 ) -> Vec<Wire> {
-    shake_fixed(
+    keccak_sponge_fixed(
         builder,
         message,
         len_bytes,
         output_bytes,
         SHAKE128_RATE_BYTES,
+        0x1f,
     )
 }
 
@@ -30,21 +33,37 @@ pub fn shake256_fixed(
     len_bytes: usize,
     output_bytes: usize,
 ) -> Vec<Wire> {
-    shake_fixed(
+    keccak_sponge_fixed(
         builder,
         message,
         len_bytes,
         output_bytes,
         SHAKE256_RATE_BYTES,
+        0x1f,
     )
 }
 
-fn shake_fixed(
+/// Compute SHA3-256 in a circuit for a fixed input length.
+pub fn sha3_256_fixed(builder: &CircuitBuilder, message: &[Wire], len_bytes: usize) -> [Wire; 4] {
+    keccak_sponge_fixed(builder, message, len_bytes, 32, SHA3_256_RATE_BYTES, 0x06)
+        .try_into()
+        .expect("SHA3-256 has a fixed 32-byte output")
+}
+
+/// Compute SHA3-512 in a circuit for a fixed input length.
+pub fn sha3_512_fixed(builder: &CircuitBuilder, message: &[Wire], len_bytes: usize) -> [Wire; 8] {
+    keccak_sponge_fixed(builder, message, len_bytes, 64, SHA3_512_RATE_BYTES, 0x06)
+        .try_into()
+        .expect("SHA3-512 has a fixed 64-byte output")
+}
+
+fn keccak_sponge_fixed(
     builder: &CircuitBuilder,
     message: &[Wire],
     len_bytes: usize,
     output_bytes: usize,
     rate_bytes: usize,
+    domain_suffix: u8,
 ) -> Vec<Wire> {
     assert_eq!(
         message.len(),
@@ -61,12 +80,12 @@ fn shake_fixed(
     let mut padded = Vec::with_capacity(padded_words);
     if len_bytes.is_multiple_of(8) {
         padded.extend_from_slice(message);
-        padded.push(builder.add_constant(Word(0x1f)));
+        padded.push(builder.add_constant(Word(domain_suffix as u64)));
     } else {
         padded.extend_from_slice(&message[..message.len() - 1]);
         let trailing_bytes = len_bytes % 8;
         let mask = (1_u64 << (trailing_bytes * 8)) - 1;
-        let suffix = 0x1f_u64 << (trailing_bytes * 8);
+        let suffix = (domain_suffix as u64) << (trailing_bytes * 8);
         padded.push(builder.bxor(
             builder.band(message[message.len() - 1], builder.add_constant(Word(mask))),
             builder.add_constant(Word(suffix)),
@@ -111,9 +130,10 @@ fn shake_fixed(
 mod tests {
     use binius_core::word::Word;
     use binius_frontend::CircuitBuilder;
+    use sha3::{Digest, Sha3_256, Sha3_512};
     use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
 
-    use super::{shake128_fixed, shake256_fixed};
+    use super::{sha3_256_fixed, sha3_512_fixed, shake128_fixed, shake256_fixed};
 
     fn verify_shake(input: &[u8], output_bytes: usize, use_128: bool) {
         let mut expected = vec![0; output_bytes];
@@ -171,6 +191,47 @@ mod tests {
         }
     }
 
+    fn verify_sha3(input: &[u8], use_256: bool) {
+        let expected = if use_256 {
+            Sha3_256::digest(input).to_vec()
+        } else {
+            Sha3_512::digest(input).to_vec()
+        };
+        let builder = CircuitBuilder::new();
+        let input_wires = (0..input.len().div_ceil(8))
+            .map(|_| builder.add_witness())
+            .collect::<Vec<_>>();
+        let output_wires = if use_256 {
+            sha3_256_fixed(&builder, &input_wires, input.len()).to_vec()
+        } else {
+            sha3_512_fixed(&builder, &input_wires, input.len()).to_vec()
+        };
+        let public_output = output_wires
+            .iter()
+            .enumerate()
+            .map(|(index, computed)| {
+                let public = builder.add_inout();
+                builder.assert_eq(format!("sha3_output_{index}"), *computed, public);
+                public
+            })
+            .collect::<Vec<_>>();
+        let circuit = builder.build();
+        let constraints = circuit.constraint_system();
+        let mut witness = circuit.new_witness_filler();
+        for (wire, chunk) in input_wires.iter().zip(input.chunks(8)) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            witness[*wire] = Word(u64::from_le_bytes(word));
+        }
+        for (wire, chunk) in public_output.iter().zip(expected.chunks(8)) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            witness[*wire] = Word(u64::from_le_bytes(word));
+        }
+        circuit.populate_wire_witness(&mut witness).unwrap();
+        constraints.verify(&witness.into_value_vec()).unwrap();
+    }
+
     #[test]
     fn fixed_shake_matches_reference_across_rate_and_squeeze_boundaries() {
         for input_bytes in [0, 1, 7, 8, 135, 136, 137, 167, 168, 169, 272] {
@@ -186,6 +247,17 @@ mod tests {
     fn fixed_shake_matches_reference_for_mlkem_sized_inputs_and_squeezes() {
         verify_shake(&[0x53; 33], 768, false);
         verify_shake(&[0xa7; 1184], 32, true);
+    }
+
+    #[test]
+    fn fixed_sha3_matches_reference_across_padding_boundaries() {
+        for input_bytes in [0, 1, 7, 8, 71, 72, 73, 135, 136, 137, 1184] {
+            let input = (0..input_bytes)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>();
+            verify_sha3(&input, true);
+            verify_sha3(&input, false);
+        }
     }
 
     #[test]
