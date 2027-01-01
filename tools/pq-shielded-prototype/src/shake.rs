@@ -183,6 +183,12 @@ mod tests {
     }
 
     #[test]
+    fn fixed_shake_matches_reference_for_mlkem_sized_inputs_and_squeezes() {
+        verify_shake(&[0x53; 33], 768, false);
+        verify_shake(&[0xa7; 1184], 32, true);
+    }
+
+    #[test]
     fn fixed_shake_constraints_reject_a_mutated_public_output() {
         let input = [0x42; 17];
         let mut expected = [0; 32];
