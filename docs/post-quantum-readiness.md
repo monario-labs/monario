@@ -259,10 +259,12 @@ from FIPS 203: `G(m || H(ek))` as SHA3-512 over 64 bytes, and one
 `PRF_2(seed, nonce)` as SHAKE256 over 33 bytes with a 128-byte output. Under
 the pinned Binius64 revision on Windows with Rust 1.99.1, the first circuit
 uses 2,752 gates and 583 AND constraints; the PRF circuit uses 2,759 gates and
-592 AND constraints. Each circuit separately binds its digest to public output
-wires for this measurement. Three prove/verify runs per circuit produced a
-349,056-byte proof each. Median prove/verify times were 0.780/1.214 seconds for
-G and 0.787/1.270 seconds for PRF₂. Setup is excluded from these timings.
+592 AND constraints. The cost harness binds each digest to public output wires
+and treats every input byte as a witness, so its G statement is a primitive
+microbenchmark rather than the exact public/secret input split of an ML-KEM
+encapsulation proof. Three prove/verify runs per circuit produced a
+349,056-byte proof each. Median prove/verify times were 0.780/1.214 seconds
+for G and 0.787/1.270 seconds for PRF₂. Setup is excluded from these timings.
 
 These are sponge-only circuit counts and timings, not transaction proof
 measurements.
