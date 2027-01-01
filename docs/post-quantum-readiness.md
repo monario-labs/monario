@@ -183,6 +183,19 @@ zero-knowledge of the note relation. The proof must also be checked against
 malformed ciphertexts, alternate decryptions, ciphertext substitutions, and
 recovery after wallet restore and chain reorganization.
 
+I reran Monario's deliberate ciphertext-substitution counterexample locally on
+Windows with the pinned Rust toolchain:
+
+```powershell
+cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin spend-membership -- --prove-mismatched-recipient-ciphertext
+```
+
+It exited successfully with
+`Counterexample confirmed: the proof verified, but the receiver rejected its
+encrypted output`. This is an expected reproduction of the vulnerability, not
+a passing security property. CI runs the same adversarial mode so regressions
+in this known gap remain visible.
+
 The immediate prototype task is to evaluate whether a standardized-ML-KEM
 verifiable-encryption component can be composed with the existing hash-based
 note relation without leaking the note opening. The authors' AES example cannot
