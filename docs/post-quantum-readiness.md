@@ -939,6 +939,12 @@ shielding, transparent and private sends, and a two-note withdrawal. It does
 not drive interactive desktop clicks. These are testnet integration results,
 not a production launch qualification.
 
+The same ignored two-process node integration test passed under WSL2 Ubuntu
+with the locked Linux build in 324.45 seconds. This adds Linux execution
+evidence for the persisted deposit, private spend, transparent withdrawal,
+reopen, and fork/recovery path. It is a local WSL2 run, not a native Linux
+release qualification or a macOS result.
+
 Important limits remain. The pool uses a depth-32 SHA-256 tree and one rolling
 UTXO. The proof relation is pinned to an unreviewed Binius64 revision. It does
 not prove that ML-KEM ciphertexts decrypt to the committed output openings;
@@ -948,6 +954,14 @@ scenario taking about 4.7 minutes. Private spends are parent-bound without a
 height expiry, and wallet recovery/reorg behavior has only test coverage, not
 an independent security review. This profile must remain isolated testnet
 research and must not hold real funds.
+
+An adversarial Windows rerun confirmed the ciphertext gap: changing a
+recipient ciphertext before constructing the proof still produces a proof
+that verifies, while the recipient cannot decrypt the output. The Linux
+integration pass above does not cover or close this counterexample. This is a
+consensus-blocking correctness issue for private output creation and must be
+fixed with a relation that constrains recipient-key encryption and output
+opening together, then tested with adversarial ciphertext substitutions.
 
 Keep the Ironwood v3 note recoverability property as a migration input. The
 current experimental pool is not an approved migration design. Define a
