@@ -240,6 +240,15 @@ change consensus until a verifier can reject independently mutated KEM bytes,
 AEAD ciphertext, AEAD tag, output commitment and note values, while valid
 wallet-generated ciphertexts remain recoverable on each supported platform.
 
+As a local baseline, I ran the current `spend-membership` binary three times
+with Rust 1.99.1 on Windows. Each invocation generated and verified two chained
+proofs. Across six proof instances, median prove time was 1.08 seconds and
+median verify time was 1.88 seconds. Each proof was 385,776 bytes with 26,612
+AND constraints. This circuit links the spend secret, nullifier, depth-32
+membership and note commitments, but it does not prove ML-KEM or note-AEAD
+correctness. These results are not estimates of the completed transaction cost
+and do not support a production performance claim.
+
 Sources include [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final),
 [One-Shot Verifiable Encryption from Lattices](https://eprint.iacr.org/2017/122.pdf),
 and [LaZer](https://github.com/lazer-crypto/lazer).
