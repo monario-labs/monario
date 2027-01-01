@@ -11,7 +11,10 @@ use binius_transcript::ProverTranscript;
 use binius_verifier::{
     config::StdChallenger, transcript::VerifierTranscript, zk_config::ZKVerifier,
 };
-use monario_pq_shielded_prototype::shake::{sha3_512_fixed, shake256_fixed};
+use monario_pq_shielded_prototype::{
+    mlkem::cbd_eta2,
+    shake::{sha3_512_fixed, shake256_fixed},
+};
 use sha3::{Digest, Sha3_512};
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
@@ -77,6 +80,53 @@ fn report_prf_cost() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn report_prf_cbd_cost() -> Result<(), Box<dyn Error>> {
+    const INPUT_BYTES: usize = 33;
+    const OUTPUT_BYTES: usize = 128;
+
+    let input_bytes = [0x6d; INPUT_BYTES];
+    let mut prf_bytes = [0; OUTPUT_BYTES];
+    let mut hasher = Shake256::default();
+    hasher.update(&input_bytes);
+    hasher.finalize_xof().read(&mut prf_bytes);
+    let expected = cbd_eta2_reference(&prf_bytes);
+    let builder = CircuitBuilder::new();
+    let input_wires = (0..INPUT_BYTES.div_ceil(8))
+        .map(|_| builder.add_witness())
+        .collect::<Vec<_>>();
+    let prf_wires = shake256_fixed(&builder, &input_wires, INPUT_BYTES, OUTPUT_BYTES);
+    let coefficients = cbd_eta2(&builder, &prf_wires);
+    let output_wires = coefficients
+        .into_iter()
+        .enumerate()
+        .map(|(index, computed)| {
+            let public = builder.add_inout();
+            builder.assert_eq(format!("cbd_eta2_coefficient_{index}"), computed, public);
+            public
+        })
+        .collect::<Vec<_>>();
+
+    let circuit = builder.build();
+    let label = "ML-KEM PRF₂ + SamplePolyCBD₂, 33-byte input, 256 coefficients";
+    let mut witness = circuit.new_witness_filler();
+    fill_bytes(&mut witness, &input_wires, &input_bytes);
+    for (wire, coefficient) in output_wires.iter().zip(expected) {
+        witness[*wire] = Word(u64::from(coefficient));
+    }
+    prove_and_verify(&circuit, witness, &output_wires, label)?;
+    Ok(())
+}
+
+fn cbd_eta2_reference(input: &[u8; 128]) -> [u16; 256] {
+    std::array::from_fn(|index| {
+        let byte = input[index / 2];
+        let nibble = (byte >> ((index % 2) * 4)) & 0x0f;
+        let x = (nibble & 1).count_ones() + ((nibble >> 1) & 1).count_ones();
+        let y = ((nibble >> 2) & 1).count_ones() + ((nibble >> 3) & 1).count_ones();
+        (x as i32 - y as i32).rem_euclid(3329) as u16
+    })
+}
+
 fn fill_bytes(witness: &mut WitnessFiller<'_>, wires: &[Wire], bytes: &[u8]) {
     for (wire, chunk) in wires.iter().zip(bytes.chunks(8)) {
         let mut word = [0; 8];
@@ -134,5 +184,6 @@ fn median(mut times: Vec<Duration>) -> Duration {
 fn main() -> Result<(), Box<dyn Error>> {
     report_sha3_g_cost()?;
     report_prf_cost()?;
+    report_prf_cbd_cost()?;
     Ok(())
 }

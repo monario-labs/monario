@@ -279,6 +279,17 @@ Sources include [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final),
 [One-Shot Verifiable Encryption from Lattices](https://eprint.iacr.org/2017/122.pdf),
 and [LaZer](https://github.com/lazer-crypto/lazer).
 
+The same harness now composes the 33-byte SHAKE256 PRF input with all 256
+ML-KEM-768 `SamplePolyCBD₂` coefficients. The circuit matches a byte-level
+reference for every coefficient, and a mutated public coefficient fails
+constraint verification. On the same Windows host and toolchain, the composed
+circuit uses 6,823 gates, 3,152 AND constraints, and 256 bit-multiplication
+constraints. Its proof is 363,232 bytes, with median prove time 777 ms and
+median verify time 1.229 s over three runs. These are prototype circuit costs
+for one sampling step. The coefficients are public in this benchmark statement,
+and the result does not cover the complete ML-KEM key-generation or encryption
+relation, nor does it close the shielded ciphertext-substitution gap.
+
 Shielded Labs' 25 November 2026 Epoch update describes a related binary-field
 multi-chiplet R1CS direction with Flock batching, while explicitly leaving the
 commitment choice between hash-based STARK and lattice-based SNARK open. This is
