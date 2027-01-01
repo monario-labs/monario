@@ -996,7 +996,8 @@ committed public genesis. The transparent v2 profile and default V6 remain
 separate. A two-process node test uses independent SQLite stores and pinned PQ
 transport to mine a deposit, recover notes, make private spends, withdraw to a
 transparent output, reopen both chains, and test the detached spend on a fork.
-On this Windows x64 host the ignored integration test passed in 278.33 seconds.
+Its latest isolated Windows x64 rerun passed in 277.67 seconds with the prover
+hash pinned into the node build.
 CI now includes this test in its native platform matrix. The GUI payment test
 drives payment handlers using disposable wallets and a local node. Its latest
 Windows x64 rerun passed in 477.31 seconds, including mined receipts,
