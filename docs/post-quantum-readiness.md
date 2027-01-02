@@ -363,6 +363,16 @@ particular, they do not close the known ciphertext-substitution gap and do not
 justify activating this relation in consensus. Reproduce with
 `cargo +1.99.1 run --locked --manifest-path tools/pq-shielded-prototype/Cargo.toml --bin sponge-cost`.
 
+The prototype now composes the two FIPS 203 hash steps as
+`mlkem::encapsulation_g`: SHA3-256 over the full 1,184-byte ML-KEM-768 public
+key, then SHA3-512 over the 32-byte encapsulation seed and that digest. A unit
+test compares the circuit against the SHA3 implementation using a generated
+valid ML-KEM key and rejects mutations to the key, seed, or derived output.
+This is constraint-system validation, not a generated zero-knowledge proof.
+The circuit does not check the public-key modulus encoding, perform K-PKE
+encryption, or bind the derived values to a public KEM ciphertext. It is a
+tested hash-schedule component only.
+
 The same harness now checks an RFC 8439 ChaCha20 block and a 40-byte note
 ciphertext XOR relation. The circuit uses 1,036 gates and 336 AND constraints,
 with a 348,944-byte proof. Across three release-mode runs on this Windows host,

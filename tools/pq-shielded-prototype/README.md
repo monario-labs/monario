@@ -257,6 +257,13 @@ that fails receiver-side commitment checking because that relation is not
 proved. The spend preimage scheme, SHA-256 tree, and Binius64 setup parameters
 require independent cryptographic review. Only the isolated node test uses this circuit for validation.
 
+`src/mlkem.rs` now includes `encapsulation_g`, which circuit-computes FIPS 203
+`SHA3-512(m || SHA3-256(ek))` for an ML-KEM-768 public-key input and 32-byte
+encapsulation seed. Its unit test checks a generated valid key and rejects
+mutated key, seed, and derived-output values. It does not check canonical key
+encoding, perform K-PKE encryption, bind a KEM ciphertext, or close the output
+ciphertext gap above.
+
 ## Isolated encrypted-note recovery experiment
 
 `src/note_encryption.rs` adds a single-shot HPKE experiment using ML-KEM-768,
