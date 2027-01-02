@@ -1053,10 +1053,11 @@ relation above.
 
 The complete Windows `monario-node` suite with `pq-shielded-testnet` enabled
 passed 325 library tests, 5 CLI tests, and 4 launch tests. Three library tests
-were ignored, including the long shielded library integration test already run
-separately. The previously ignored executable shielded-v5 CLI test also passed
-after building the prover, compiling the node with its SHA-256 pin, and placing
-the prover beside the node. Two actual node processes started the isolated
+were ignored, including the long shielded library integration test run
+separately above. The library suite took 797.62 seconds. The previously ignored
+executable shielded-v5 CLI test also passed after building the prover, compiling
+the node with its SHA-256 pin, and placing the pinned prover beside the node.
+Two actual node processes started the isolated
 profile, connected over pinned PQ transport, mined, and converged in 35.14
 seconds. This test covers node startup and chain sync; it does not exercise a
 shielded payment through the executable CLI or close the ciphertext-proof gap.
